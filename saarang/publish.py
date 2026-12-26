@@ -98,7 +98,7 @@ def lookup(request, repository, branch):
     matches = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
     if len(pulls) > 1 or len(matches) > 1:
         raise PublicationError("Multiple matching GitHub objects. Check GitHub.")
-    if pulls and not matches:
+    if pulls and not matches and pulls[0].get("state") != "closed":
         raise PublicationError("A draft exists without a matching branch")
     head = matches[0]["object"]["sha"] if matches else None
     return (pulls[0] if pulls else None, head)
@@ -206,12 +206,19 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
     def request(path, data=None):
         return exchange(token, path, data)
 
+    def check_remote(expected_head):
+        existing, remote_head = lookup(request, repository, branch)
+        if existing or remote_head != expected_head:
+            raise PublicationError("The approved branch head changed before publication")
+        if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
+            raise PublicationError("Base branch changed before publication")
+
     head = prior.get("head")
     pull, remote_head = lookup(request, repository, branch)
     if pull:
         if not prior.get("pr_sent") or not head:
             raise PublicationError("An unrelated draft exists for the selected branch")
-        if remote_head != head:
+        if remote_head != head and not (remote_head is None and pull.get("state") == "closed"):
             raise PublicationError("The published branch has moved")
         verify_commit(request, base, head, plan["commit"], evidence["changes"])
     else:
@@ -240,18 +247,11 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             if not re.fullmatch("[0-9a-f]{40}", head):
                 raise PublicationError("Invalid commit response")
             verify_commit(request, base, head, plan["commit"], changes)
-            if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
-                raise PublicationError("Base branch changed before branch creation")
-            checkpoint(head, False)
+            checkpoint(head, False, lambda: check_remote(None))
             ref = request(f"{base}/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
             if ref["object"]["sha"] != head:
                 raise PublicationError("Unconfirmed branch head")
-        if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
-            raise PublicationError("Base branch changed before draft creation")
-        existing, remote_head = lookup(request, repository, branch)
-        if existing or remote_head != head:
-            raise PublicationError("The approved branch head changed before draft creation")
-        checkpoint(head, True)
+        checkpoint(head, True, lambda: check_remote(head))
         pull = request(f"{base}/pulls", {"title": title, "draft": True, "head": branch,
                                          "base": plan["branch"], "body": description})
     if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
@@ -260,10 +260,14 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             or pull["head"]["repo"]["full_name"].lower() != repository
             or not re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"])
             or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
-            or pull["state"] != "open" or pull["draft"] is not True
+            or pull["state"] not in ("open", "closed") or type(pull["draft"]) is not bool
+            or (pull["state"] == "closed" and "merged_at" not in pull)
             or type(pull.get("number")) is not int or pull["number"] < 1
             or pull["html_url"].lower() != f"https://github.com/{repository}/pull/{pull['number']}"):
         raise PublicationError("GitHub returned an unexpected draft or branch head")
     # The draft's head and parent establish the approved patch even if the base has advanced.
-    return {"pr": pull["html_url"], "base_sha": pull["base"]["sha"],
+    status = "draft" if pull["draft"] else "open"
+    if pull["state"] == "closed":
+        status = "merged" if pull["merged_at"] else "closed"
+    return {"pr": pull["html_url"], "pr_status": status, "base_sha": pull["base"]["sha"],
             "base_changed": pull["base"]["sha"] != plan["commit"]}

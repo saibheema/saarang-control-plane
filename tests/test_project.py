@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import json
+import sqlite3
+import time
 import subprocess
 import sys
 import threading
@@ -345,6 +347,28 @@ class RepositoryWorkflow(unittest.TestCase):
                 project.verify({"labels.py": "test"}, plan, lambda: False, 0, self.store.track_worker)
             launch.assert_not_called()
         self.assertFalse(self.store.pending_workers())
+
+    def test_observed_id_survives_database_contention(self):
+        name = "saarang-" + "a"*32
+        target = {**self.target, "owner": "b"*32}
+        self.store.track_worker(name, True, target)
+        with sqlite3.connect(self.store.path) as other:
+            other.execute("BEGIN IMMEDIATE")
+            budget = project.recovery_deadline.set(time.monotonic() + 0.05)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.store.track_worker(name, True, {**target, "observed": "c"*64})
+            finally:
+                project.recovery_deadline.reset(budget)
+        reopened = Store(self.store.path)
+        record = reopened.worker_target(name)
+        self.assertEqual(record["observed"], "c"*64)
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "owned_worker", return_value="c"*64), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+            project.cleanup(name, record, reopened.track_worker)
+        self.assertEqual(reopened.worker_target(name)["container"], "c"*64)
+        self.assertFalse(reopened.worker_receipt(name).exists())
 
     def test_ambiguous_create_requires_label_then_persists_id_before_removal(self):
         name = "saarang-" + "a"*32

@@ -65,7 +65,7 @@ function card(job) {
   const node = button("", () => openJob(job.id), "card");
   node.append(element("small", job.linear?.identifier || "Job " + job.id),
               element("strong", job.task),
-              group("row", element("span", job.linear && job.state === "draft" ? "Draft PR" : states[job.state]),
+              group("row", element("span", job.pr_status ? job.pr_status + " PR" : states[job.state]),
                     element("small", "Rev " + job.revision, "push")));
   return node;
 }
@@ -183,7 +183,7 @@ function detail() {
     if (data.publishing_enabled && data.mode === "on") act("Create draft PR", "publish");
     act("Reject", "reject");
   }
-  if (job.state === "publication_pending" && job.draft_sent) act("Reconcile draft", "reconcile");
+  if (job.state === "publication_pending" && job.draft_sent) act("Reconcile PR", "reconcile");
   if (job.state === "publication_pending" && job.can_continue && data.mode === "on") {
     act("Continue draft", "continue_draft");
   }
@@ -209,7 +209,7 @@ function detail() {
   if (job.state === "failed" && job.cloud?.conclusion === "success") {
     act("Start fresh run", "fresh");
   }
-  const plan = group("panel", element("h2", job.linear && job.state === "draft" ? "Draft PR" : states[job.state]),
+  const plan = group("panel", element("h2", job.pr_status ? job.pr_status + " PR" : states[job.state]),
     element("small", "Revision " + job.revision + " · Attempt " + job.attempt));
   if (job.plan) {
     plan.append(element("p", job.plan.change || job.plan.question || job.plan.error));
@@ -235,6 +235,7 @@ function detail() {
     if (job.publication_error) plan.append(element("p", job.publication_error));
   }
   if (job.pr) plan.append(element("p", job.pr, "good"));
+  if (job.pr_status === "closed") plan.append(element("p", "Import a newer issue revision to start a follow-up."));
   if (job.base_changed) plan.append(element("p", "The base branch moved. Review the draft against the current base before merging."));
   if (job.executor === "cloud") {
     plan.append(element("p", "GitHub Actions"));
@@ -389,7 +390,26 @@ function linearPreview() {
           retry.disabled = false;
         }
       });
-      list.append(retry, notice);
+      const recovery = element("details");
+      recovery.append(element("summary", "Issue missing in Linear?"),
+        element("p", "Check this ID in Linear first. Confirming absence checks archived issues too. Submit the original title and criteria again to retry."));
+      const confirm = button("Confirm issue absence", async () => {
+        const epoch = stopEpoch;
+        confirm.disabled = true;
+        try {
+          const result = await linearRequest("/linear/acknowledge", {id});
+          if (epoch === stopEpoch && view.contains(confirm)) {
+            data = result.snapshot;
+            render();
+          }
+        } catch (failure) {
+          notice.textContent = failure.message;
+        } finally {
+          confirm.disabled = false;
+        }
+      });
+      recovery.append(confirm);
+      list.append(retry, recovery, notice);
     }
     return list;
   }

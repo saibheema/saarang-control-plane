@@ -106,6 +106,64 @@ class Desktop(unittest.TestCase):
                 self.assertEqual([item["state"] for item in result["jobs"]], ["queued"])
                 write.assert_called_once_with(team, uid, data["title"], data["description"], ANY)
 
+    def test_confirm_missing_creation_requires_explicit_retry(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        data = {"id": uid, "title": "Fix names", "description": "Trim whitespace"}
+        ticket = linear.Ticket(team, uid, "TEST-2", data["title"], data["description"],
+                               "https://linear.app/test/issue/TEST-2", "2026-12-01T12:00:00Z", team, uid)
+        def fail_after_grant(*args):
+            args[-1]()
+            raise linear.IntakeError("No response")
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
+                patch.object(linear, "write_issue", side_effect=fail_after_grant) as writer, \
+                patch.object(linear, "run_preview", return_value=False) as read:
+            with self.assertRaises(HTTPError):
+                self.request("/linear/create", data)
+            with self.assertRaises(HTTPError):
+                self.request("/linear/acknowledge", {"id": uid})
+            with self.assertRaises(HTTPError):
+                self.request("/linear/acknowledge", {"id": uid}, Authorization="Bearer bad")
+            read.return_value = True
+            result = self.request("/linear/acknowledge", {"id": uid})["snapshot"]
+            self.assertEqual(result["pending_creations"], [])
+            self.assertFalse(result["jobs"])
+            self.assertEqual(writer.call_count, 1)
+            read.assert_called_with(team, uid, absence=True)
+            def create(*args):
+                args[-1]()
+                return ticket
+            writer.side_effect = create
+            self.assertEqual(self.request("/linear/create", data)["job"], 1)
+            self.assertEqual(writer.call_count, 2)
+
+    def test_shutdown_fences_delayed_linear_grant(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        runner = self.server.runner
+        ready = threading.Event()
+        def delayed(*args):
+            ready.set()
+            self.assertTrue(runner.closed.wait(2))
+            args[-1]()
+            self.fail("Late mutation authorized")
+        def submit():
+            with self.assertRaises(HTTPError) as failure:
+                self.request("/linear/create", {"id": uid, "title": "Labels", "description": "Trim"})
+            self.assertEqual(failure.exception.code, 409)
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
+                patch.object(linear, "write_issue", side_effect=delayed):
+            thread = threading.Thread(target=submit)
+            thread.start()
+            self.assertTrue(ready.wait(2))
+            runner.close()
+            thread.join(2)
+            self.assertFalse(thread.is_alive())
+            self.assertFalse(runner.store.snapshot()["pending_creations"])
+            self.assertTrue(runner.owner.closed)
+
     def test_preflight_retry_and_atomic_creation(self):
         team = "11111111-1111-4111-8111-111111111111"
         uid = "22222222-2222-4222-8222-222222222222"

@@ -9,6 +9,7 @@ import re
 import selectors
 import shutil
 import shlex
+import sqlite3
 import signal
 import subprocess
 import tempfile
@@ -141,7 +142,7 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT if include_errors else subprocess.DEVNULL,
                                  start_new_session=True, pass_fds=() if lock_fd is None else (lock_fd,))
-    except (PlanningError, OSError) as error:
+    except (PlanningError, OSError, sqlite3.OperationalError) as error:
         raise NotLaunched("Repository command did not start") from error
     with child as process:
         try:
@@ -194,7 +195,7 @@ def github(path, active):
         result = run([gh, "api", path], active, 15, cwd=directory, env=environment)
     if result.returncode:
         raise PlanningError("GitHub read failed. Check sign-in and repository access.")
-    return json.loads(result.stdout)
+    return read_json(result.stdout)
 
 
 def context(repository, files, active):
@@ -351,9 +352,12 @@ def verify(files, plan, active, lock_fd, track=None):
                        "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
                        "--mount", f"type=bind,src={root},dst=/work,readonly", "--workdir", "/work",
                        "--env", "PYTHONDONTWRITEBYTECODE=1", plan["image"], *shlex.split(plan["test_command"])]
+            observed = None
             def record(identifier):
-                if track:
+                nonlocal observed
+                if track and observed != identifier:
                     track(name, True, {**reservation, "observed": identifier})
+                    observed = identifier
             try:
                 identifier = create_worker(command, active, lock_fd, record)
             except NotLaunched:
@@ -497,12 +501,16 @@ def worker_absent(prefix, identifier, identity, docker):
     return not listing.returncode and not listing.stdout.strip() and docker_target(docker, identity["host"]) == identity
 
 
+class SettingsChanged(PlanningError):
+    pass
+
+
 def check_settings(plan):
     config = settings()
     if (not config or config["image"] != plan["image"] or config["files"] != plan["scope"]
             or config["test_command"] != plan["test_command"] or config["protected"] != plan["protected"]
             or config["checks"] != plan["expected_checks"] or config["case_digest"] != plan.get("case_digest")):
-        raise PlanningError("Verification settings changed. Replan against the current configuration.")
+        raise SettingsChanged("Verification settings changed. Replan against the current configuration.")
     return config
 
 

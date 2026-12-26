@@ -3,6 +3,7 @@ import json
 import tempfile
 import subprocess
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -228,6 +229,30 @@ class Draft(unittest.TestCase):
                 self.store.act(self.job, "confirm_missing", result["approval"])
             check.assert_not_called()
 
+    def test_reconcile_closed_or_converted_pr_without_republishing(self):
+        for status in ("closed", "merged", "open"):
+            with self.subTest(status=status):
+                self.setUp()
+                self.response_lost = True
+                self.assertEqual(self.run_draft()["state"], "publication_pending")
+                self.pull["draft"] = False
+                if status != "open":
+                    self.ref = None
+                    self.pull.update(state="closed", merged_at="2026-12-01T12:10:00Z" if status == "merged" else None)
+                result = self.run_draft("reconcile")
+                self.assertEqual(result["state"], "draft")
+                self.assertEqual(result["pr_status"], status)
+                self.assertEqual(len(self.writes), 4)
+                newer = replace(self.ticket, description="New requirements", updated_at="2026-12-02T12:00:00Z")
+                if status == "closed":
+                    self.assertEqual(self.store.import_linear(newer, self.repository), self.job)
+                    job = self.store.snapshot()["jobs"][0]
+                    self.assertEqual((job["revision"], job["state"], job["pr"]), (2, "queued", None))
+                    self.assertTrue(any(event["kind"] == "closed PR archived" for event in self.store.snapshot()["events"]))
+                else:
+                    with self.assertRaises(Conflict):
+                        self.store.import_linear(newer, self.repository)
+
     def test_reconcile_moved_base_records_warning_without_writes(self):
         self.response_lost = True
         self.assertEqual(self.run_draft()["state"], "publication_pending")
@@ -251,6 +276,31 @@ class Draft(unittest.TestCase):
         self.assertTrue(result["branch_sent"])
         self.assertFalse(result["draft_sent"])
         self.assertIsNone(self.pull)
+
+    def test_final_issue_check_cannot_hide_a_moved_head(self):
+        def refresh(*args):
+            if self.ref:
+                self.ref["object"]["sha"] = "9"*40
+            return self.ticket
+        with patch.object(linear, "read_current", side_effect=refresh):
+            result = self.run_draft()
+        self.assertEqual(result["state"], "publication_pending")
+        self.assertTrue(result["branch_sent"])
+        self.assertFalse(result["draft_sent"])
+        self.assertIsNone(self.pull)
+
+    def test_unreadable_settings_do_not_retire_a_branch(self):
+        def interrupt(token, path, body=None):
+            result = self.provider(token, path, body)
+            if body and path.endswith("/git/refs"):
+                raise publish.PublicationError("Lost response")
+            return result
+        with patch.object(publish, "api", interrupt):
+            result = self.run_draft()
+        with patch.object(project, "cases", side_effect=project.PlanningError("Unreadable cases")):
+            with self.assertRaises(project.PlanningError):
+                self.store.act(self.job, "retire_branch", result["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
 
     def test_case_change_after_approval_prevents_all_writes(self):
         approval = self.store.snapshot()["jobs"][0]["approval"]

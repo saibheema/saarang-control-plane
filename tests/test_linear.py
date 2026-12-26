@@ -106,6 +106,26 @@ with patch("subprocess.check_output", return_value="private-key"), patch("urllib
             self.assertEqual(ticket.id, uid)
             grant.assert_called_once_with()
 
+    def test_absence_requires_complete_exact_lookup_including_archived_issues(self):
+        with patch.object(linear, "graphql", return_value=page([])) as call:
+            self.assertTrue(linear.check_absence("team", "alpha"))
+            query, variables, key, timeout = call.call_args.args
+            self.assertIn("includeArchived: true", query)
+            self.assertIn("id: {eq: $id}", query)
+            self.assertEqual(variables, {"team": "team", "id": "alpha"})
+            call.return_value = page([{"id": "alpha"}])
+            self.assertFalse(linear.check_absence("team", "alpha"))
+            for result in (page([], "more"), {"errors": ["failure"], **page([])}, {"data": {"team": None}}):
+                call.return_value = result
+                with self.assertRaises(linear.IntakeError):
+                    linear.check_absence("team", "alpha")
+
+    def test_duplicate_response_fields_are_rejected(self):
+        with patch("urllib.request.build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(b'{"data": {}, "data": {}}')
+            with self.assertRaises(linear.IntakeError):
+                linear.check_absence("team", "alpha")
+
     def test_writer_launch_failure_is_preflight(self):
         with patch("subprocess.Popen", side_effect=PermissionError):
             with self.assertRaises(linear.PreflightError):

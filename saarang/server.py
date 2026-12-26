@@ -26,27 +26,27 @@ class Runner:
     startup_timeout = 30
 
     def __init__(self, path, cloud_enabled=False):
-        self.store = Store(path, cloud_enabled)
-        self.owner = self.store.path.with_suffix(".runner.lock").open("a")
-        try:
-            fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.owner.close()
-            raise RuntimeError("Saarang is already running for this database")
         budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
         try:
-            self.store.power("off")
-            # An attached Docker CLI can hold the worker lock until its container is removed.
-            for name in self.store.pending_workers():
-                target = self.store.worker_target(name)
-                if target and target.get("container"):
-                    project.cleanup(name, target, self.store.track_worker)
-            self.wait_worker()
-            self.cleanup_workers()
-            project.docker_timeout(1)
-        except Exception:
-            self.owner.close()
-            raise
+            self.store = Store(path, cloud_enabled)
+            self.owner = self.store.path.with_suffix(".runner.lock").open("a")
+            try:
+                fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.store.power("off")
+                # An attached Docker CLI can hold the lock until its container is removed.
+                for name in self.store.pending_workers():
+                    target = self.store.worker_target(name)
+                    if target and target.get("container"):
+                        project.cleanup(name, target, self.store.track_worker)
+                self.wait_worker()
+                self.cleanup_workers()
+                project.docker_timeout(1)
+            except BlockingIOError:
+                self.owner.close()
+                raise RuntimeError("Saarang is already running for this database")
+            except Exception:
+                self.owner.close()
+                raise
         finally:
             project.recovery_deadline.reset(budget)
         self.generation = None
@@ -57,6 +57,7 @@ class Runner:
         self.idle = threading.Event()
         self.idle.set()
         self.lock = threading.Lock()
+        self.linear_lock = threading.Lock()
         self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
 
@@ -187,13 +188,16 @@ class Runner:
                 elif self.store.pending_cloud():
                     raise RuntimeError("Cloud stop unconfirmed. Reopen in cloud mode to reconcile.")
         finally:
-            if self.thread.is_alive():
+            if not self.thread.is_alive() and self.linear_lock.acquire(timeout=max(0, deadline-time.monotonic())):
+                self.owner.close()
+                self.linear_lock.release()
+            else:
                 def release():
                     self.thread.join()
-                    self.owner.close()
+                    with self.linear_lock:
+                        self.owner.close()
                 threading.Thread(target=release, daemon=True).start()
-            else:
-                self.owner.close()
+                raise RuntimeError("Worker or Linear request still running")
 
     def reconcile_shutdown(self, deadline):
         while time.monotonic() < deadline:
@@ -320,7 +324,10 @@ class Handler(BaseHTTPRequestHandler):
             raw = self.rfile.read(size)
             if len(raw) != size:
                 raise ValueError("Incomplete request")
-            payload = json.loads(raw)
+            try:
+                payload = project.read_json(raw)
+            except project.PlanningError as error:
+                raise ValueError("Duplicate request fields") from error
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
             if self.path == "/linear/preview":
@@ -331,14 +338,19 @@ class Handler(BaseHTTPRequestHandler):
                 tickets = linear.preview(team)
                 return self.reply({"tickets": [{**vars(ticket), "fingerprint": ticket.fingerprint()}
                                                for ticket in tickets]})
-            if self.path in ("/linear/create", "/linear/recover"):
+            if self.path in ("/linear/create", "/linear/recover", "/linear/acknowledge"):
                 runner = self.server.runner
-                if runner.closed.is_set():
-                    raise Conflict("Runner is shutting down")
-                if self.path == "/linear/create":
-                    job_id = runner.store.create_linear(payload["id"], payload["title"], payload["description"])
-                else:
-                    job_id = runner.store.recover_creation(payload["id"])
+                with runner.linear_lock:
+                    if runner.closed.is_set():
+                        raise Conflict("Runner is shutting down")
+                    if self.path == "/linear/acknowledge":
+                        runner.store.acknowledge_creation(payload["id"])
+                        return self.reply({"snapshot": runner.snapshot()})
+                    if self.path == "/linear/create":
+                        job_id = runner.store.create_linear(payload["id"], payload["title"], payload["description"],
+                                                            active=lambda: not runner.closed.is_set())
+                    else:
+                        job_id = runner.store.recover_creation(payload["id"])
                 runner.wake.set()
                 return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/linear/import":

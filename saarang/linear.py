@@ -41,6 +41,17 @@ query SaarangIssue($id: String!) {
   issue(id: $id) { """ + FIELDS + """ }
 }
 """
+ABSENCE_QUERY = """
+query SaarangCreationCheck($team: String!, $id: ID!) {
+  team(id: $team) {
+    id
+    issues(first: 2, includeArchived: true, filter: {id: {eq: $id}}) {
+      nodes { id }
+      pageInfo { hasNextPage }
+    }
+  }
+}
+"""
 MAPPING_QUERY = """
 query SaarangMapping($state: String!, $label: String!) {
   workflowState(id: $state) { id type team { id } }
@@ -60,6 +71,15 @@ class IntakeError(RuntimeError):
 
 class PreflightError(IntakeError):
     """The writer stopped before attempting a mutation."""
+
+
+def read_json(data):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate Linear response fields")
+        return result
+    return json.loads(data, object_pairs_hook=unique)
 
 
 @dataclass(frozen=True)
@@ -110,7 +130,7 @@ def graphql(query, variables, key, timeout):
             data = response.read(2**20 + 1)
         if len(data) > 2**20:
             raise IntakeError("Linear response exceeds the preview limit")
-        return json.loads(data)
+        return read_json(data)
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise IntakeError("Linear request failed. Check connectivity, key and team access.") from error
 
@@ -161,13 +181,15 @@ def preview(team, issue_id=None):
         preview_lock.release()
 
 
-def run_preview(team, issue_id=None, active=None):
+def run_preview(team, issue_id=None, active=None, absence=False):
     """Bound the entire HTTP exchange, including DNS and slowly streamed responses."""
     reader, writer = os.pipe()
     try:
         command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader)]
         if issue_id:
             command.append(issue_id)
+        if absence:
+            command.append("--absence")
         if active is None:
             result = subprocess.run(command, pass_fds=(reader,), capture_output=True, timeout=27, check=True)
             output = result.stdout
@@ -191,9 +213,11 @@ def run_preview(team, issue_id=None, active=None):
                 finally:
                     if process.poll() is None:
                         process.kill()
-        payload = json.loads(output)
+        payload = read_json(output)
         if "error" in payload:
             raise IntakeError(payload["error"])
+        if absence:
+            return payload["absent"] is True
         return [Ticket(**item) for item in payload["tickets"]]
     except subprocess.TimeoutExpired as error:
         raise IntakeError("Linear preview timed out") from error
@@ -202,6 +226,20 @@ def run_preview(team, issue_id=None, active=None):
     finally:
         os.close(reader)
         os.close(writer)
+
+
+def check_absence(team, issue_id):
+    """Check the exact UUID including archived and ineligible issues, using the reader key."""
+    try:
+        result = graphql(ABSENCE_QUERY, {"team": team, "id": issue_id}, api_key(), 10)
+        selected = result["data"]["team"]
+        issues = selected["issues"]
+        if (result.get("errors") or selected["id"] != team or not isinstance(issues["nodes"], list)
+                or issues["pageInfo"]["hasNextPage"] is not False):
+            raise IntakeError("Unable to verify Linear issue absence")
+        return not issues["nodes"]
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise IntakeError("Unable to verify Linear issue absence") from error
 
 
 def read_issues(team, issue_id=None):
@@ -334,7 +372,7 @@ def write_issue(team, issue_id, title, description, authorize):
                 marker = os.read(process.stdout.fileno(), 1)
                 if marker != b"!":
                     output, _ = process.communicate(timeout=2)
-                    failure = json.loads(marker + output)
+                    failure = read_json(marker + output)
                     raise PreflightError(failure.get("preflight", "Linear preflight failed"))
                 authorize()
                 output, _ = process.communicate(json.dumps([issue_id, title, description]).encode(), timeout=10)
@@ -343,7 +381,7 @@ def write_issue(team, issue_id, title, description, authorize):
                     process.kill()
         if process.returncode:
             raise IntakeError("Creation unconfirmed. Check the issue before retrying.")
-        payload = json.loads(output)
+        payload = read_json(output)
         if "error" in payload:
             raise IntakeError(payload["error"])
         return Ticket(**payload["ticket"])
@@ -382,6 +420,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[3:] == ["--create"]:
             print(json.dumps({"ticket": vars(create_issue(sys.argv[1], request_permission))}))
+        elif len(sys.argv) == 5 and sys.argv[4] == "--absence":
+            print(json.dumps({"absent": check_absence(sys.argv[1], sys.argv[3])}))
         else:
             print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1], *sys.argv[3:])]}))
     except PreflightError as error:
