@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cloud, fixture, linear, project, publish, workspace
+from . import cloud, fixture, inbox, linear, project, publish, workspace
 from .store import Conflict, Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -81,8 +81,43 @@ class Runner:
         self.lock = threading.Lock()
         self.settings_lock = threading.RLock()
         self.linear_lock = threading.Lock()
+        self.sync_wake = threading.Event()
+        self.sync_fault = None
+        if os.environ.get("SAARANG_INTAKE_URL"):
+            threading.Thread(target=self.poll_inbox, daemon=True).start()
         self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
+
+    def sync_inbox(self, automatic, deadline, epoch):
+        guard = (epoch, deadline, automatic)
+        def active():
+            if self.closed.is_set():
+                return False
+            with self.store.transaction() as db:
+                self.store.check_sync(db, guard)
+            return True
+        count = inbox.sync(self.store, active, guard)
+        self.sync_fault = None
+        self.wake.set()
+        return count
+
+    def poll_inbox(self):
+        while not self.closed.is_set():
+            self.sync_wake.wait(60)
+            self.sync_wake.clear()
+            with self.lock:
+                generation = self.generation
+                epoch = self.store.sync_epoch
+            if generation is None or self.closed.is_set() or not self.linear_lock.acquire(blocking=False):
+                continue
+            try:
+                self.sync_inbox(True, time.monotonic() + 50, epoch)
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error, RuntimeError,
+                    subprocess.SubprocessError) as error:
+                if not self.closed.is_set() and not self.store.stop_requested.is_set():
+                    self.sync_fault = str(error)
+            finally:
+                self.linear_lock.release()
 
     def work(self):
         while not self.closed.is_set():
@@ -139,6 +174,8 @@ class Runner:
             elif self.stopping:
                 raise ValueError("Stop is pending")
             self.generation = self.store.power(mode, expected) if expected is not None else self.store.power(mode)
+            if mode == "on":
+                self.sync_wake.set()
         if mode == "off":
             deadline = cloud.shutdown_deadline.get()
             remaining = None if deadline is None else max(0, deadline-time.monotonic())
@@ -194,6 +231,7 @@ class Runner:
         self.store.stop_requested.set()
         self.closed.set()
         self.wake.set()
+        self.sync_wake.set()
         task = threading.Thread(target=shutdown, daemon=True)
         task.start()
         task.join(max(0, deadline-time.monotonic()) + 0.1)
@@ -300,9 +338,10 @@ class Runner:
             data["settings"] = self.saved_settings
             data["restart_required"] = self.restart_required
             data["overrides"] = self.overrides
-            data["fault"] = self.settings_fault or self.fault
+            data["fault"] = self.settings_fault or self.fault or self.sync_fault
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
+        data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
         data["linear_writer"] = bool(linear.writer_mapping())
         data["repository"] = linear.configured_repository()
         data["publishing_enabled"] = publish.enabled()
@@ -375,6 +414,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         started = time.monotonic()
+        sync_epoch = self.server.runner.store.sync_epoch
         if not self.authorized() or self.headers.get_content_type() != "application/json":
             return self.reply({"error": "Access denied"}, 403)
         try:
@@ -392,6 +432,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected a JSON object")
             if self.path.startswith("/linear/") and self.server.runner.restart_required:
                 raise Conflict("Reopen Saarang to activate the saved workspace")
+            if self.path == "/linear/sync":
+                runner = self.server.runner
+                if not runner.linear_lock.acquire(blocking=False):
+                    raise Conflict("Wait for the current Linear request to finish")
+                try:
+                    if runner.closed.is_set() or runner.restart_required:
+                        raise Conflict("Reopen Saarang before syncing")
+                    count = runner.sync_inbox(False, started + 50, sync_epoch)
+                finally:
+                    runner.linear_lock.release()
+                return self.reply({"synced": count, "snapshot": runner.snapshot()})
             if self.path == "/linear/preview":
                 # Keep provider I/O outside the runner lock so Off stays responsive.
                 team = linear.configured_team()

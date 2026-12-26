@@ -371,6 +371,26 @@ function linearPreview() {
       refresh.disabled = false;
     }
   });
+  if (data.intake_enabled) {
+    const status = element("p");
+    const sync = button("Sync inbox", async () => {
+      sync.disabled = true;
+      const epoch = stopEpoch;
+      status.textContent = "Checking Linear…";
+      try {
+        const result = await linearRequest("/linear/sync", {});
+        if (epoch !== stopEpoch || !view.contains(sync)) return;
+        data = result.snapshot;
+        status.textContent = result.synced + " eligible issues synced.";
+        render();
+      } catch (failure) {
+        status.textContent = failure.message;
+      } finally {
+        sync.disabled = false;
+      }
+    });
+    panel.append(group("row", sync, status));
+  }
   panel.append(element("p", "Unstarted issues labeled saarang"),
                element("p", repository || "Set SAARANG_REPOSITORY to owner/repository to enable import."),
                refresh, results);

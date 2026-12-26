@@ -260,8 +260,12 @@ def read_issues(team, issue_id=None):
                 raise IntakeError("Linear rejected the preview query")
             if issue_id:
                 issue = result["data"]["issue"]
+                if issue is None:
+                    return []
                 if issue["id"] != issue_id:
                     raise IntakeError("Unexpected Linear issue")
+                if issue["team"]["id"] != team:
+                    return []
                 issues = {"nodes": [issue], "pageInfo": {"hasNextPage": False}}
             else:
                 selected = result["data"]["team"]

@@ -176,6 +176,9 @@ print(json.dumps({"preflight": "Expired"}))
         with patch.object(linear, "fetch", return_value={"data": {"issue": issue(id="other")}}):
             with self.assertRaises(linear.IntakeError):
                 linear.preview("team", "alpha")
+        for missing in (None, issue(team={"id": "other"})):
+            with patch.object(linear, "fetch", return_value={"data": {"issue": missing}}):
+                self.assertEqual(linear.preview("team", "alpha"), [])
 
     def test_pagination_deduplication_and_eligibility(self):
         first = page([issue(), issue(id="started", state={"type": "started"}),

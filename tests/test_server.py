@@ -6,6 +6,7 @@ import sqlite3
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -13,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch, ANY
 
-from saarang import fixture, linear
+from saarang import fixture, inbox, linear
 from saarang.server import Runner, create_server, serve
 
 
@@ -399,6 +400,104 @@ class Desktop(unittest.TestCase):
                 db.execute("DROP TRIGGER interrupt")
             self.assertEqual(store.recover_creation(uid), 1)
             self.assertEqual(store.snapshot()["pending_creations"], [])
+
+    def test_sync_inbox_queues_once_while_off_and_holds_ineligible_jobs(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        issue = "22222222-2222-4222-8222-222222222222"
+        item = {"issue": issue, "receipt": "33333333-3333-4333-8333-333333333333"}
+        batch = {"team": team, "repository": "owner/project", "items": [item]}
+        ticket = linear.Ticket(team, issue, "TEST-1", "Fix labels", "Trim whitespace",
+                               "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(inbox, "request", return_value=batch) as exchange, \
+                patch.object(linear, "read_current", return_value=ticket) as current, \
+                patch.object(linear, "run_preview", return_value=[ticket]) as read:
+            with self.assertRaises(HTTPError):
+                self.request("/linear/sync", {}, Authorization="Bearer invalid")
+            exchange.assert_not_called()
+            result = self.request("/linear/sync", {})
+            self.assertEqual(result["snapshot"]["mode"], "off")
+            self.assertEqual(result["synced"], 1)
+            exchange.assert_called_with(ANY, item)
+            result = self.request("/linear/sync", {})
+            self.assertEqual(len(result["snapshot"]["jobs"]), 1)
+            self.assertEqual(result["snapshot"]["jobs"][0]["revision"], 1)
+            read.return_value = []
+            result = self.request("/linear/sync", {})
+            self.assertEqual(result["snapshot"]["jobs"][0]["state"], "queued")
+            current.return_value = None
+            result = self.request("/linear/sync", {})
+            self.assertEqual(result["snapshot"]["jobs"][0]["state"], "held")
+            self.assertEqual(result["synced"], 0)
+            exchange.return_value = {**batch, "repository": "owner/other"}
+            exchange.reset_mock()
+            with self.assertRaises(HTTPError):
+                self.request("/linear/sync", {})
+            self.assertEqual(exchange.call_count, 1)
+
+    def test_power_change_invalidates_delayed_inbox_sync(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        ticket = linear.Ticket(team, "22222222-2222-4222-8222-222222222222", "TEST-1", "Fix labels",
+                               "Trim whitespace", "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        runner = self.server.runner
+        def delayed(*args, **kwargs):
+            runner.power("off")
+            return [ticket]
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(inbox, "request", return_value={"team": team, "repository": "owner/project", "items": []}), \
+                patch.object(linear, "run_preview", side_effect=delayed):
+            with self.assertRaises(HTTPError):
+                self.request("/linear/sync", {})
+            self.assertFalse(runner.snapshot()["jobs"])
+
+    def test_polling_revokes_active_claim_after_missed_removal(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        ticket = linear.Ticket(team, "22222222-2222-4222-8222-222222222222", "TEST-1", "Fix labels",
+                               "Trim whitespace", "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        batch = {"team": team, "repository": "owner/project", "items": []}
+        entered, release = threading.Event(), threading.Event()
+        def plan(ticket, repository, active, fd):
+            entered.set()
+            release.wait(3)
+            return {"question": "Waiting"}
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(inbox, "request", return_value=batch), \
+                patch.object(linear, "run_preview", return_value=[ticket]) as preview, \
+                patch.object(linear, "read_current", return_value=ticket), \
+                patch.object(inbox.project, "plan", side_effect=plan):
+            runner = Runner(self.server.runner.store.path.with_name("poll.sqlite"))
+            try:
+                runner.power("on")
+                self.assertTrue(entered.wait(3))
+                preview.return_value = []
+                linear.read_current.return_value = None
+                runner.sync_wake.set()
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and runner.snapshot()["jobs"][0]["state"] != "held":
+                    time.sleep(0.01)
+                self.assertEqual(runner.snapshot()["jobs"][0]["state"], "held")
+                release.set()
+                self.assertTrue(runner.idle.wait(2))
+                self.assertEqual(runner.snapshot()["jobs"][0]["state"], "held")
+            finally:
+                release.set()
+                runner.close()
+
+    def test_unavailable_preview_leaves_notification_pending(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        item = {"issue": team, "receipt": "22222222-2222-4222-8222-222222222222"}
+        batch = {"team": team, "repository": "owner/project", "items": [item]}
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(inbox, "request", return_value=batch) as exchange, \
+                patch.object(linear, "run_preview", side_effect=linear.IntakeError("Unavailable")):
+            with self.assertRaises(HTTPError):
+                self.request("/linear/sync", {})
+            self.assertEqual(exchange.call_count, 1)
+            self.assertFalse(self.server.runner.snapshot()["jobs"])
 
     def test_linear_preview_is_private_and_does_not_enqueue(self):
         ticket = linear.Ticket("11111111-1111-4111-8111-111111111111", "id", "TEST-1", "Fix labels", "Description",

@@ -172,6 +172,7 @@ class Store:
     def __init__(self, path, cloud_enabled=False):
         self.cloud_enabled = cloud_enabled
         self.stop_requested = threading.Event()
+        self.sync_epoch = 0
         self.dispatch_lock = threading.RLock()
         self.boot = boot_id()
         self.path = Path(path).resolve()
@@ -409,7 +410,7 @@ class Store:
             raise Conflict("Creation is unconfirmed. Check the issue in Linear.")
         return self.import_linear(ticket, repository, creation=issue_id)
 
-    def import_linear(self, ticket, repository, creation=None):
+    def import_linear(self, ticket, repository, creation=None, sync_guard=None):
         """Bind a provider revision and queue transition in the same transaction."""
         if ticket.team != linear.configured_team() or repository != linear.configured_repository() or not repository:
             raise Conflict("Check the Linear team and repository mapping")
@@ -418,14 +419,18 @@ class Store:
         # Refresh a closed receipt before using it to unlock a newer revision.
         refreshed = None
         with self.transaction() as db:
+            self.check_sync(db, sync_guard)
             prior_job = db.execute("SELECT * FROM jobs WHERE ticket=?", ("linear:" + identity,)).fetchone()
             if prior_job and prior_job["pr"] and self.publication_receipt(db, prior_job).get("pr_status") == "closed":
                 prior = self.linear_input(db, prior_job)
                 if prior and prior["ticket"] != ticket:
                     refreshed = approval(prior_job, self._machine(db)["generation"])
         if refreshed:
+            if sync_guard:
+                raise Conflict("Refresh the closed PR before importing a newer issue")
             refreshed = self.refresh_pr(prior_job["id"], refreshed)
         with self.dispatch_lock, self.transaction() as db:
+            self.check_sync(db, sync_guard)
             pending = db.execute("SELECT 1 FROM linear_creations WHERE id=? AND job IS NULL",
                                  (ticket.id,)).fetchone()
             if pending:
@@ -476,6 +481,39 @@ class Store:
             event(db, job, "Linear import", {"identifier": ticket.identifier, "revision": revision,
                                              "repository": repository, "updated_at": ticket.updated_at})
             return job
+
+    def check_sync(self, db, guard):
+        if guard:
+            epoch, deadline, automatic = guard
+            machine = self._machine(db)
+            if (epoch != self.sync_epoch or time.monotonic() >= deadline
+                    or (automatic and (self.stop_requested.is_set() or machine["mode"] != "on"))):
+                raise Conflict("Inbox sync stopped. Retry when ready.")
+
+    def linear_queue(self, team, repository):
+        with self.transaction() as db:
+            rows = db.execute("""SELECT jobs.ticket FROM jobs JOIN linear_inputs
+                                 ON jobs.id=linear_inputs.job AND jobs.revision=linear_inputs.revision
+                                 WHERE linear_inputs.repository=? AND jobs.ticket LIKE ?
+                                 AND jobs.state IN ('queued','planning','approved','building','design','review','blocked')""",
+                              (repository, f"linear:{team}:%"))
+            return [row["ticket"].split(":", 2)[2] for row in rows]
+
+    def hold_ineligible(self, team, repository, issue, sync_guard=None, claim=None):
+        """Revoke active work when an issue leaves the eligible Linear queue."""
+        with self.dispatch_lock, self.transaction() as db:
+            self.check_sync(db, sync_guard)
+            row = db.execute("SELECT * FROM jobs WHERE ticket=?", (f"linear:{team}:{issue}",)).fetchone()
+            if not row or row["state"] not in ("queued", "planning", "approved", "building", "design", "review", "blocked"):
+                return
+            if claim is not None and row["claim"] != claim:
+                return
+            source = self.linear_input(db, row)
+            if not source or source["repository"] != repository:
+                raise Conflict("Check the original repository mapping")
+            db.execute("""UPDATE jobs SET state='held',previous='queued',claim=NULL,nonce=?,plan=NULL,evidence=NULL
+                          WHERE id=?""", (uuid.uuid4().hex, row["id"]))
+            event(db, row["id"], "held", {"error": "Issue is no longer eligible in Linear."})
 
     def linear_input(self, db, row):
         item = db.execute("SELECT repository,ticket FROM linear_inputs WHERE job=? AND revision=?",
@@ -595,6 +633,7 @@ class Store:
             machine = self._machine(db, now)
             if mode != "off" and expected is not None and expected != machine["generation"]:
                 raise Conflict("Power state changed. Check status before retrying.")
+            self.sync_epoch += 1
             if mode == "off":
                 if machine["mode"] != "off":
                     self._stop(db, "off")
@@ -1117,8 +1156,13 @@ class Store:
                 if ticket.team != linear.configured_team() or imported["repository"] != linear.configured_repository():
                     raise Conflict("Restore the original Linear team and repository mapping")
                 reconcile = row["state"] == "publishing" and row["previous"] == "reconcile"
-                if not reconcile and linear.read_current(ticket.id, active) != ticket:
-                    raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
+                if not reconcile:
+                    current = linear.read_current(ticket.id, active)
+                    if current is None and row["state"] in ("planning", "building") and os.environ.get("SAARANG_INTAKE_URL"):
+                        self.hold_ineligible(ticket.team, imported["repository"], ticket.id, claim=token)
+                        return False
+                    if current != ticket:
+                        raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
                 if row["state"] == "publishing":
                     result = self._publish(row, ticket, imported["repository"], active)
                     state = "draft"

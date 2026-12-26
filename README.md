@@ -38,6 +38,10 @@ To create issues from the desktop, also set `SAARANG_LINEAR_WRITE=1`, `LINEAR_ST
 
 If a creation was authorized and the issue is missing, first check the UUID in Linear. Select **Confirm issue absence** under the pending request. Saarang reads the original team by UUID, including archived issues, and keeps the original reservation available for an explicit retry. A failed lookup or an existing issue keeps the request pending. This action never creates an issue. A retry rechecks absence before authorization and reuses the original UUID. If the issue appears late, **Check issue** links it after validating the original request. Keep the same team and repository while recovery is pending.
 
+## Cloud inbox
+
+The optional [Linear inbox service](control-plane/README.md) accepts signed notifications while the Mac is closed. It stores issue IDs in PostgreSQL. With the service configured, **Sync inbox** rechecks eligible issues in Linear and queues them locally, including while Off. Turning On also starts periodic sync. The service has been tested locally using Docker and PostgreSQL with simulated Linear data.
+
 ## Repository planning
 
 For the first planning pilot, sign in to GitHub CLI and Codex CLI. Set `SAARANG_PLAN_FILES` to a comma-separated list of up to five repository-relative text paths, and `SAARANG_TEST_COMMAND` to the intended verification command. Turning On rechecks the issue, reads those files at one GitHub commit, and sends the selected text and issue requirements to Codex for a plan. The job shows the pinned commit, scope, acceptance checks and test command. Review the proposal before approving. The planner records token usage and has a 90-second deadline.
