@@ -568,6 +568,19 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
 
+    def test_candidate_and_separate_listed_run_survive_restart(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 123)
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        pages = json.dumps([{"workflow_runs": [dict(self.run_info, id=456)]}])
+        with patch.object(cloud, "gh", return_value=pages), \
+                patch.object(cloud, "api", side_effect=[self.run_info, {}, {}]):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        reopened = Store(self.store.path)
+        self.assertEqual(set(reopened.duplicate_ids("abc")), {123, 456})
+
     def test_recovery_observes_active_attempt_before_rejecting(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)

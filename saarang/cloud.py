@@ -163,6 +163,7 @@ def resolve_legacy(store, record, run_id):
     if record["ref"] != "legacy" or record["run"]:
         raise CloudError("Expected an unbound historical dispatch")
     run = find_run({**record, "run": check_run_id(run_id)})
+    store.observe_attempt(run)
     store.link_cloud(record["request"], run["id"])
     store.bind_legacy_ref(record["request"], run["head_branch"])
 
@@ -197,6 +198,7 @@ def cancel(record, store=None):
         return "not dispatched"
     if record.get("ref") == "legacy" and record["run"] and store:
         identified = find_run(record)
+        store.observe_attempt(identified)
         store.bind_legacy_ref(record["request"], identified["head_branch"])
         record = {**record, "ref": identified["head_branch"]}
     if record["run"] and not store:
@@ -223,7 +225,10 @@ def cancel(record, store=None):
         pending = True
         matches = []
     listed = {}
-    if store and len({item["id"] for item in matches} | known) > 1:
+    discovered = {item["id"] for item in matches} | known
+    if candidate:
+        discovered.add(candidate)
+    if store and len(discovered) > 1:
         store.record_duplicates(record["request"], matches)
     for item in matches:
         if store and not store.observe_attempt(item):
@@ -244,6 +249,8 @@ def cancel(record, store=None):
             pending = True
         else:
             pending = True
+            if ids:
+                store.record_duplicates(record["request"], [observed])
             store.observe_attempt(observed)
             listed[candidate] = observed
             ids.add(candidate)
