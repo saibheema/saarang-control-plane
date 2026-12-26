@@ -247,6 +247,15 @@ def cancel(record, store=None):
         return "not dispatched"
     if record.get("ref") == "legacy" and not record["run"]:
         raise CloudError("Use link-legacy to identify the historical run")
+    if store and record.get("ref") == "legacy":
+        candidate = store.cloud_candidate(record["request"])
+        if candidate and not store.observed_ref(candidate):
+            try:
+                verified = find_run({**record, "run": candidate})
+            except IdentityMismatch:
+                pass
+            else:
+                store.observe_matches(record["request"], [verified])
     if record.get("ref") == "legacy" and record["run"] and store:
         try:
             identified = find_run(record)

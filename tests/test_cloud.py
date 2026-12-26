@@ -525,7 +525,7 @@ class HostedFixture(unittest.TestCase):
             main()
         record = self.store.pending_cloud()
         self.assertEqual(record["run"], 123)
-        self.assertEqual(self.store.duplicate_ids("abc"), [123])
+        self.assertEqual(set(self.store.duplicate_ids("abc")), {123, 456})
         self.assertEqual(self.store.snapshot()["events"][0]["kind"], "cloud link corrected")
 
     def test_repair_rejects_active_run(self):
@@ -1150,3 +1150,19 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         self.assertIsNone(self.store.pending_cloud())
         self.assertEqual(self.store.snapshot()["mode"], "off")
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")
+
+    def test_legacy_candidate_is_checked_before_binding_ref(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.store.record_candidate("abc", 456)
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        other = dict(self.run_info, id=456, head_branch=cloud.REF, status="queued", conclusion=None)
+        pages = [json.dumps([{"total_count": 1, "workflow_runs": [item]}]) for item in (self.run_info, other)]
+        with patch.object(cloud, "gh", side_effect=pages), \
+                patch.object(cloud, "api", side_effect=[other, self.run_info, self.run_info, {}]) as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
