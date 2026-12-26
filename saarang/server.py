@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import cloud, fixture, linear
-from .store import Store
+from .store import Conflict, Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/app.css": ("app.css", "text/css")}
@@ -211,6 +211,7 @@ class Runner:
         data = self.store.snapshot()
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
+        data["repository"] = linear.configured_repository()
         data["runner"] = self.thread.is_alive()
         data["fault"] = self.fault
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
@@ -297,11 +298,28 @@ class Handler(BaseHTTPRequestHandler):
                 if not team:
                     raise ValueError("Set LINEAR_TEAM_ID before starting Saarang")
                 tickets = linear.preview(team)
-                return self.reply({"tickets": [vars(ticket) for ticket in tickets]})
+                return self.reply({"tickets": [{**vars(ticket), "fingerprint": ticket.fingerprint()}
+                                               for ticket in tickets]})
+            if self.path == "/linear/import":
+                repository = linear.configured_repository()
+                if not repository or payload.get("repository") != repository:
+                    raise Conflict("Check the team repository mapping before importing")
+                ticket = linear.read_current(payload.get("id"))
+                if not ticket or ticket.fingerprint() != payload.get("fingerprint"):
+                    raise Conflict("The issue changed or is no longer eligible. Preview it again.")
+                with self.server.controls:
+                    runner = self.server.runner
+                    if runner.closed.is_set():
+                        raise Conflict("Runner is shutting down")
+                    job_id = runner.store.import_linear(ticket, repository)
+                    runner.wake.set()
+                    return self.reply({"job": job_id})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
             with self.server.controls:
                 data = self.server.runner.request(self.path, payload)
+        except Conflict as error:
+            return self.reply({"error": str(error)}, 409)
         except linear.IntakeError as error:
             return self.reply({"error": str(error)}, 502)
         except (OSError, sqlite3.Error, RuntimeError):

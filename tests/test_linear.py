@@ -47,11 +47,24 @@ class Intake(unittest.TestCase):
         self.assertEqual(self.keychain.call_args.args[0],
                          ["/usr/bin/security", "find-generic-password", "-s", "Saarang Linear", "-a", "api", "-w"])
 
+    def test_refresh_queries_exact_issue_and_checks_eligibility(self):
+        for node, count in ((issue(), 1), (issue(state={"type": "started"}), 0)):
+            with patch("urllib.request.build_opener") as opener:
+                opener.return_value.open.return_value = io.BytesIO(json.dumps({"data": {"issue": node}}).encode())
+                self.assertEqual(len(linear.preview("team", "alpha")), count)
+                request = opener.return_value.open.call_args.args[0]
+                payload = json.loads(request.data)
+                self.assertEqual(payload["variables"], {"id": "alpha"})
+                self.assertIn("issue(id: $id)", payload["query"])
+        with patch.object(linear, "fetch", return_value={"data": {"issue": issue(id="other")}}):
+            with self.assertRaises(linear.IntakeError):
+                linear.preview("team", "alpha")
+
     def test_pagination_deduplication_and_eligibility(self):
         first = page([issue(), issue(id="started", state={"type": "started"}),
                       issue(id="archived", archivedAt="yesterday"),
                       issue(id="unlabeled", labels={"nodes": [], "pageInfo": {"hasNextPage": False}})], "more")
-        second = page([issue(), issue(id="beta", identifier="TEST-2")])
+        second = page([issue(), issue(id="beta", identifier="TEST-2", url="https://linear.app/test/issue/TEST-2")])
         with patch.object(linear, "fetch", side_effect=[first, second]) as fetch:
             tickets = linear.preview("team")
         self.assertEqual([t.id for t in tickets], ["alpha", "beta"])
@@ -71,13 +84,15 @@ class Intake(unittest.TestCase):
 
     def test_response_cannot_echo_credentials(self):
         for fields in ({"description": "test-key"}, {"url": "https://linear.app/"},
+                       {"url": "https://linear.app/test/issue/TEST-999"},
                        {"updatedAt": "not-a-date"}):
             with patch.object(linear, "fetch", return_value=page([issue(**fields)])):
                 with self.assertRaises(linear.IntakeError) as failure:
                     linear.preview("team")
                 self.assertNotIn("test-key", str(failure.exception))
 
-    def test_missing_or_invalid_key(self):
+    @patch.object(linear, "fetch")
+    def test_missing_or_invalid_key(self, fetch):
         for value in ("", "private\nheader", "x"*1025):
             self.keychain.return_value = value
             with self.assertRaises(linear.IntakeError):
@@ -85,6 +100,7 @@ class Intake(unittest.TestCase):
         self.keychain.side_effect = subprocess.CalledProcessError(1, "security")
         with self.assertRaises(linear.IntakeError):
             linear.preview("team")
+        fetch.assert_not_called()
 
     def test_preview_deadline_and_exclusion(self):
         with patch.object(linear, "fetch", return_value=page([])), \

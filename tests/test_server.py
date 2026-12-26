@@ -7,6 +7,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -83,7 +84,7 @@ class Desktop(unittest.TestCase):
             request = opener.return_value.open.call_args.args[0]
             self.assertEqual(json.loads(request.data)["variables"]["team"], ticket.team)
             self.assertEqual(request.get_header("Authorization"), "private-key")
-            self.assertEqual(result["tickets"], [vars(ticket)])
+            self.assertEqual(result["tickets"], [{**vars(ticket), "fingerprint": ticket.fingerprint()}])
             self.assertNotIn("private-key", json.dumps(result))
             opener.return_value.open.side_effect = OSError("private-key")
             with self.assertRaises(HTTPError) as failure:
@@ -93,6 +94,43 @@ class Desktop(unittest.TestCase):
             self.assertEqual(snapshot["jobs"], [])
             self.assertEqual(snapshot["mode"], "off")
             self.assertNotIn("private-key", json.dumps(snapshot))
+
+    def test_import_rechecks_provider_and_deduplicates_across_restarts(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        ticket = linear.Ticket(team, "alpha", "TEST-1", fixture.TASK, None,
+                               "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        data = {"repository": "owner/project", "id": ticket.id, "fingerprint": ticket.fingerprint()}
+        store = self.server.runner.store
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project"), \
+                patch.object(linear, "read_current", return_value=ticket) as current:
+            with self.assertRaises(HTTPError) as denied:
+                self.request("/linear/import", data, Authorization="Bearer bad")
+            self.assertEqual(denied.exception.code, 403)
+            current.assert_not_called()
+            for invalid in ({"repository": "other/project"}, {"fingerprint": "stale"}):
+                with self.assertRaises(HTTPError) as conflict:
+                    self.request("/linear/import", {**data, **invalid})
+                self.assertEqual(conflict.exception.code, 409)
+            self.assertEqual(store.snapshot()["jobs"], [])
+            self.assertEqual(self.request("/linear/import", data), self.request("/linear/import", data))
+            reopened = type(store)(store.path)
+            self.assertEqual(reopened.import_linear(ticket, "owner/project"), 1)
+            job = reopened.snapshot()["jobs"][0]
+            self.assertEqual((job["state"], job["revision"], job["executor"]), ("queued", 1, "repository"))
+            self.assertEqual(job["linear"], vars(ticket))
+            amended = replace(ticket, description="Add tests", updated_at="2026-12-01T13:00:00Z")
+            current.return_value = amended
+            with self.assertRaises(HTTPError):
+                self.request("/linear/import", data)
+            self.request("/linear/import", {**data, "fingerprint": amended.fingerprint()})
+            self.assertEqual(reopened.snapshot()["jobs"][0]["revision"], 2)
+            current.return_value = None
+            with patch.object(fixture, "plan") as demo:
+                fixture.advance(reopened, reopened.power("on"))
+                demo.assert_not_called()
+            self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "failed")
+            self.assertIn("no longer eligible", reopened.snapshot()["jobs"][0]["plan"]["error"])
+            reopened.power("off")
 
     def test_invalid_linear_configuration_is_private(self):
         with patch.dict("os.environ", LINEAR_TEAM_ID="lin_api_mock_secret"):

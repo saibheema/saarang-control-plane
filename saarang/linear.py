@@ -2,6 +2,8 @@
 import http.client
 import json
 import os
+import re
+import hashlib
 import subprocess
 import sys
 import threading
@@ -14,6 +16,12 @@ from typing import Optional
 from urllib.parse import urlsplit
 from uuid import UUID
 
+FIELDS = """
+    id identifier title description url updatedAt archivedAt
+    team { id }
+    state { type }
+    labels(first: 250) { nodes { name } pageInfo { hasNextPage } }
+"""
 QUERY = """
 query SaarangIntake($team: String!, $after: String) {
   team(id: $team) {
@@ -21,15 +29,15 @@ query SaarangIntake($team: String!, $after: String) {
     issues(first: 50, after: $after, filter: {
       labels: {name: {eq: "saarang"}}, state: {type: {eq: "unstarted"}}
     }) {
-      nodes {
-        id identifier title description url updatedAt archivedAt
-        team { id }
-        state { type }
-        labels(first: 250) { nodes { name } pageInfo { hasNextPage } }
-      }
+      nodes { """ + FIELDS + """ }
       pageInfo { hasNextPage endCursor }
     }
   }
+}
+"""
+ISSUE_QUERY = """
+query SaarangIssue($id: String!) {
+  issue(id: $id) { """ + FIELDS + """ }
 }
 """
 
@@ -47,6 +55,9 @@ class Ticket:
     description: Optional[str]
     url: str
     updated_at: str
+
+    def fingerprint(self):
+        return hashlib.sha256(json.dumps(vars(self), sort_keys=True).encode()).hexdigest()
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -66,8 +77,9 @@ def api_key():
     return key
 
 
-def fetch(team, after, key, timeout):
-    payload = json.dumps({"query": QUERY, "variables": {"team": team, "after": after}})
+def fetch(team, after, key, timeout, issue_id=None):
+    variables = {"id": issue_id} if issue_id else {"team": team, "after": after}
+    payload = json.dumps({"query": ISSUE_QUERY if issue_id else QUERY, "variables": variables})
     request = urllib.request.Request("https://api.linear.app/graphql", data=payload.encode(),
                                      headers={"Authorization": key, "Content-Type": "application/json"})
     try:
@@ -96,7 +108,8 @@ def parse_ticket(node, team):
         if not isinstance(node[key], str) or not node[key].strip():
             raise IntakeError("Missing Linear issue fields")
     url = urlsplit(node["url"])
-    if url.scheme != "https" or url.netloc != "linear.app" or "/issue/" not in url.path:
+    if (url.scheme != "https" or url.netloc != "linear.app"
+            or url.path.partition("/issue/")[2].split("/")[0] != node["identifier"]):
         raise IntakeError("Unexpected Linear issue URL")
     if datetime.fromisoformat(node["updatedAt"].replace("Z", "+00:00")).tzinfo is None:
         raise IntakeError("Invalid Linear timestamp")
@@ -110,23 +123,26 @@ def parse_ticket(node, team):
 preview_lock = threading.Lock()
 
 
-def preview(team):
+def preview(team, issue_id=None):
     """Read the current pages on demand. Linear pagination is not a point-in-time snapshot."""
     if not team or not team.strip():
         raise IntakeError("Specify a Linear team ID")
     if not preview_lock.acquire(blocking=False):
         raise IntakeError("A Linear preview is already running")
     try:
-        return run_preview(team)
+        return run_preview(team, issue_id) if issue_id else run_preview(team)
     finally:
         preview_lock.release()
 
 
-def run_preview(team):
+def run_preview(team, issue_id=None):
     """Bound the entire HTTP exchange, including DNS and slowly streamed responses."""
     reader, writer = os.pipe()
     try:
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader)],
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader)]
+        if issue_id:
+            command.append(issue_id)
+        result = subprocess.run(command,
                                 pass_fds=(reader,), capture_output=True, timeout=27, check=True)
         payload = json.loads(result.stdout)
         if "error" in payload:
@@ -141,7 +157,7 @@ def run_preview(team):
         os.close(writer)
 
 
-def read_issues(team):
+def read_issues(team, issue_id=None):
     deadline = time.monotonic() + 25
     key = api_key()
     tickets = {}
@@ -152,15 +168,21 @@ def read_issues(team):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise IntakeError("Linear preview timed out")
-            result = fetch(team, cursor, key, min(10, remaining))
+            result = fetch(team, cursor, key, min(10, remaining), issue_id)
             if time.monotonic() >= deadline:
                 raise IntakeError("Linear preview timed out")
             if result.get("errors"):
                 raise IntakeError("Linear rejected the preview query")
-            selected = result["data"]["team"]
-            if selected["id"] != team:
-                raise IntakeError("Unexpected Linear team")
-            issues = selected["issues"]
+            if issue_id:
+                issue = result["data"]["issue"]
+                if issue["id"] != issue_id:
+                    raise IntakeError("Unexpected Linear issue")
+                issues = {"nodes": [issue], "pageInfo": {"hasNextPage": False}}
+            else:
+                selected = result["data"]["team"]
+                if selected["id"] != team:
+                    raise IntakeError("Unexpected Linear team")
+                issues = selected["issues"]
             if not isinstance(issues["nodes"], list):
                 raise IntakeError("Invalid Linear issue list")
             for node in issues["nodes"]:
@@ -192,6 +214,21 @@ def configured_team():
         return None
 
 
+def configured_repository():
+    name = os.environ.get("SAARANG_REPOSITORY", "").strip()
+    if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", name):
+        return name.lower()
+    return None
+
+
+def read_current(issue_id):
+    team = configured_team()
+    if not team or not isinstance(issue_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", issue_id):
+        raise ValueError("Check the Linear team and issue ID")
+    tickets = preview(team, issue_id)
+    return tickets[0] if tickets else None
+
+
 def watch_host(descriptor):
     # The write end belongs only to the backend. EOF means the desktop has quit.
     os.read(descriptor, 1)
@@ -201,6 +238,6 @@ def watch_host(descriptor):
 if __name__ == "__main__":
     threading.Thread(target=watch_host, args=(int(sys.argv[2]),), daemon=True).start()
     try:
-        print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1])]}))
+        print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1], *sys.argv[3:])]}))
     except IntakeError as error:
         print(json.dumps({"error": str(error)}))

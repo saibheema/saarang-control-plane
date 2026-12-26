@@ -30,6 +30,8 @@ The desktop uses a private loopback API and a per-launch session. For browser de
 
 Set `LINEAR_TEAM_ID` to the team UUID. In macOS Keychain Access, create a password item named `Saarang Linear` with account `api` and a read-only Linear API key as the password. Run `mac/.build/Saarang.app/Contents/MacOS/Saarang` from that environment or use `python3 -m saarang serve`. Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. The backend reads the key from Keychain on demand.
 
+For import, set `SAARANG_REPOSITORY` to the GitHub owner and repository, such as `owner/project`, in the same launch environment. Expand a previewed issue and click **Import issue**. The backend re-reads the issue, checks eligibility and compares the displayed revision before saving it. Reimporting the same version reuses the job. A newer version invalidates approvals. An imported issue can be queued while Off. Change the issue in Linear to revise its requirements. Real issue text is stored in the local SQLite journal. The tracker adapter uses read-only access.
+
 ## GitHub-hosted fixture
 
 The optional GitHub Actions worker runs the same built-in fixture in the public Saarang repository. It sends a random correlation ID to the `saarang-worker-v1` tag, checks the workflow and commit and retrieves a matching evidence artifact. The draft is still simulated. This mode requires GitHub CLI access to dispatch the workflow in `saibheema/saarang-control-plane`.

@@ -19,12 +19,15 @@ issue = {"id": "alpha", "team": {"id": "11111111-1111-4111-8111-111111111111"}, 
          "labels": {"nodes": [{"name": "saarang"}]}}
 response = {"data": {"team": {"id": "11111111-1111-4111-8111-111111111111", "issues": {
     "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
-with patch.object(linear, "fetch", return_value=response), patch.object(linear, "api_key", return_value="test-key"), \
+def fetch(team, after, key, timeout, issue_id):
+    return {"data": {"issue": issue}} if issue_id else response
+with patch.object(linear, "fetch", fetch), patch.object(linear, "api_key", return_value="test-key"), \
         patch.object(linear, "run_preview", linear.read_issues):
     server.serve(Path(sys.argv[1]))
 `;
   const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],
-                       {env: {...process.env, LINEAR_TEAM_ID: "11111111-1111-4111-8111-111111111111"}});
+                       {env: {...process.env, SAARANG_REPOSITORY: "owner/project",
+                              LINEAR_TEAM_ID: "11111111-1111-4111-8111-111111111111"}});
   let browser;
   try {
     const [line] = await once(server.stdout, "data");
@@ -99,6 +102,15 @@ with patch.object(linear, "fetch", return_value=response), patch.object(linear, 
     await page.reload();
     await click("Jobs");
     await page.getByText("Demo draft").waitFor();
+    await click("Linear");
+    await click("Preview issues");
+    await page.getByText("TEST-1 · Fix labels").click();
+    await click("Import issue");
+    await page.getByText("TEST-1 · owner/project").waitFor();
+    await page.getByText("Queued", {exact: true}).waitFor();
+    await page.reload();
+    await click("Jobs");
+    await page.getByText("TEST-1", {exact: true}).waitFor();
     assert.deepEqual(errors, []);
     console.log("Desktop workflow passed");
   } finally {

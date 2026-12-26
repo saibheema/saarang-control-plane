@@ -62,7 +62,7 @@ function openJob(id) {
 
 function card(job) {
   const node = button("", () => openJob(job.id), "card");
-  node.append(element("small", "Job " + job.id),
+  node.append(element("small", job.linear?.identifier || "Job " + job.id),
               element("strong", job.task),
               group("row", element("span", states[job.state]),
                     element("small", "Rev " + job.revision, "push")));
@@ -187,6 +187,10 @@ function detail() {
     plan.append(element("p", job.plan.change || job.plan.question || job.plan.error));
     for (const check of job.plan.checks || []) plan.append(element("p", check, "muted"));
   }
+  if (job.linear) {
+    plan.append(element("p", job.linear.identifier + " · " + job.repository),
+                element("p", job.linear.url, "muted"));
+  }
   if (job.pr) plan.append(element("p", job.pr, "good"));
   if (job.executor === "cloud") {
     plan.append(element("p", "GitHub Actions"));
@@ -195,7 +199,7 @@ function detail() {
     }
   }
   plan.append(actions);
-  if (["held", "blocked", "design", "review"].includes(job.state)) {
+  if (!job.linear && ["held", "blocked", "design", "review"].includes(job.state)) {
     const edit = element("details");
     edit.dataset.job = String(job.id);
     edit.dataset.approval = original;
@@ -258,23 +262,47 @@ function linearPreview() {
     return;
   }
   const results = group("timeline");
+  const repository = data.repository;
+  async function linearRequest(path, payload) {
+    const response = await fetch(path, {
+      method: "POST", body: JSON.stringify(payload),
+      headers: {"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+      signal: AbortSignal.timeout(30000)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    return result;
+  }
   const refresh = button("Preview issues", async () => {
     refresh.disabled = true;
     results.replaceChildren(element("p", "Loading issues…"));
     try {
-      const response = await fetch("/linear/preview", {
-        method: "POST", body: "{}",
-        headers: {"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
-        signal: AbortSignal.timeout(30000)
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error);
+      const result = await linearRequest("/linear/preview", {});
       results.replaceChildren(element("p", result.tickets.length + " eligible issues"));
       for (const ticket of result.tickets) {
         const issue = element("details");
         issue.append(element("summary", ticket.identifier + " · " + ticket.title),
                      element("small", "Updated " + ticket.updated_at),
                      element("p", ticket.description || ""), element("p", ticket.url));
+        if (repository) {
+          const notice = element("p");
+          const submit = button("Import issue", async () => {
+            submit.disabled = true;
+            notice.textContent = "Checking the current issue…";
+            try {
+              const imported = await linearRequest("/linear/import", {
+                id: ticket.id, fingerprint: ticket.fingerprint, repository
+              });
+              const snapshot = await request("/snapshot");
+              if (snapshot && view.contains(issue)) openJob(imported.job);
+            } catch (failure) {
+              notice.textContent = failure.message;
+            } finally {
+              submit.disabled = false;
+            }
+          }, "primary");
+          issue.append(submit, notice);
+        }
         results.append(issue);
       }
     } catch (failure) {
@@ -283,7 +311,9 @@ function linearPreview() {
       refresh.disabled = false;
     }
   });
-  panel.append(element("p", "Unstarted issues labeled saarang · Read only"), refresh, results);
+  panel.append(element("p", "Unstarted issues labeled saarang"),
+               element("p", repository || "Set SAARANG_REPOSITORY to owner/repository to enable import."),
+               refresh, results);
 }
 
 function render() {
@@ -311,7 +341,7 @@ function render() {
     Spend: () => element("p", "No model calls in demo mode. Local compute is unmetered."),
     Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
       " · Local SQLite · Offline fixture"),
-    Repositories: () => element("p", "Label normalization · Local fixture · labels.py")
+    Repositories: () => element("p", data.repository || "Label normalization · Local fixture · labels.py")
   };
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }

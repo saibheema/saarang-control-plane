@@ -7,10 +7,11 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
+from datetime import datetime
 from pathlib import Path
 
-from . import cloud, fixture
+from . import cloud, fixture, linear
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
@@ -39,6 +40,11 @@ CREATE TABLE IF NOT EXISTS publications (
 );
 CREATE TABLE IF NOT EXISTS cloud_jobs (
     job INTEGER PRIMARY KEY REFERENCES jobs(id)
+);
+CREATE TABLE IF NOT EXISTS linear_inputs (
+    job INTEGER NOT NULL REFERENCES jobs(id), revision INTEGER NOT NULL,
+    repository TEXT NOT NULL, ticket TEXT NOT NULL,
+    PRIMARY KEY(job, revision)
 );
 CREATE TABLE IF NOT EXISTS dispatches (
     request TEXT PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
@@ -159,7 +165,41 @@ class Store:
         with self.dispatch_lock:
             return self._file(task, ticket, revision, delivery, source, executor)
 
-    def _file(self, task, ticket, revision, delivery, source, executor):
+    def import_linear(self, ticket, repository):
+        """Bind a provider revision and queue transition in the same transaction."""
+        if ticket.team != linear.configured_team() or repository != linear.configured_repository() or not repository:
+            raise Conflict("Check the Linear team and repository mapping")
+        identity = f"{ticket.team}:{ticket.id}"
+        task = ticket.title + ("\n\n" + ticket.description if ticket.description else "")
+        with self.dispatch_lock, self.transaction() as db:
+            current = db.execute("SELECT * FROM jobs WHERE ticket=?", ("linear:" + identity,)).fetchone()
+            revision = 1
+            if current:
+                prior = self.linear_input(db, current)
+                if not prior or prior["repository"] != repository:
+                    raise Conflict("The issue is already mapped to another repository")
+                previous = prior["ticket"]
+                if previous == ticket:
+                    return current["id"]
+                timestamp = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if timestamp(ticket.updated_at) <= timestamp(previous.updated_at):
+                    raise Conflict("Stale or conflicting Linear issue. Refresh the preview.")
+                revision = current["revision"] + 1
+            job = self._file(task, identity, revision, None, "linear", "local", db)
+            db.execute("INSERT INTO linear_inputs VALUES (?,?,?,?)",
+                       (job, revision, repository, encode(vars(ticket))))
+            event(db, job, "Linear import", {"identifier": ticket.identifier, "revision": revision,
+                                             "repository": repository, "updated_at": ticket.updated_at})
+            return job
+
+    def linear_input(self, db, row):
+        item = db.execute("SELECT repository,ticket FROM linear_inputs WHERE job=? AND revision=?",
+                          (row["id"], row["revision"])).fetchone()
+        if item:
+            return {"repository": item["repository"], "ticket": linear.Ticket(**json.loads(item["ticket"]))}
+        return None
+
+    def _file(self, task, ticket, revision, delivery, source, executor, transaction=None):
         task = task.strip()
         if ticket is not None and (not isinstance(ticket, str) or not ticket.strip()):
             raise ValueError("Invalid ticket identifier")
@@ -175,7 +215,7 @@ class Store:
             raise ValueError("Unknown executor")
         if executor == "cloud" and not self.cloud_enabled:
             raise Conflict("Cloud execution is disabled")
-        with self.transaction() as db:
+        with (nullcontext(transaction) if transaction is not None else self.transaction()) as db:
             if delivery:
                 fingerprint = digest([ticket, revision, task, executor])
                 seen = db.execute("SELECT job,fingerprint FROM deliveries WHERE source=? AND delivery=?",
@@ -585,8 +625,20 @@ class Store:
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 return False
             remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
+            imported = self.linear_input(db, row)
         try:
-            if row["state"] == "planning":
+            if imported:
+                ticket = imported["ticket"]
+                if ticket.team != linear.configured_team() or imported["repository"] != linear.configured_repository():
+                    raise Conflict("Restore the original Linear team and repository mapping")
+                if linear.read_current(ticket.id) != ticket:
+                    raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
+                if row["state"] == "planning":
+                    result = {"question": "Configure the repository worker to plan this issue."}
+                    state = "blocked"
+                else:
+                    raise Conflict("Repository worker unavailable")
+            elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
                 state = "design" if row["task"] == fixture.TASK else "blocked"
             else:
@@ -635,6 +687,8 @@ class Store:
             if expected != approval(row):
                 raise Conflict("Job changed. Refresh before acting.")
             state = row["state"]
+            if self.linear_input(db, row) and action in ("revise", "fresh"):
+                raise Conflict("Edit the issue in Linear and import the new revision")
             if action in ("resume", "handback") and db.execute(
                     "SELECT 1 FROM dispatches WHERE job=? AND conclusion IS NULL", (job_id,)).fetchone():
                 raise Conflict("Confirm cloud termination before resuming")
@@ -711,6 +765,11 @@ class Store:
                 job["approval"] = approval(row)
                 remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
                 job["executor"] = "cloud" if remote else "local"
+                imported = self.linear_input(db, row)
+                if imported:
+                    job["executor"] = "repository"
+                    job["repository"] = imported["repository"]
+                    job["linear"] = vars(imported["ticket"])
                 dispatch = db.execute("SELECT run,conclusion FROM dispatches WHERE job=? ORDER BY rowid DESC",
                                       (row["id"],)).fetchone()
                 if dispatch:
