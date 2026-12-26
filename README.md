@@ -26,6 +26,10 @@ The app starts Off. Choose **Use sample task**, **Create job**, then **On**. App
 
 The desktop uses a private loopback API and a per-launch session. For browser development, use `python3 -m saarang serve` and open the printed local URL. Treat the URL as a credential. To run the UI test, install Playwright in a separate development environment and make its Node package available to `tests/desktop.cjs`.
 
+## Linear preview
+
+Set `LINEAR_TEAM_ID` to the team UUID. Store a read-only Linear API key in `~/.saarang/linear.key` with permissions `0600`. Run `mac/.build/Saarang.app/Contents/MacOS/Saarang` from that environment or use `python3 -m saarang serve`. Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. Only the Python backend reads the key file.
+
 ## GitHub-hosted fixture
 
 The optional GitHub Actions worker runs the same built-in fixture in the public Saarang repository. It sends a random correlation ID to the `saarang-worker-v1` tag, checks the workflow and commit and retrieves a matching evidence artifact. The draft is still simulated. This mode requires GitHub CLI access to dispatch the workflow in `saibheema/saarang-control-plane`.

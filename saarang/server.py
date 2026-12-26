@@ -1,6 +1,7 @@
 """Single-user desktop bridge. The Mac starts this process and owns its lifetime."""
 import fcntl
 import json
+import os
 import secrets
 import signal
 import socket
@@ -13,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cloud, fixture
+from . import cloud, fixture, linear
 from .store import Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -209,6 +210,7 @@ class Runner:
     def snapshot(self):
         data = self.store.snapshot()
         data["sample"] = fixture.TASK
+        data["linear_team"] = os.environ.get("LINEAR_TEAM_ID", "").strip()
         data["runner"] = self.thread.is_alive()
         data["fault"] = self.fault
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
@@ -289,10 +291,19 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw)
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if self.path == "/linear/preview":
+                # Keep provider I/O outside the runner lock so Off stays responsive.
+                team = os.environ.get("LINEAR_TEAM_ID", "").strip()
+                if not team:
+                    raise ValueError("Set LINEAR_TEAM_ID before starting Saarang")
+                tickets = linear.preview(team)
+                return self.reply({"tickets": [vars(ticket) for ticket in tickets]})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
             with self.server.controls:
                 data = self.server.runner.request(self.path, payload)
+        except linear.IntakeError as error:
+            return self.reply({"error": str(error)}, 502)
         except (OSError, sqlite3.Error, RuntimeError):
             return self.reply({"error": "Local storage unavailable"}, 503)
         except (KeyError, TypeError, ValueError, AttributeError) as error:

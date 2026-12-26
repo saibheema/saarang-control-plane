@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
-from saarang import fixture
+from saarang import fixture, linear
 from saarang.server import Runner, create_server, serve
 
 
@@ -51,6 +51,40 @@ class Desktop(unittest.TestCase):
             with self.assertRaises(HTTPError) as failure:
                 self.request(path, None if path == "/snapshot" else {}, Authorization="Bearer bad")
             self.assertEqual(failure.exception.code, 403)
+
+    def test_linear_preview_is_private_and_does_not_enqueue(self):
+        ticket = linear.Ticket("team", "id", "TEST-1", "Fix labels", "Description",
+                               "https://linear.app/test/issue/TEST-1", "2026-12-01")
+        with patch.dict("os.environ", LINEAR_TEAM_ID="team"), \
+                patch.object(linear, "preview", return_value=[ticket]) as preview:
+            with self.assertRaises(HTTPError) as denied:
+                self.request("/linear/preview", {}, Authorization="Bearer bad")
+            self.assertEqual(denied.exception.code, 403)
+            result = self.request("/linear/preview", {"team": "other"})
+            preview.assert_called_once_with("team")
+            self.assertEqual(result["tickets"], [vars(ticket)])
+            snapshot = self.request("/snapshot")
+            self.assertEqual(snapshot["jobs"], [])
+            self.assertEqual(snapshot["mode"], "off")
+            self.assertNotIn("private-key", json.dumps(snapshot))
+
+    def test_off_during_linear_preview(self):
+        entered, release = threading.Event(), threading.Event()
+        def pending(team):
+            entered.set()
+            release.wait(4)
+            return []
+        self.request("/power", {"mode": "on"})
+        with patch.dict("os.environ", LINEAR_TEAM_ID="team"), patch.object(linear, "preview", pending):
+            worker = threading.Thread(target=self.request, args=("/linear/preview", {}))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.request("/power", {"mode": "off"})["mode"], "off")
+                self.assertTrue(worker.is_alive())
+            finally:
+                release.set()
+                worker.join(5)
 
     def test_duplicate_file_request(self):
         payload = {"task": fixture.TASK, "ticket": "ABC-1", "delivery": "request-1"}

@@ -8,7 +8,22 @@ const assert = require("node:assert/strict");
 
 async function main() {
   const root = mkdtempSync(join(tmpdir(), "saarang-ui-"));
-  const server = spawn("python3", ["-m", "saarang", "serve", "--db", join(root, "demo.sqlite")]);
+  const host = `
+from pathlib import Path
+from unittest.mock import patch
+from saarang import linear, server
+import sys
+issue = {"id": "alpha", "team": {"id": "test-team"}, "identifier": "TEST-1", "title": "Fix labels",
+         "description": "<b>Untrusted text</b>", "url": "https://linear.app/test/issue/TEST-1",
+         "updatedAt": "2026-12-01", "archivedAt": None, "state": {"type": "unstarted"},
+         "labels": {"nodes": [{"name": "saarang"}]}}
+response = {"data": {"team": {"id": "test-team", "issues": {
+    "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
+with patch.object(linear, "fetch", return_value=response):
+    server.serve(Path(sys.argv[1]))
+`;
+  const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],
+                       {env: {...process.env, LINEAR_TEAM_ID: "test-team"}});
   let browser;
   try {
     const [line] = await once(server.stdout, "data");
@@ -20,6 +35,12 @@ async function main() {
     const click = name => page.getByRole("button", {name, exact: true}).click();
     await page.goto(line.toString().trim());
     await page.getByText("Demo · off").waitFor();
+    await click("Linear");
+    await click("Preview issues");
+    await page.getByText("TEST-1 · Fix labels").click();
+    await page.getByText("<b>Untrusted text</b>").waitFor();
+    await page.getByText("Updated 2026-12-01").waitFor();
+    await click("Home");
     await click("Use sample task");
     await page.getByRole("button", {name: "Create job"}).evaluate(button => {
       button.click();
