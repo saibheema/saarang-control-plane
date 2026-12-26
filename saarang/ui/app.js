@@ -454,6 +454,69 @@ function linearPreview() {
   }
 }
 
+function repositories() {
+  const existing = view.querySelector(".settings");
+  if (existing) {
+    existing.querySelector("[type=submit]").disabled = data.mode !== "off" || stopping;
+    return;
+  }
+  const panel = group("panel", element("h2", "Repository connection"));
+  const form = element("form", undefined, "settings");
+  const values = data.settings || {};
+  const fields = {};
+  function field(key, title, example) {
+    const input = element("input");
+    input.placeholder = example;
+    input.value = values[key] ?? (key === "repository" ? data.repository || "" : "");
+    input.autocomplete = "off";
+    const label = element("label", title);
+    label.append(input);
+    fields[key] = input;
+    form.append(label);
+  }
+  field("repository", "GitHub repository", "owner/repository");
+  const feedback = element("p");
+  const check = button("Check GitHub access", async () => {
+    check.disabled = true;
+    feedback.textContent = "Checking GitHub CLI access…";
+    const result = await request("/repository/check", {repository: fields.repository.value});
+    feedback.textContent = result ? result.repository + " · " + result.branch : "";
+    check.disabled = false;
+  });
+  check.type = "button";
+  form.append(group("row", check, feedback));
+  if (data.desktop) {
+    field("team", "Linear team UUID", "Optional");
+    const cloud = element("input");
+    cloud.type = "checkbox";
+    cloud.checked = values.cloud ?? data.cloud_enabled;
+    const label = element("label", "Enable GitHub Actions for the sample job");
+    label.prepend(cloud);
+    form.append(label, element("h2", "Repository verification"));
+    field("files", "Source paths", "src/client.ts,src/client.test.ts");
+    field("protected", "Protected paths", "src/client.test.ts");
+    field("command", "Test command", "python3 verify.py");
+    field("image", "Docker image ID", "sha256:…");
+    field("cases", "Acceptance cases file", "/absolute/path/cases.json");
+    const save = element("button", "Save settings", "primary");
+    save.type = "submit";
+    save.disabled = data.mode !== "off" || stopping;
+    const notice = element("p", "Save with the runner Off. Reopen Saarang to apply the settings.");
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const settings = {cloud: cloud.checked};
+      for (const [key, input] of Object.entries(fields)) settings[key] = input.value;
+      save.disabled = true;
+      const result = await request("/settings", {settings, generation: data.generation});
+      if (result) notice.textContent = "Saved. Quit and reopen Saarang to apply these settings.";
+      save.disabled = data.mode !== "off" || stopping;
+    };
+    form.append(group("row", save, notice));
+  }
+  panel.append(form);
+  view.replaceChildren(panel);
+}
+
 function render() {
   const status = stopping ? "stopping" : connected ? data.mode : "disconnected";
   window.webkit?.messageHandlers?.status?.postMessage(status);
@@ -473,6 +536,7 @@ function render() {
   view.className = page === "Home" ? "home" : "";
   if (page === "Home") return home();
   if (page === "Linear") return linearPreview();
+  if (page === "Repositories") return repositories();
   if (page === "Job") return detail();
   if (page === "Jobs" || page === "Inbox") return jobs();
   const report = {
@@ -487,8 +551,7 @@ function render() {
       })) : element("p", "No recorded model calls.");
     },
     Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
-      " · Local SQLite · Offline fixture"),
-    Repositories: () => element("p", data.repository || "Label normalization · Local fixture · labels.py")
+      " · Local SQLite · " + (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))
   };
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }
@@ -522,6 +585,10 @@ async function send(route, payload, epoch) {
     const result = await response.json();
     if (epoch !== stopEpoch) return;
     if (!response.ok) throw new Error(result.error);
+    if (route === "/repository/check") {
+      error.hidden = true;
+      return result;
+    }
     if (payload?.mode === "off") stopping = false;
     const changed = !connected || JSON.stringify(data) !== JSON.stringify(result);
     connected = true;

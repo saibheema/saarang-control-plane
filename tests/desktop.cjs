@@ -26,10 +26,11 @@ def create(team, uid, title, description, authorize):
     authorize()
     return linear.parse_ticket(dict(issue, id=uid, identifier="TEST-2", title=title, description=description,
                                     url="https://linear.app/test/issue/TEST-2"), team)
-with patch.object(linear, "write_issue", create), patch.object(linear, "fetch", fetch), \
+with patch.object(server.project, "github", return_value={"full_name":"owner/project","archived":False,"default_branch":"main"}), \
+        patch.object(linear, "write_issue", create), patch.object(linear, "fetch", fetch), \
         patch.object(linear, "api_key", return_value="test-key"), \
         patch.object(linear, "run_preview", linear.read_issues):
-    server.serve(Path(sys.argv[1]))
+    server.serve(Path(sys.argv[1]), desktop=True)
 `;
   const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],
                        {env: {...process.env, SAARANG_REPOSITORY: "owner/project",
@@ -127,6 +128,18 @@ with patch.object(linear, "write_issue", create), patch.object(linear, "fetch", 
     await click("Create Linear issue");
     await page.getByText("TEST-2 · owner/project").waitFor();
     await page.getByText("Runner · off").waitFor();
+    await click("Repositories");
+    await page.getByLabel("GitHub repository").fill("owner/project");
+    await click("Check GitHub access");
+    await page.getByText("owner/project · main").waitFor();
+    await page.getByLabel("Linear team UUID").fill("11111111-1111-4111-8111-111111111111");
+    await page.getByLabel("Enable GitHub Actions for the sample job").check();
+    await click("Save settings");
+    await page.getByText("Saved. Quit and reopen Saarang to apply these settings.").waitFor();
+    await page.reload();
+    await click("Repositories");
+    assert.equal(await page.getByLabel("GitHub repository").inputValue(), "owner/project");
+    assert.equal(await page.getByLabel("Enable GitHub Actions for the sample job").isChecked(), true);
     assert.deepEqual(errors, []);
     console.log("Desktop workflow passed");
   } finally {

@@ -42,6 +42,52 @@ class Desktop(unittest.TestCase):
         with urlopen(request, timeout=4) as response:
             return json.load(response)
 
+    def test_saved_workspace_activates_on_next_desktop_launch(self):
+        path = self.server.runner.store.path.with_name("settings.sqlite")
+        team = "11111111-1111-4111-8111-111111111111"
+        settings = {"repository": "Owner/Project", "cloud": True, "team": team, "files": "client.ts",
+                    "protected": "", "command": "node verify.js", "image": "", "cases": ""}
+        with patch.dict("os.environ", {}, clear=True):
+            runner = Runner(path, desktop=True)
+            try:
+                request = {"settings": settings, "generation": runner.snapshot()["generation"]}
+                with self.assertRaises(ValueError):
+                    runner.request("/settings", {**request, "settings": {**settings, "token": "private"}})
+                result = runner.request("/settings", request)
+                self.assertIsNone(result["repository"])
+                self.assertFalse(result["cloud_enabled"])
+                with self.assertRaises(ValueError):
+                    runner.request("/settings", request)
+                runner.power("on")
+                with self.assertRaises(ValueError):
+                    runner.request("/settings", {**request, "generation": runner.snapshot()["generation"]})
+            finally:
+                runner.close()
+            runner = Runner(path, desktop=True)
+            try:
+                result = runner.snapshot()
+                self.assertEqual(result["mode"], "off")
+                self.assertEqual(result["repository"], "owner/project")
+                self.assertTrue(result["cloud_enabled"])
+                self.assertTrue(result["linear_configured"])
+                self.assertFalse(result["publishing_enabled"])
+                self.assertEqual(result["settings"]["files"], "client.ts")
+            finally:
+                runner.close()
+
+    def test_repository_probe_is_authenticated_and_read_only(self):
+        with patch("saarang.project.github", return_value={"full_name": "owner/project", "archived": False,
+                                                          "default_branch": "main"}) as github:
+            with self.assertRaises(HTTPError):
+                self.request("/repository/check", {"repository": "owner/project"}, Authorization="Bearer bad")
+            with self.assertRaises(HTTPError):
+                self.request("/repository/check", {"repository": "owner/project/../../other"})
+            github.assert_not_called()
+            result = self.request("/repository/check", {"repository": "Owner/Project"})
+            self.assertEqual(result, {"repository": "owner/project", "branch": "main"})
+            self.assertEqual(github.call_args.args[0], "repos/owner/project")
+            self.assertFalse(self.server.runner.snapshot()["jobs"])
+
     def test_loopback_binding_does_not_require_dns(self):
         path = self.server.runner.store.path.with_name("independent.sqlite")
         with patch("socket.getfqdn", side_effect=AssertionError("Unexpected DNS lookup")):

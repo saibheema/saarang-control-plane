@@ -26,6 +26,8 @@ The app starts Off. Choose **Use sample task**, **Create job**, then **On**. App
 
 The desktop uses a private loopback API and a per-launch session. For browser development, use `python3 -m saarang serve` and open the printed local URL. Treat the URL as a credential. To run the UI test, install Playwright in a separate development environment and make its Node package available to `tests/desktop.cjs`.
 
+Open **Repositories** to enter a GitHub repository and use **Check GitHub access**. This read-only check uses GitHub CLI and shows the default branch. The Mac app can save the repository, team UUID, test configuration and GitHub Actions preference in the local journal. Save while Off, then quit and reopen Saarang. Explicit launch variables and the `--cloud` flag take precedence. Keep keys in Keychain and use GitHub CLI for authentication.
+
 ## Linear preview
 
 Set `LINEAR_TEAM_ID` to the team UUID. In macOS Keychain Access, create a password item named `Saarang Linear` with account `api` and a read-only Linear API key as the password. Run `mac/.build/Saarang.app/Contents/MacOS/Saarang` from that environment or use `python3 -m saarang serve`. Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. The backend reads the key from Keychain on demand.

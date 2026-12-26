@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cloud, fixture, linear, project, publish
+from . import cloud, fixture, linear, project, publish, workspace
 from .store import Conflict, Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -25,13 +25,18 @@ class Runner:
     shutdown_timeout = 45
     startup_timeout = 30
 
-    def __init__(self, path, cloud_enabled=False):
+    def __init__(self, path, cloud_enabled=False, desktop=False):
         budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
         try:
             self.store = Store(path, cloud_enabled)
             self.owner = self.store.path.with_suffix(".runner.lock").open("a")
             try:
                 fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.desktop = desktop
+                self.saved_settings = self.store.workspace()
+                if desktop and self.saved_settings:
+                    workspace.activate(self.saved_settings)
+                    self.store.cloud_enabled = cloud_enabled or self.saved_settings["cloud"]
                 self.store.power("off")
                 # An attached Docker CLI can hold the lock until its container is removed.
                 for name in self.store.pending_workers():
@@ -228,6 +233,15 @@ class Runner:
             self.store.file(payload["task"], ticket=payload.get("ticket"),
                             revision=payload.get("revision", 1), delivery=payload.get("delivery"),
                             executor=payload.get("executor", "local"))
+        elif route == "/settings":
+            if not self.desktop:
+                raise Conflict("Open the Mac app to save settings")
+            values = workspace.validate(payload["settings"])
+            with self.linear_lock, self.lock:
+                if self.closed.is_set() or self.stopping or not self.idle.is_set():
+                    raise Conflict("Wait until the runner is idle")
+                self.store.save_workspace(values, payload["generation"])
+                self.saved_settings = values
         elif route == "/act":
             if self.stopping:
                 raise ValueError("Stop is pending")
@@ -249,6 +263,8 @@ class Runner:
         data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
         data["fault"] = self.fault
+        data["desktop"] = self.desktop
+        data["settings"] = self.saved_settings
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
         if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):
@@ -338,6 +354,9 @@ class Handler(BaseHTTPRequestHandler):
                 tickets = linear.preview(team)
                 return self.reply({"tickets": [{**vars(ticket), "fingerprint": ticket.fingerprint()}
                                                for ticket in tickets]})
+            if self.path == "/repository/check":
+                runner = self.server.runner
+                return self.reply(workspace.check_repository(payload["repository"], lambda: not runner.closed.is_set()))
             if self.path in ("/linear/create", "/linear/recover", "/linear/acknowledge"):
                 runner = self.server.runner
                 with runner.linear_lock:
@@ -394,14 +413,14 @@ class LoopbackServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address
 
 
-def create_server(path, cloud_enabled=False):
+def create_server(path, cloud_enabled=False, desktop=False):
     server = LoopbackServer(("127.0.0.1", 0), Handler)
     server.controls = threading.Lock()
     server.host = f"127.0.0.1:{server.server_port}"
     server.origin = "http://" + server.host
     server.token = secrets.token_urlsafe(32)
     try:
-        server.runner = Runner(path, cloud_enabled)
+        server.runner = Runner(path, cloud_enabled, desktop)
     except Exception:
         server.server_close()
         raise
@@ -415,7 +434,7 @@ def serve(path, desktop=False, cloud_enabled=False):
         ending.set()
 
     signal.signal(signal.SIGTERM, terminate)
-    with create_server(path, cloud_enabled) as server:
+    with create_server(path, cloud_enabled, desktop) as server:
         try:
             if desktop:
                 def watch_parent():

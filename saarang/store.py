@@ -20,6 +20,9 @@ CREATE TABLE IF NOT EXISTS machine (
     id INTEGER PRIMARY KEY CHECK (id=1),
     mode TEXT NOT NULL, generation INTEGER NOT NULL, expires REAL NOT NULL, boot TEXT
 );
+CREATE TABLE IF NOT EXISTS workspace (
+    id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL
+);
 INSERT OR IGNORE INTO machine VALUES(1, 'off', 0, 0, NULL);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY, nonce TEXT NOT NULL, ticket TEXT UNIQUE NOT NULL, task TEXT NOT NULL,
@@ -214,6 +217,25 @@ class Store:
             db.commit()
         finally:
             db.close()
+
+    def workspace(self):
+        with self.transaction() as db:
+            row = db.execute("SELECT settings FROM workspace WHERE id=1").fetchone()
+            return json.loads(row["settings"]) if row else {}
+
+    def save_workspace(self, values, generation):
+        with self.transaction() as db:
+            machine = self._machine(db)
+            if machine["mode"] != "off" or type(generation) is not int or machine["generation"] != generation:
+                raise Conflict("Turn Off and refresh before saving settings")
+            if (db.execute("SELECT 1 FROM docker_workers").fetchone()
+                    or db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone()
+                    or db.execute("SELECT 1 FROM draft_intents").fetchone()
+                    or db.execute("SELECT 1 FROM linear_creations WHERE job IS NULL AND sent=1").fetchone()):
+                raise Conflict("Resolve pending work before changing the workspace")
+            db.execute("INSERT OR REPLACE INTO workspace VALUES (1,?)", (encode(values),))
+            db.execute("UPDATE machine SET generation=generation+1 WHERE id=1")
+            event(db, None, "Workspace saved", {"repository": values["repository"], "cloud": values["cloud"]})
 
     def file(self, task, ticket=None, revision=1, delivery=None, source="demo", executor="local"):
         with self.dispatch_lock:

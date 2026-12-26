@@ -292,15 +292,15 @@ def read_issues(team, issue_id=None):
     raise IntakeError("Too many pages for one preview")
 
 
-def configured_team():
+def configured_team(value=None):
     try:
-        return str(UUID(os.environ.get("LINEAR_TEAM_ID", "").strip()))
+        return str(UUID((os.environ.get("LINEAR_TEAM_ID", "") if value is None else value).strip()))
     except ValueError:
         return None
 
 
-def configured_repository():
-    name = os.environ.get("SAARANG_REPOSITORY", "").strip()
+def configured_repository(value=None):
+    name = (os.environ.get("SAARANG_REPOSITORY", "") if value is None else value).strip()
     if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}", name):
         return name.lower()
     return None

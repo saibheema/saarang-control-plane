@@ -59,9 +59,9 @@ def observation(text):
     return json.loads(text, object_pairs_hook=unique, parse_float=decimal.Decimal, parse_constant=invalid)
 
 
-def cases():
+def cases(path=None):
     """Keep acceptance inputs and expected values on the host, outside the checkout."""
-    path = os.environ.get("SAARANG_CASES_FILE", "").strip()
+    path = (os.environ.get("SAARANG_CASES_FILE", "") if path is None else path).strip()
     if not path:
         return {}
     try:
@@ -85,16 +85,17 @@ def case_digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def settings():
-    paths = [name.strip() for name in os.environ.get("SAARANG_PLAN_FILES", "").split(",") if name.strip()]
-    command = os.environ.get("SAARANG_TEST_COMMAND", "").strip()
+def settings(values=None):
+    env = os.environ if values is None else values
+    paths = [name.strip() for name in env.get("SAARANG_PLAN_FILES", "").split(",") if name.strip()]
+    command = env.get("SAARANG_TEST_COMMAND", "").strip()
     if not paths or not command:
         return None
     if len(paths) > 5 or len(command) > 1024 or any(
             not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or
             any(part in ("", ".", "..") for part in name.split("/")) for name in paths):
         raise PlanningError("Check the configured project files and test command")
-    image = os.environ.get("SAARANG_TEST_IMAGE", "").strip()
+    image = env.get("SAARANG_TEST_IMAGE", "").strip()
     if len(set(name.casefold() for name in paths)) != len(paths) or not all(name.isascii() for name in paths):
         raise PlanningError("Project paths must be distinct on case-insensitive disks")
     prefixes = {}
@@ -108,12 +109,12 @@ def settings():
     protected = [name for name in paths if any(
         item.lower() in ("test", "tests", "__tests__") or item.lower().startswith("test_")
         or ".test." in item.lower() or ".spec." in item.lower() for item in name.split("/"))]
-    explicit = [name.strip() for name in os.environ.get("SAARANG_TEST_FILES", "").split(",") if name.strip()]
+    explicit = [name.strip() for name in env.get("SAARANG_TEST_FILES", "").split(",") if name.strip()]
     explicit.extend(path for path in shlex.split(command) if path in paths)
-    checks = [name.strip() for name in os.environ.get("SAARANG_EXPECTED_CHECKS", "").split(",") if name.strip()]
+    checks = [name.strip() for name in env.get("SAARANG_EXPECTED_CHECKS", "").split(",") if name.strip()]
     if len(set(checks)) != len(checks):
         raise PlanningError("Duplicate check names")
-    examples = cases()
+    examples = cases() if values is None else cases(env.get("SAARANG_CASES_FILE", ""))
     if examples:
         if checks and set(checks) != set(examples):
             raise PlanningError("Configured checks do not match the acceptance cases")
