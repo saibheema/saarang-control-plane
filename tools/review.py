@@ -47,7 +47,9 @@ def main():
     data = json.dumps(source, sort_keys=True)
     print("Snapshot", hashlib.sha256(data.encode()).hexdigest(), flush=True)
     tests = subprocess.run(["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
-                           capture_output=True, text=True, check=True)
+                           capture_output=True, text=True)
+    if tests.returncode:
+        raise SystemExit(tests.stderr)
     demo = subprocess.run(["python3", "-m", "saarang", "demo"],
                           capture_output=True, text=True, check=True)
     context = (f"Phase: {args.phase}\nHost: {platform.system()} {platform.machine()}\nCriteria: {args.criteria}\n"

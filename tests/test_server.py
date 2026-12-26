@@ -169,6 +169,7 @@ class Desktop(unittest.TestCase):
 
     def test_close_on_database_failure(self):
         runner = self.server.runner
+        runner.shutdown_timeout = 0.2
         with patch.object(runner.store, "power", side_effect=sqlite3.OperationalError("busy")):
             with self.assertRaises(sqlite3.OperationalError):
                 runner.close()

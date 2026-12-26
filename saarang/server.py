@@ -123,6 +123,8 @@ class Runner:
                 cloud.shutdown_deadline.reset(budget)
 
         self.store.stop_requested.set()
+        self.closed.set()
+        self.wake.set()
         task = threading.Thread(target=shutdown, daemon=True)
         task.start()
         task.join(max(0, deadline-time.monotonic()) + 0.1)
@@ -143,8 +145,6 @@ class Runner:
                             raise
                         time.sleep(min(0.2, max(0, deadline-time.monotonic())))
             finally:
-                self.closed.set()
-                self.wake.set()
                 self.thread.join(max(0, deadline-time.monotonic()))
                 if self.thread.is_alive():
                     raise RuntimeError("Worker stop unconfirmed")
