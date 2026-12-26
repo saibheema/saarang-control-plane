@@ -156,6 +156,7 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")
         record = self.store.pending_cloud()
         self.run_info["status"] = "in_progress"
+        record["run"] = 123
         with patch.object(cloud, "api", side_effect=[self.run_info, {}]) as api:
             self.assertFalse(cloud.cancel(record))
             self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
@@ -234,6 +235,20 @@ class HostedFixture(unittest.TestCase):
         self.assertIsNone(reopened.pending_cloud())
         self.assertEqual(reopened.snapshot()["events"][0]["kind"], "operator confirmed absent")
         self.assertIsNone(reopened.claim(reopened.power("on")))
+
+    def test_repair_wrong_persisted_id(self):
+        from saarang.__main__ import main
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 456)
+        self.run_info.update(display_title="Saarang abc")
+        args = ["saarang", "repair-run", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", self.api):
+            main()
+        record = self.store.pending_cloud()
+        self.assertEqual(record["run"], 123)
+        self.assertEqual(self.store.snapshot()["events"][0]["kind"], "cloud link corrected")
 
     def test_unbound_legacy_requires_operator_run_selection(self):
         token = self.store.claim(self.generation)
@@ -561,8 +576,10 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
             while not runner.owner.closed and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(runner.owner.closed)
-            recovered = Runner(self.store.path, cloud_enabled=True)
-            recovered.close()
+            pages = json.dumps([{"workflow_runs": [self.run_info]}])
+            with patch.object(cloud, "gh", return_value=pages):
+                recovered = Runner(self.store.path, cloud_enabled=True)
+                recovered.close()
         self.assertEqual(len(calls), 1)
         self.assertIsNone(self.store.pending_cloud())
         self.assertEqual(self.store.snapshot()["mode"], "off")

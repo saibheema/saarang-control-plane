@@ -24,7 +24,7 @@ def demo():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy"])
+    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy", "repair-run"])
     parser.add_argument("--run", type=int)
     parser.add_argument("--request")
     parser.add_argument("--desktop", action="store_true")
@@ -33,7 +33,7 @@ def main():
     args = parser.parse_args()
     if args.command == "demo":
         demo()
-    elif args.command in ("acknowledge-missing", "link-legacy"):
+    elif args.command in ("acknowledge-missing", "link-legacy", "repair-run"):
         import fcntl
         from . import cloud
         if not args.request:
@@ -44,8 +44,17 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
             record = store.pending_cloud()
-            if not record or record["request"] != args.request or record["run"]:
+            if not record or record["request"] != args.request:
                 parser.error("No unresolved dispatch with that ID")
+            if args.command == "repair-run":
+                if not record["run"] or not args.run or record["run"] == args.run:
+                    parser.error("Specify a new independently verified run ID with --run")
+                corrected = cloud.find_run({**record, "run": cloud.check_run_id(args.run)})
+                store.power("off")
+                store.repair_cloud_link(record, corrected["id"])
+                return
+            if record["run"]:
+                parser.error("A run ID is already recorded")
             if args.command == "link-legacy":
                 if not args.run:
                     parser.error("Specify the independently verified GitHub run ID with --run")

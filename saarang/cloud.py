@@ -148,7 +148,13 @@ def cancel(record, store=None):
         store.link_cloud(record["request"], run["id"])
     if run["status"] == "completed":
         return run["conclusion"]
-    api(f"{RUNS}/{run['id']}/cancel", {})
+    if store:
+        import fcntl
+        with store.path.with_name(store.path.name + ".worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            api(f"{RUNS}/{run['id']}/cancel", {}, lock_fd=lock.fileno())
+    else:
+        api(f"{RUNS}/{run['id']}/cancel", {})
     return None
 
 
@@ -168,6 +174,8 @@ def dispatch(store, token, active, lock_fd):
                      lock_fd=lock_fd)
     if "workflow_run_id" in result:
         record["run"] = check_run_id(result["workflow_run_id"])
+        if not active():
+            raise CloudError("Claim revoked")
         find_run(record)
         store.link_cloud(request_id, record["run"])
     deadline = time.monotonic() + 300

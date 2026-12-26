@@ -361,6 +361,16 @@ class Store:
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
             event(db, row["job"], "cloud ended", {"conclusion": conclusion})
 
+    def repair_cloud_link(self, record, run):
+        cloud.check_run_id(run)
+        with self.transaction() as db:
+            changed = db.execute("""UPDATE dispatches SET run=? WHERE request=? AND run=?
+                                    AND conclusion IS NULL""",
+                                 (run, record["request"], record["run"])).rowcount
+            if not changed:
+                raise Conflict("Dispatch changed before repair")
+            event(db, record["job"], "cloud link corrected", {"previous": record["run"], "run": run})
+
     def pending_cloud(self):
         with self.transaction() as db:
             row = db.execute("""SELECT d.*,r.ref,d.request IN (SELECT request FROM sent_dispatches) AS sent
