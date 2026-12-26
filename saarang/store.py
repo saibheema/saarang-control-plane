@@ -480,6 +480,18 @@ class Store:
             db.execute("UPDATE dispatch_refs SET ref=? WHERE request=? AND ref='legacy'",
                        (ref, request))
 
+    def bind_legacy_run(self, request, verified):
+        with self.transaction() as db:
+            current = db.execute("""SELECT d.job FROM dispatches d JOIN dispatch_refs r
+                                    ON r.request=d.request WHERE d.request=? AND d.run IS NULL
+                                    AND d.conclusion IS NULL AND r.ref='legacy'""", (request,)).fetchone()
+            if not current:
+                raise Conflict("Legacy dispatch changed")
+            self._observe(db, verified)
+            db.execute("UPDATE dispatches SET run=? WHERE request=?", (verified["id"], request))
+            db.execute("UPDATE dispatch_refs SET ref=? WHERE request=?", (verified["head_branch"], request))
+            event(db, current["job"], "legacy run linked", {"run": verified["id"], "ref": verified["head_branch"]})
+
     def acknowledge_missing(self, request, disproven_candidate=None):
         """Only for an operator who independently checked the project's Actions history."""
         with self.transaction() as db:

@@ -89,6 +89,8 @@ def checked_run(record, run, verify_head=True):
     if any(not isinstance(run.get(key), str) or not run[key].strip()
            for key in ("head_branch", "head_sha", "event", "display_title", "path")):
         raise CloudError("Malformed workflow identity")
+    if not re.fullmatch("[0-9a-f]{40}", run["head_sha"]):
+        raise CloudError("Malformed workflow commit")
     if run["status"] == "completed" and run["conclusion"] not in (
             "success", "cancelled", "failure", "timed_out", "skipped",
             "neutral", "action_required", "stale", "startup_failure"):
@@ -212,9 +214,7 @@ def resolve_legacy(store, record, run_id):
     if record["ref"] != "legacy" or record["run"]:
         raise CloudError("Expected an unbound historical dispatch")
     run = find_run({**record, "run": check_run_id(run_id)})
-    store.observe_attempt(run)
-    store.link_cloud(record["request"], run["id"])
-    store.bind_legacy_ref(record["request"], run["head_branch"])
+    store.bind_legacy_run(record["request"], run)
 
 
 def recover(record, active=None, store=None):

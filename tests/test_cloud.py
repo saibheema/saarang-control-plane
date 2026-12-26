@@ -338,6 +338,28 @@ class HostedFixture(unittest.TestCase):
                 patch.object(cloud, "api", side_effect=[dict(self.run_info, head_branch=None), other]):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
 
+    def test_broken_sha_is_not_a_disproven_candidate(self):
+        self.run_info.update(display_title="Saarang abc", head_sha="invalid")
+        with self.assertRaises(cloud.CloudError) as failure:
+            cloud.checked_run({"run": 123, "head": self.head, "request": "abc"}, self.run_info)
+        self.assertNotIsInstance(failure.exception, cloud.IdentityMismatch)
+
+    def test_failed_legacy_binding_rolls_back_entire_observation(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", head_branch="main", run_attempt=2)
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+            db.execute("""CREATE TRIGGER interrupt_binding BEFORE UPDATE OF ref ON dispatch_refs
+                          BEGIN SELECT RAISE(ABORT,'failure'); END""")
+        with patch.object(cloud, "api", self.api):
+            with self.assertRaises(sqlite3.IntegrityError):
+                cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
+        reopened = Store(self.store.path)
+        self.assertIsNone(reopened.pending_cloud()["run"])
+        self.assertIsNone(reopened.observed_ref(123))
+
     def test_prior_ref_survives_next_ref_failure(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
