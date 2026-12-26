@@ -343,12 +343,14 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 456)
         self.run_info.update(display_title="Saarang abc")
+        self.store.record_duplicates("abc", [self.run_info, dict(self.run_info, id=456)])
         args = ["saarang", "repair-run", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
         wrong = dict(self.run_info, id=456, display_title="unrelated")
         with patch.object(sys, "argv", args), patch.object(cloud, "api", side_effect=[wrong, self.run_info]):
             main()
         record = self.store.pending_cloud()
         self.assertEqual(record["run"], 123)
+        self.assertEqual(self.store.duplicate_ids("abc"), [123])
         self.assertEqual(self.store.snapshot()["events"][0]["kind"], "cloud link corrected")
 
     def test_repair_rejects_active_run(self):
@@ -478,6 +480,22 @@ class HostedFixture(unittest.TestCase):
             fixture.advance(self.store, self.generation)
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
         self.assertIsNotNone(self.store.pending_cloud())
+
+    def test_partial_listing_retains_active_duplicate_across_restart(self):
+        def listing(*args):
+            if "--paginate" in args:
+                duplicate = dict(self.run_info, id=456, status="queued", conclusion=None)
+                return json.dumps([{"total_count": 3, "workflow_runs": [self.run_info, duplicate]}])
+            return self.artifact(*args)
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", listing):
+            fixture.advance(self.store, self.generation)
+        reopened = Store(self.store.path, cloud_enabled=True)
+        record = reopened.pending_cloud()
+        self.assertEqual(set(reopened.duplicate_ids(record["request"])), {123, 456})
+        duplicate = dict(self.run_info, id=456, status="queued", conclusion=None)
+        with patch.object(cloud, "api", side_effect=[self.run_info, duplicate, {}]) as api:
+            self.assertIsNone(cloud.cancel(record, reopened))
+            self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
 
     def test_ambiguous_discovery_persists_ids(self):
         token = self.store.claim(self.generation)

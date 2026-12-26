@@ -137,6 +137,7 @@ class Runner:
             raise error[0]
 
     def _shutdown(self, deadline):
+        local_deadline = min(deadline, time.monotonic()+self.shutdown_timeout/3) if self.store.cloud_enabled else deadline
         try:
             try:
                 while True:
@@ -144,9 +145,9 @@ class Runner:
                         self.power("off")
                         break
                     except sqlite3.Error:
-                        if time.monotonic() >= deadline:
+                        if time.monotonic() >= local_deadline:
                             raise
-                        time.sleep(min(0.2, max(0, deadline-time.monotonic())))
+                        time.sleep(min(0.2, max(0, local_deadline-time.monotonic())))
             finally:
                 self.thread.join(max(0, deadline-time.monotonic()))
                 if self.thread.is_alive():

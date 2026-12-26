@@ -143,7 +143,12 @@ def matching_runs(record, absence_check=False):
 def find_run(record, verify_head=True, absence_check=False, store=None):
     if record["run"]:
         return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
-    matches = matching_runs(record, absence_check)
+    try:
+        matches = matching_runs(record, absence_check)
+    except PartialListing as error:
+        if store and error.matches:
+            store.record_duplicates(record["request"], error.matches)
+        raise
     if len(matches) > 1:
         if store:
             store.record_duplicates(record["request"], matches)
@@ -270,7 +275,12 @@ def confirm_completion(store, record, active):
         raise CloudError("Run is still active")
     if not active():
         raise CloudError("Claim revoked")
-    matches = matching_runs({**record, "run": None})
+    try:
+        matches = matching_runs({**record, "run": None})
+    except PartialListing as error:
+        if error.matches:
+            store.record_duplicates(record["request"], error.matches)
+        raise
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
