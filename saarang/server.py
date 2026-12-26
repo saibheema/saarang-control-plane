@@ -289,6 +289,8 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(raw)
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if self.path == "/power" and payload.get("mode") == "off":
+                self.server.runner.store.stop_requested.set()
             with self.server.controls:
                 data = self.server.runner.request(self.path, payload)
         except (OSError, sqlite3.Error, RuntimeError):

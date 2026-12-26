@@ -187,11 +187,12 @@ class HostedFixture(unittest.TestCase):
 
     def test_malformed_title_prevents_completion(self):
         self.run_info.update(display_title="Saarang abc")
-        malformed = dict(self.run_info, id=456, display_title=None)
-        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, malformed]}])
-        with patch.object(cloud, "gh", return_value=pages):
-            with self.assertRaises(cloud.PartialListing):
-                cloud.matching_runs({"head": self.head, "request": "abc", "run": None})
+        for title in (None, "", "  "):
+            malformed = dict(self.run_info, id=456, display_title=title)
+            pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, malformed]}])
+            with patch.object(cloud, "gh", return_value=pages):
+                with self.assertRaises(cloud.PartialListing):
+                    cloud.matching_runs({"head": self.head, "request": "abc", "run": None})
 
     def test_discovery_survives_failed_individual_lookup(self):
         token = self.store.claim(self.generation)
@@ -333,6 +334,24 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "gh", return_value=pages), \
                 patch.object(cloud, "api", side_effect=[dict(self.run_info, head_branch=None), other]):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+
+    def test_prior_ref_survives_next_ref_failure(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        tagged = dict(self.run_info, id=456, head_branch=cloud.REF, conclusion="cancelled")
+        self.store.observe_matches("abc", [self.run_info, tagged])
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        with patch.object(cloud, "api", self.api):
+            cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
+        active = dict(self.run_info, id=789, status="queued", conclusion=None)
+        page = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, active]}])
+        with patch.object(cloud, "gh", side_effect=[page, cloud.CloudError("outage")]), \
+                patch.object(cloud, "api", side_effect=[self.run_info, tagged, {}]):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        self.assertIn(789, Store(self.store.path).duplicate_ids("abc"))
 
     def test_cancellation_attempted_for_all_matches(self):
         record = {"run": None, "head": self.head, "request": "abc", "sent": 1}

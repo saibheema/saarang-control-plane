@@ -68,6 +68,8 @@ def main():
                 cloud.resolve_legacy(store, record, args.run)
                 return
             if cloud.find_run(record, verify_head=False, absence_check=True, store=store):
+                if record["ref"] == "legacy":
+                    parser.error("Run found. Use link-legacy with the verified run ID.")
                 parser.error("Run found. Restart in cloud mode to reconcile.")
             candidate = store.cloud_candidate(args.request)
             if candidate:

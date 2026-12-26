@@ -178,7 +178,7 @@ def matching_runs(record, absence_check=False):
             if identifier in ids:
                 incomplete = True
             ids.add(identifier)
-            if not isinstance(entry.get("display_title"), str):
+            if not isinstance(entry.get("display_title"), str) or not entry["display_title"].strip():
                 incomplete = True
                 continue
             if entry["display_title"] == "Saarang " + record["request"]:
@@ -266,22 +266,24 @@ def cancel(record, store=None):
     refs = {record.get("ref", REF)}
     if store:
         refs.update(ref for run_id in known if (ref := store.observed_ref(run_id)))
-    try:
-        matches = [run for ref in sorted(refs)
-                   for run in matching_runs({**record, "ref": ref, "run": None})]
-    except PartialListing as error:
-        if not known and not candidate and not error.matches:
-            raise
-        pending = True
-        matches = error.matches
-    except (CloudError, OSError, ValueError, TypeError, KeyError):
-        if not known and not candidate:
-            raise
-        pending = True
-        matches = []
+    matches = []
+    for ref in sorted(refs):
+        try:
+            batch = matching_runs({**record, "ref": ref, "run": None})
+        except PartialListing as error:
+            if not known and not candidate and not error.matches and not matches:
+                raise
+            pending = True
+            batch = error.matches
+        except (CloudError, OSError, ValueError, TypeError, KeyError):
+            if not known and not candidate and not matches:
+                raise
+            pending = True
+            continue
+        if store and batch and not store.observe_matches(record["request"], batch):
+            pending = True
+        matches.extend(batch)
     listed = {}
-    if store and matches and not store.observe_matches(record["request"], matches):
-        pending = True
     discovered = {item["id"] for item in matches} | known
     if candidate:
         discovered.add(candidate)
