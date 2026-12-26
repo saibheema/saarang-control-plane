@@ -2,10 +2,12 @@
 import http.client
 import json
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 QUERY = """
@@ -109,9 +111,24 @@ def preview(team):
     if not preview_lock.acquire(blocking=False):
         raise IntakeError("A Linear preview is already running")
     try:
-        return read_issues(team)
+        return run_preview(team)
     finally:
         preview_lock.release()
+
+
+def run_preview(team):
+    """Bound the entire HTTP exchange, including DNS and slowly streamed responses."""
+    try:
+        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), team],
+                                capture_output=True, timeout=27, check=True)
+        payload = json.loads(result.stdout)
+        if "error" in payload:
+            raise IntakeError(payload["error"])
+        return [Ticket(**item) for item in payload["tickets"]]
+    except subprocess.TimeoutExpired as error:
+        raise IntakeError("Linear preview timed out") from error
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        raise IntakeError("Unable to read Linear issues") from error
 
 
 def read_issues(team):
@@ -154,3 +171,10 @@ def read_issues(team):
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise IntakeError("Invalid Linear response") from error
     raise IntakeError("Too many pages for one preview")
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1])]}))
+    except IntakeError as error:
+        print(json.dumps({"error": str(error)}))

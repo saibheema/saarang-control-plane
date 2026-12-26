@@ -1,4 +1,5 @@
 import json
+import io
 import fcntl
 import signal
 import sqlite3
@@ -61,14 +62,31 @@ class Desktop(unittest.TestCase):
     def test_linear_preview_is_private_and_does_not_enqueue(self):
         ticket = linear.Ticket("team", "id", "TEST-1", "Fix labels", "Description",
                                "https://linear.app/test/issue/TEST-1", "2026-12-01")
+        node = {"id": ticket.id, "identifier": ticket.identifier, "title": ticket.title,
+                "description": ticket.description, "url": ticket.url, "updatedAt": ticket.updated_at,
+                "team": {"id": "team"}, "archivedAt": None, "state": {"type": "unstarted"},
+                "labels": {"nodes": [{"name": "saarang"}]}}
+        issues = {"nodes": [node], "pageInfo": {"hasNextPage": False}}
+        response = {"data": {"team": {"id": "team", "issues": issues}}}
         with patch.dict("os.environ", LINEAR_TEAM_ID="team"), \
-                patch.object(linear, "preview", return_value=[ticket]) as preview:
-            with self.assertRaises(HTTPError) as denied:
-                self.request("/linear/preview", {}, Authorization="Bearer bad")
-            self.assertEqual(denied.exception.code, 403)
+                patch.object(linear, "run_preview", linear.read_issues), \
+                patch("subprocess.check_output", return_value="private-key"), \
+                patch("urllib.request.build_opener") as opener:
+            for headers in ({"Authorization": ""}, {"Origin": "https://other.example"}, {"Host": "other"}):
+                with self.assertRaises(HTTPError) as denied:
+                    self.request("/linear/preview", {}, **headers)
+                self.assertEqual(denied.exception.code, 403)
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
             result = self.request("/linear/preview", {"team": "other"})
-            preview.assert_called_once_with("team")
+            request = opener.return_value.open.call_args.args[0]
+            self.assertEqual(json.loads(request.data)["variables"]["team"], "team")
+            self.assertEqual(request.get_header("Authorization"), "private-key")
             self.assertEqual(result["tickets"], [vars(ticket)])
+            self.assertNotIn("private-key", json.dumps(result))
+            opener.return_value.open.side_effect = OSError("private-key")
+            with self.assertRaises(HTTPError) as failure:
+                self.request("/linear/preview", {})
+            self.assertNotIn(b"private-key", failure.exception.read())
             snapshot = self.request("/snapshot")
             self.assertEqual(snapshot["jobs"], [])
             self.assertEqual(snapshot["mode"], "off")

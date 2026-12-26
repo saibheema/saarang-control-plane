@@ -25,6 +25,10 @@ class Intake(unittest.TestCase):
         keychain = patch("subprocess.check_output", return_value="test-key\n")
         self.keychain = keychain.start()
         self.addCleanup(keychain.stop)
+        self.worker = linear.run_preview
+        provider = patch.object(linear, "run_preview", linear.read_issues)
+        provider.start()
+        self.addCleanup(provider.stop)
 
     def test_read_only_request(self):
         with patch("urllib.request.build_opener") as opener:
@@ -39,6 +43,8 @@ class Intake(unittest.TestCase):
         self.assertNotIn("test-key", payload["query"])
         self.assertNotIn("mutation", payload["query"])
         self.assertEqual(tickets[0].description, "")
+        self.assertEqual(self.keychain.call_args.args[0],
+                         ["/usr/bin/security", "find-generic-password", "-s", "Saarang Linear", "-a", "api", "-w"])
 
     def test_pagination_deduplication_and_eligibility(self):
         first = page([issue(), issue(id="started", state={"type": "started"}),
@@ -79,6 +85,10 @@ class Intake(unittest.TestCase):
         with linear.preview_lock:
             with self.assertRaisesRegex(linear.IntakeError, "already running"):
                 linear.preview("team")
+    def test_worker_timeout(self):
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("preview", 27)):
+            with self.assertRaisesRegex(linear.IntakeError, "timed out"):
+                self.worker("team")
 
     def test_redirects_never_forward_credentials(self):
         from email.message import Message
