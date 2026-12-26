@@ -254,6 +254,15 @@ def recover(record, active=None, store=None):
     if store and not store.observe_attempt(run):
         raise CloudError("Workflow attempt regressed")
     if store and record.get("ref") == "legacy":
+        candidate = store.cloud_candidate(record["request"])
+        if candidate and candidate != run["id"]:
+            try:
+                related = find_run({**record, "run": candidate})
+            except IdentityMismatch:
+                pass
+            else:
+                store.observe_matches(record["request"], [related])
+                raise CloudError("Historical candidate requires reconciliation")
         store.bind_legacy_ref(record["request"], run["head_branch"])
         record = {**record, "ref": run["head_branch"]}
     if run["status"] != "completed" or run["conclusion"] != "success" or run.get("run_attempt") != 1:
@@ -376,7 +385,7 @@ def cancel(record, store=None):
         return None
     if ids - listed.keys():
         pending = True
-    if store and len(ids) == 1 and not record["run"]:
+    if store and len(ids) == 1 and not record["run"] and next(iter(ids)) in listed:
         store.link_cloud(record["request"], next(iter(ids)))
     results = []
     for run_id in sorted(ids):
@@ -391,6 +400,8 @@ def cancel(record, store=None):
                     pending = True
             if store and not store.observe_attempt(run):
                 pending = True
+            if store and not record["run"] and len(ids) == 1 and not observed:
+                store.link_cloud(record["request"], run["id"])
             if run["status"] != "completed":
                 pending = True
                 request_cancellation(run_id, store)

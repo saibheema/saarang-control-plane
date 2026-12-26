@@ -291,6 +291,33 @@ class HostedFixture(unittest.TestCase):
             self.assertTrue(api.call_args_list[0].args[0].endswith("/123/cancel"))
         self.assertEqual(set(Store(self.store.path).duplicate_ids("abc")), {123, 456})
 
+    def test_unverified_run_does_not_become_primary(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", head_sha="a"*40)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        self.assertIsNone(self.store.pending_cloud()["run"])
+
+    def test_legacy_recovery_does_not_ignore_candidate(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.store.record_candidate("abc", 456)
+        self.store.finish_cloud("abc", "success")
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        other = dict(self.run_info, id=456, head_branch=cloud.REF, status="queued", conclusion=None)
+        record = self.store.recoverable_cloud(self.store.snapshot()["jobs"][0])
+        with patch.object(cloud, "api", side_effect=[self.run_info, other]):
+            with self.assertRaises(cloud.CloudError):
+                cloud.recover(record, store=self.store)
+        self.assertIn(456, self.store.duplicate_ids("abc"))
+        self.assertIsNotNone(self.store.pending_cloud())
+
     def test_invalid_attempt_type(self):
         self.run_info.update(display_title="Saarang abc")
         token = self.store.claim(self.generation)
