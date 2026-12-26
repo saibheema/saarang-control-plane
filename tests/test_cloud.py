@@ -880,6 +880,7 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(record, self.store))
 
     def test_newly_observed_candidate_prevents_completion(self):
+        from saarang.__main__ import main
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
@@ -889,6 +890,13 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", side_effect=[other, self.run_info]):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
         self.assertIn(456, Store(self.store.path).duplicate_ids("abc"))
+        args = ["saarang", "exclude-unrelated", "--db", str(self.store.path), "--request", "abc", "--run", "456"]
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", return_value=other):
+            main()
+        reopened = Store(self.store.path)
+        self.assertIsNone(reopened.cloud_candidate("abc"))
+        with patch.object(cloud, "api", self.api):
+            self.assertEqual(cloud.cancel(reopened.pending_cloud(), reopened), "success")
 
     def test_missing_candidate_is_not_terminal(self):
         token = self.store.claim(self.generation)

@@ -507,6 +507,7 @@ class Store:
             if not removed:
                 raise Conflict("Unverified ID was not recorded")
             db.execute("INSERT OR IGNORE INTO excluded_runs VALUES (?,?)", (request, run_id))
+            db.execute("DELETE FROM dispatch_candidates WHERE request=? AND run=?", (request, run_id))
             event(db, job["job"], "unrelated workflow excluded", {"request": request, "run": run_id})
 
     def pending_cloud(self):
