@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS draft_intents (
 CREATE TABLE IF NOT EXISTS docker_workers (
     name TEXT PRIMARY KEY
 );
+CREATE TABLE IF NOT EXISTS docker_targets (
+    name TEXT PRIMARY KEY REFERENCES docker_workers(name) ON DELETE CASCADE, target TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS cloud_jobs (
     job INTEGER PRIMARY KEY REFERENCES jobs(id)
 );
@@ -697,16 +700,22 @@ class Store:
                             reconcile=bool(intent["pr_sent"]))
         return {"pr": url, "digest": intent["digest"]}
 
-    def track_worker(self, name, started):
+    def track_worker(self, name, started, target=None):
         with self.transaction() as db:
             if started:
                 db.execute("INSERT INTO docker_workers VALUES (?)", (name,))
+                db.execute("INSERT INTO docker_targets VALUES (?,?)", (name, encode(target)))
             else:
                 db.execute("DELETE FROM docker_workers WHERE name=?", (name,))
 
     def pending_workers(self):
         with self.transaction() as db:
             return [row["name"] for row in db.execute("SELECT name FROM docker_workers")]
+
+    def worker_target(self, name):
+        with self.transaction() as db:
+            row = db.execute("SELECT target FROM docker_targets WHERE name=?", (name,)).fetchone()
+            return json.loads(row["target"]) if row else None
 
     def _execute(self, token, lock_fd):
         with self.transaction() as db:
@@ -825,7 +834,8 @@ class Store:
                 if not config or (config["files"], config["test_command"], config["image"]) != (
                         plan["scope"], plan["test_command"], plan["image"]):
                     raise Conflict("The repository configuration changed. Replan before approving.")
-                if config["protected"] != plan["protected"] or config["checks"] != plan["expected_checks"]:
+                if (config["protected"] != plan["protected"] or config["checks"] != plan["expected_checks"]
+                        or config["case_digest"] != plan.get("case_digest")):
                     raise Conflict("The verification suite changed. Replan before approving.")
                 paths = plan["scope"] if action in ("publish", "continue_draft") else []
                 branch, sha, sources = project.context(imported["repository"], paths, active)

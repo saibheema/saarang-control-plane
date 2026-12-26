@@ -56,13 +56,14 @@ def validate(plan, evidence, repository, sources=None):
             or evidence.get("test_command") != plan["test_command"]
             or not isinstance(changes, dict) or not changes or not set(changes) <= set(plan["files"])
             or not set(changes) <= set(plan["scope"]) or set(changes) & set(plan["protected"])
-            or not evidence.get("diff") or not evidence.get("suite")
+            or not evidence.get("diff") or not evidence.get("suite") or not plan.get("case_digest")
             or any(path.startswith(".github/") for path in changes)
             or hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest() != evidence["candidate"]):
         raise PublicationError("The candidate is missing approved evidence or has changed")
     for key in ("before", "after"):
         checks = evidence[key]["checks"]
-        if (not checks or set(checks) != set(plan["expected_checks"])
+        if (evidence[key].get("case_digest") != plan["case_digest"]
+                or not checks or set(checks) != set(plan["expected_checks"])
                 or not all(type(value) is bool for value in checks.values())
                 or all(checks.values()) != (key == "after")):
             raise PublicationError("The verified checks are incomplete")

@@ -107,7 +107,7 @@ class Runner:
 
     def cleanup_workers(self):
         for name in self.store.pending_workers():
-            project.cleanup(name)
+            project.cleanup(name, self.store.worker_target(name))
             self.store.track_worker(name, False)
 
     def wait_worker(self):

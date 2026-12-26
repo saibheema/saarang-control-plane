@@ -18,7 +18,12 @@ class Draft(unittest.TestCase):
         team = "11111111-1111-4111-8111-111111111111"
         self.repository = "owner/project"
         self.image = "sha256:" + "f"*64
+        cases = {"labels": {"input": " QA ", "expected": "QA"}}
+        case_file = Path(root.name) / "checks.json"
+        case_file.write_text(json.dumps(cases))
+        case_digest = project.case_digest(cases)
         settings = patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY=self.repository,
+                              SAARANG_CASES_FILE=str(case_file),
                               SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
                               SAARANG_TEST_IMAGE=self.image, SAARANG_PUBLISH="1", SAARANG_EXPECTED_CHECKS="labels")
         settings.start()
@@ -30,13 +35,14 @@ class Draft(unittest.TestCase):
         self.head = "b"*40
         self.plan = {"repository": self.repository, "branch": "main", "commit": self.base,
                      "scope": ["labels.py"], "files": ["labels.py"], "image": self.image,
-                     "test_command": "python3 -m unittest", "protected": [], "expected_checks": ["labels"]}
+                     "test_command": "python3 -m unittest", "protected": [], "expected_checks": ["labels"],
+                     "case_digest": case_digest}
         self.sources = {"labels.py": "def normalize(label):\n    return label\n"}
         changes = {"labels.py": "def normalize(label):\n    return label.strip()\n"}
         self.evidence = {"passed": True, "base": self.base, "image": self.image, "changes": changes,
                          "test_command": self.plan["test_command"], "review": "Verified",
-                         "before": {"exit": 1, "checks": {"labels": False}},
-                         "after": {"exit": 0, "checks": {"labels": True}},
+                         "before": {"exit": 1, "checks": {"labels": False}, "case_digest": case_digest},
+                         "after": {"exit": 0, "checks": {"labels": True}, "case_digest": case_digest},
                          "suite": project.suite_digest(self.plan, self.sources),
                          "diff": "--- a/labels.py\n+++ b/labels.py\n@@ -1,2 +1,2 @@\n def normalize(label):\n-    return label\n+    return label.strip()\n",
                          "candidate": hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()}

@@ -16,8 +16,43 @@ import uuid
 from pathlib import Path
 from urllib.parse import quote
 
+
 class PlanningError(RuntimeError):
     pass
+
+
+def read_json(text):
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise PlanningError("Duplicate JSON fields")
+        return dict(pairs)
+    value = json.loads(text, object_pairs_hook=unique)
+    # Reject non-finite numbers, including exponent overflow.
+    json.dumps(value, allow_nan=False)
+    return value
+
+
+def cases():
+    """Keep acceptance inputs and expected values on the host, outside the checkout."""
+    path = os.environ.get("SAARANG_CASES_FILE", "").strip()
+    if not path:
+        return {}
+    try:
+        source = Path(path)
+        if not source.is_absolute() or not source.is_file() or source.stat().st_size > 65536:
+            raise PlanningError("Use a local absolute path to a small JSON case file")
+        data = read_json(source.read_text(encoding="utf-8"))
+    except (ValueError, OSError, RecursionError) as error:
+        raise PlanningError("Cannot read the acceptance cases") from error
+    if not isinstance(data, dict) or not 1 <= len(data) <= 20 or any(
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name) or not isinstance(case, dict)
+            or set(case) != {"input", "expected"} for name, case in data.items()):
+        raise PlanningError("Define 1–20 named cases with input and expected values")
+    return data
+
+
+def case_digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
 def settings():
@@ -46,10 +81,16 @@ def settings():
     explicit = [name.strip() for name in os.environ.get("SAARANG_TEST_FILES", "").split(",") if name.strip()]
     explicit.extend(path for path in shlex.split(command) if path in paths)
     checks = [name.strip() for name in os.environ.get("SAARANG_EXPECTED_CHECKS", "").split(",") if name.strip()]
+    examples = cases()
+    if examples:
+        if checks and set(checks) != set(examples):
+            raise PlanningError("Configured checks do not match the acceptance cases")
+        checks = sorted(examples)
     if not set(explicit) <= set(paths) or len(set(checks)) != len(checks):
         raise PlanningError("Check the immutable verification files and expected checks")
     return {"files": paths, "test_command": command, "image": image,
-            "protected": sorted(set(protected + explicit)), "checks": checks}
+            "protected": sorted(set(protected + explicit)), "checks": checks,
+            "case_digest": case_digest(examples) if examples else None}
 
 
 def require_active(active):
@@ -177,10 +218,10 @@ def model(prompt, active, lock_fd):
             raise PlanningError("The planner attempted a tool call")
         if event.get("type") == "turn.completed":
             usage = event["usage"]
-    if not messages or not isinstance(usage, dict) or not all(
+    if not messages or not isinstance(usage, dict) or not {"input_tokens", "output_tokens"} <= usage.keys() or not all(
             type(value) is int and 0 <= value <= 10**9 for value in usage.values()):
         raise PlanningError("Incomplete planning response")
-    return json.loads(messages[-1]), usage
+    return read_json(messages[-1]), usage
 
 
 def plan(ticket, repository, active, lock_fd):
@@ -221,17 +262,22 @@ def plan(ticket, repository, active, lock_fd):
         return {**result, "repository": repository, "branch": branch, "commit": sha,
                 "test_command": config["test_command"], "image": config["image"],
                 "scope": config["files"], "protected": config["protected"],
-                "expected_checks": config["checks"], "usage": usage}
+                "expected_checks": config["checks"], "case_digest": config["case_digest"], "usage": usage}
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise PlanningError("Unable to read repository or validate the model response") from error
 
 
 def verify(files, plan, active, lock_fd, track=None):
-    """Run the same configured command in fresh network-disabled containers."""
+    """The host judges raw observations. Candidate output cannot declare a test passed."""
+    examples = cases()
+    if not examples or plan.get("case_digest") != case_digest(examples) or set(examples) != set(plan["expected_checks"]):
+        raise PlanningError("Configure the approved host acceptance cases before building")
     docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
     if not docker:
         raise PlanningError("Install Docker to verify a repository candidate")
-    name = "saarang-" + uuid.uuid4().hex
+    target = docker_target(docker) if track else None
+    prefix = [docker, "--host", target["host"]] if target else [docker]
+    checks = {}
     with tempfile.TemporaryDirectory(prefix="saarang-test-") as root:
         for path, content in files.items():
             destination = Path(root) / path
@@ -239,48 +285,60 @@ def verify(files, plan, active, lock_fd, track=None):
             destination.write_text(content, encoding="utf-8")
             destination.chmod(0o444)
         Path(root).chmod(0o755)
-        command = [docker, "run", "--rm", "--name", name, "--pull", "never",
-                   "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                   "--user", "65534:65534", "--read-only", "--pids-limit", "64",
-                   "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
-                   "--mount", f"type=bind,src={root},dst=/work,readonly", "--workdir", "/work",
-                   "--env", "PYTHONDONTWRITEBYTECODE=1", plan["image"], *shlex.split(plan["test_command"])]
-        if track:
-            track(name, True)
-        try:
-            result = run(command, active, 60, lock_fd=lock_fd, include_errors=True)
-        except (OSError, PlanningError):
-            cleanup(name)
+        for label, case in examples.items():
+            name = "saarang-" + uuid.uuid4().hex
+            command = [*prefix, "run", "--rm", "--interactive", "--name", name, "--pull", "never",
+                       "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                       "--user", "65534:65534", "--read-only", "--pids-limit", "64",
+                       "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+                       "--mount", f"type=bind,src={root},dst=/work,readonly", "--workdir", "/work",
+                       "--env", "PYTHONDONTWRITEBYTECODE=1", plan["image"], *shlex.split(plan["test_command"])]
             if track:
-                track(name, False)
-            raise
-        if track:
-            cleanup(name)
-            track(name, False)
-    if result.returncode in (125, 126, 127):
-        raise PlanningError("Docker could not start the configured test")
-    records = [line for line in result.stdout.splitlines() if line.startswith("SAARANG_CHECKS ")]
-    if len(records) != 1:
-        raise PlanningError("Verification must report one SAARANG_CHECKS result")
-    def unique(pairs):
-        if len(dict(pairs)) != len(pairs):
-            raise PlanningError("The verifier returned duplicate check names")
-        return dict(pairs)
-    checks = json.loads(records[0].partition(" ")[2], object_pairs_hook=unique)
-    if (not isinstance(checks, dict) or not checks or set(checks) != set(plan["expected_checks"])
-            or not all(type(value) is bool for value in checks.values())
-            or result.returncode != int(not all(checks.values()))):
-        raise PlanningError("Verification results do not match the configured checks")
-    return {"exit": result.returncode, "checks": checks, "output": result.stdout[-3000:]}
+                track(name, True, target)
+            try:
+                result = run(command, active, 30, lock_fd=lock_fd, payload=json.dumps(case["input"]),
+                             env=docker_env() if target else None)
+            finally:
+                if track:
+                    cleanup(name, target)
+                    track(name, False)
+            if result.returncode:
+                raise PlanningError(f"Case {label} exited before returning a result")
+            try:
+                actual = read_json(result.stdout)
+            except (ValueError, RecursionError) as error:
+                raise PlanningError(f"Case {label} must return one JSON value") from error
+            checks[label] = json.dumps(actual, sort_keys=True) == json.dumps(case["expected"], sort_keys=True)
+    return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
 
 
-def cleanup(name):
+def docker_env():
+    return {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR", "LANG") if key in os.environ}
+
+
+def docker_target(docker, host=None):
+    if not host:
+        host = subprocess.check_output([docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+                                       text=True, timeout=4).strip()
+    if not host.startswith("unix:///"):
+        raise PlanningError("Verification requires a local Docker socket")
+    daemon = subprocess.check_output([docker, "--host", host, "info", "--format", "{{.ID}}"],
+                                     text=True, timeout=4, env=docker_env()).strip()
+    if not daemon:
+        raise PlanningError("Docker daemon identity is unavailable")
+    return {"host": host, "daemon": daemon}
+
+
+def cleanup(name, target):
     docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
-    if not docker or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
+    if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
         raise PlanningError("Cannot confirm Docker worker termination")
-    subprocess.run([docker, "rm", "-f", name], capture_output=True, timeout=5)
-    result = subprocess.run([docker, "ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"],
-                            capture_output=True, timeout=5)
+    if docker_target(docker, target["host"]) != target:
+        raise PlanningError("Docker daemon changed. Worker termination is unconfirmed.")
+    prefix = [docker, "--host", target["host"]]
+    subprocess.run([*prefix, "rm", "-f", name], capture_output=True, timeout=5, env=docker_env())
+    result = subprocess.run([*prefix, "ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"],
+                            capture_output=True, timeout=5, env=docker_env())
     if result.returncode or result.stdout.strip():
         raise PlanningError("Docker worker stop unconfirmed")
 
@@ -291,6 +349,7 @@ def build(ticket, plan, active, lock_fd, track=None):
     if not config or not config["image"] or config["image"] != plan["image"] or \
             config["files"] != plan["scope"] or config["test_command"] != plan["test_command"] or \
             config["protected"] != plan["protected"] or config["checks"] != plan["expected_checks"] or \
+            config["case_digest"] != plan.get("case_digest") or not config["case_digest"] or \
             not config["checks"] or not set(plan["files"]) <= set(plan["scope"]):
         raise PlanningError("Verification settings changed. Replan against the current configuration.")
     branch, sha, sources = context(plan["repository"], plan["scope"], active)
@@ -341,5 +400,5 @@ def build(ticket, plan, active, lock_fd, track=None):
 
 def suite_digest(plan, sources):
     return hashlib.sha256(json.dumps(
-        [plan["image"], plan["test_command"], plan["expected_checks"],
+        [plan["image"], plan["test_command"], plan["expected_checks"], plan.get("case_digest"),
          {key: sources[key] for key in plan["protected"]}], sort_keys=True).encode()).hexdigest()

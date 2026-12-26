@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import json
 import subprocess
 import sys
 import threading
@@ -20,7 +21,16 @@ class RepositoryWorkflow(unittest.TestCase):
         self.store = Store(Path(root.name) / "jobs.sqlite")
         self.team = "11111111-1111-4111-8111-111111111111"
         self.repository = "owner/project"
+        self.cases = {"labels": {"input": "   QA  ", "expected": "qa"}}
+        self.case_file = Path(root.name) / "cases.json"
+        self.case_file.write_text(json.dumps(self.cases))
+        self.case_digest = project.case_digest(self.cases)
+        self.target = {"host": "unix:///local.sock", "daemon": "local"}
+        daemon = patch.object(project, "docker_target", return_value=self.target)
+        daemon.start()
+        self.addCleanup(daemon.stop)
         self.config = patch.dict("os.environ", LINEAR_TEAM_ID=self.team, SAARANG_REPOSITORY=self.repository,
+                                 SAARANG_CASES_FILE=str(self.case_file),
                                  SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
                                  SAARANG_EXPECTED_CHECKS="labels")
         self.config.start()
@@ -128,7 +138,7 @@ class RepositoryWorkflow(unittest.TestCase):
         image = "sha256:" + "f"*64
         plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
                 "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image,
-                "protected": [], "expected_checks": ["labels"]}
+                "protected": [], "expected_checks": ["labels"], "case_digest": self.case_digest}
         changes = {"labels.py": "def normalize(label):\n    return label.strip().casefold()\n"}
         for after, approved in ((1, True), (0, False), (0, True)):
             calls = [(changes, {}), ({"passed": approved, "reason": "Reviewed"}, {})]
@@ -149,7 +159,7 @@ class RepositoryWorkflow(unittest.TestCase):
         image = "sha256:" + "f"*64
         plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
                 "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image,
-                "protected": [], "expected_checks": ["labels"]}
+                "protected": [], "expected_checks": ["labels"], "case_digest": self.case_digest}
         for sha in (self.sha, "b"*40):
             with patch.dict("os.environ", SAARANG_TEST_IMAGE=image), \
                     patch.object(project, "github", side_effect=self.responses), \
@@ -182,7 +192,8 @@ class RepositoryWorkflow(unittest.TestCase):
             self.assertEqual(project.settings()["protected"], ["tests/test_labels.py"])
 
     def test_worker_cleanup_failure_stays_durable(self):
-        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64}
+        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
         with patch.object(project.shutil, "which", return_value="docker"), \
                 patch.object(project, "run", side_effect=project.PlanningError("Cancelled")), \
                 patch.object(project, "cleanup", side_effect=project.PlanningError("Docker unavailable")):
@@ -191,11 +202,13 @@ class RepositoryWorkflow(unittest.TestCase):
         workers = Store(self.store.path).pending_workers()
         self.assertEqual(len(workers), 1)
         self.assertTrue(workers[0].startswith("saarang-"))
+        self.assertEqual(Store(self.store.path).worker_target(workers[0]), self.target)
         with self.assertRaises(Conflict):
             self.store.power("on")
 
     def test_unconfirmed_docker_exit_retains_durable_worker(self):
-        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64}
+        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
         with patch.object(project.shutil, "which", return_value="docker"), \
                 patch.object(project, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
                 patch.object(project, "cleanup", side_effect=project.PlanningError("Docker unavailable")):
@@ -203,13 +216,40 @@ class RepositoryWorkflow(unittest.TestCase):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0, self.store.track_worker)
         self.assertEqual(len(Store(self.store.path).pending_workers()), 1)
 
+    def test_cleanup_rejects_different_docker_daemon(self):
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "docker_target", return_value={**self.target, "daemon": "changed"}), \
+                patch.object(subprocess, "run") as remove:
+            with self.assertRaisesRegex(project.PlanningError, "daemon changed"):
+                project.cleanup("saarang-" + "a"*32, self.target)
+            remove.assert_not_called()
+
     def test_duplicate_check_names_do_not_pass(self):
         plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64,
-                "expected_checks": ["labels"]}
-        result = subprocess.CompletedProcess([], 0, 'SAARANG_CHECKS {"labels":false,"labels":true}', "")
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
+        result = subprocess.CompletedProcess([], 0, '{"labels":false,"labels":true}', "")
         with patch.object(project.shutil, "which", return_value="docker"), \
                 patch.object(project, "run", return_value=result):
-            with self.assertRaisesRegex(project.PlanningError, "duplicate"):
+            with self.assertRaisesRegex(project.PlanningError, "Duplicate"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0)
+
+    def test_host_compares_observations_instead_of_accepting_candidate_verdicts(self):
+        plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "run") as run:
+            for output in ('SAARANG_CHECKS {"labels":true}', "", "null trailing", "NaN"):
+                run.return_value = subprocess.CompletedProcess([], 0, output, "")
+                with self.assertRaises(project.PlanningError):
+                    project.verify({"labels.py": "test"}, plan, lambda: True, 0)
+            for output, expected in (('{"labels":true}', False), ('"qa"', True)):
+                run.return_value = subprocess.CompletedProcess([], 0, output, "")
+                evidence = project.verify({"labels.py": "test"}, plan, lambda: True, 0)
+                self.assertEqual(evidence["checks"], {"labels": expected})
+                self.assertEqual(json.loads(run.call_args.kwargs["payload"]), "   QA  ")
+                self.assertNotIn(str(self.case_file), str(run.call_args))
+            self.case_file.write_text(json.dumps({"labels": {"input": "changed", "expected": "qa"}}))
+            with self.assertRaises(project.PlanningError):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0)
 
     def test_reject_symlink_target_before_reading_contents(self):
