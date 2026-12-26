@@ -13,18 +13,18 @@ from pathlib import Path
 from unittest.mock import patch
 from saarang import linear, server
 import sys
-issue = {"id": "alpha", "team": {"id": "test-team"}, "identifier": "TEST-1", "title": "Fix labels",
+issue = {"id": "alpha", "team": {"id": "11111111-1111-4111-8111-111111111111"}, "identifier": "TEST-1", "title": "Fix labels",
          "description": "<b>Untrusted text</b>", "url": "https://linear.app/test/issue/TEST-1",
          "updatedAt": "2026-12-01T12:00:00Z", "archivedAt": None, "state": {"type": "unstarted"},
          "labels": {"nodes": [{"name": "saarang"}]}}
-response = {"data": {"team": {"id": "test-team", "issues": {
+response = {"data": {"team": {"id": "11111111-1111-4111-8111-111111111111", "issues": {
     "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
 with patch.object(linear, "fetch", return_value=response), patch.object(linear, "api_key", return_value="test-key"), \
         patch.object(linear, "run_preview", linear.read_issues):
     server.serve(Path(sys.argv[1]))
 `;
   const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],
-                       {env: {...process.env, LINEAR_TEAM_ID: "test-team"}});
+                       {env: {...process.env, LINEAR_TEAM_ID: "11111111-1111-4111-8111-111111111111"}});
   let browser;
   try {
     const [line] = await once(server.stdout, "data");

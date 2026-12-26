@@ -43,7 +43,7 @@ class Intake(unittest.TestCase):
         self.assertEqual(payload["variables"], {"team": "team", "after": None})
         self.assertNotIn("test-key", payload["query"])
         self.assertNotIn("mutation", payload["query"])
-        self.assertEqual(tickets[0].description, "")
+        self.assertIsNone(tickets[0].description)
         self.assertEqual(self.keychain.call_args.args[0],
                          ["/usr/bin/security", "find-generic-password", "-s", "Saarang Linear", "-a", "api", "-w"])
 

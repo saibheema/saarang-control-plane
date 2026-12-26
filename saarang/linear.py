@@ -10,7 +10,9 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlsplit
+from uuid import UUID
 
 QUERY = """
 query SaarangIntake($team: String!, $after: String) {
@@ -42,7 +44,7 @@ class Ticket:
     id: str
     identifier: str
     title: str
-    description: str
+    description: Optional[str]
     url: str
     updated_at: str
 
@@ -102,7 +104,7 @@ def parse_ticket(node, team):
     if description is not None and not isinstance(description, str):
         raise IntakeError("Invalid Linear description")
     return Ticket(team, node["id"], node["identifier"], node["title"],
-                  description or "", node["url"], node["updatedAt"])
+                  description, node["url"], node["updatedAt"])
 
 
 preview_lock = threading.Lock()
@@ -163,7 +165,7 @@ def read_issues(team):
                 raise IntakeError("Invalid Linear issue list")
             for node in issues["nodes"]:
                 ticket = parse_ticket(node, team)
-                if ticket and any(key in value for value in vars(ticket).values()):
+                if ticket and any(value and key in value for value in vars(ticket).values()):
                     raise IntakeError("Linear returned sensitive credential data")
                 identifier = node["id"]
                 if not isinstance(identifier, str) or not identifier.strip():
@@ -181,6 +183,13 @@ def read_issues(team):
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise IntakeError("Invalid Linear response") from error
     raise IntakeError("Too many pages for one preview")
+
+
+def configured_team():
+    try:
+        return str(UUID(os.environ.get("LINEAR_TEAM_ID", "").strip()))
+    except ValueError:
+        return None
 
 
 def watch_host(descriptor):

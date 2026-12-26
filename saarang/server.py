@@ -1,7 +1,6 @@
 """Single-user desktop bridge. The Mac starts this process and owns its lifetime."""
 import fcntl
 import json
-import os
 import secrets
 import signal
 import socket
@@ -211,7 +210,7 @@ class Runner:
     def snapshot(self):
         data = self.store.snapshot()
         data["sample"] = fixture.TASK
-        data["linear_team"] = os.environ.get("LINEAR_TEAM_ID", "").strip()
+        data["linear_configured"] = bool(linear.configured_team())
         data["runner"] = self.thread.is_alive()
         data["fault"] = self.fault
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
@@ -294,7 +293,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected a JSON object")
             if self.path == "/linear/preview":
                 # Keep provider I/O outside the runner lock so Off stays responsive.
-                team = os.environ.get("LINEAR_TEAM_ID", "").strip()
+                team = linear.configured_team()
                 if not team:
                     raise ValueError("Set LINEAR_TEAM_ID before starting Saarang")
                 tickets = linear.preview(team)

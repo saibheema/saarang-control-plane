@@ -60,15 +60,15 @@ class Desktop(unittest.TestCase):
             self.assertEqual(failure.exception.code, 403)
 
     def test_linear_preview_is_private_and_does_not_enqueue(self):
-        ticket = linear.Ticket("team", "id", "TEST-1", "Fix labels", "Description",
+        ticket = linear.Ticket("11111111-1111-4111-8111-111111111111", "id", "TEST-1", "Fix labels", "Description",
                                "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
         node = {"id": ticket.id, "identifier": ticket.identifier, "title": ticket.title,
                 "description": ticket.description, "url": ticket.url, "updatedAt": ticket.updated_at,
-                "team": {"id": "team"}, "archivedAt": None, "state": {"type": "unstarted"},
+                "team": {"id": ticket.team}, "archivedAt": None, "state": {"type": "unstarted"},
                 "labels": {"nodes": [{"name": "saarang"}]}}
         issues = {"nodes": [node], "pageInfo": {"hasNextPage": False}}
-        response = {"data": {"team": {"id": "team", "issues": issues}}}
-        with patch.dict("os.environ", LINEAR_TEAM_ID="team"), \
+        response = {"data": {"team": {"id": ticket.team, "issues": issues}}}
+        with patch.dict("os.environ", LINEAR_TEAM_ID=ticket.team), \
                 patch.object(linear, "run_preview", linear.read_issues), \
                 patch("subprocess.check_output", return_value="private-key"), \
                 patch("urllib.request.build_opener") as opener:
@@ -81,7 +81,7 @@ class Desktop(unittest.TestCase):
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
             result = self.request("/linear/preview", {"team": "other"})
             request = opener.return_value.open.call_args.args[0]
-            self.assertEqual(json.loads(request.data)["variables"]["team"], "team")
+            self.assertEqual(json.loads(request.data)["variables"]["team"], ticket.team)
             self.assertEqual(request.get_header("Authorization"), "private-key")
             self.assertEqual(result["tickets"], [vars(ticket)])
             self.assertNotIn("private-key", json.dumps(result))
@@ -94,6 +94,15 @@ class Desktop(unittest.TestCase):
             self.assertEqual(snapshot["mode"], "off")
             self.assertNotIn("private-key", json.dumps(snapshot))
 
+    def test_invalid_linear_configuration_is_private(self):
+        with patch.dict("os.environ", LINEAR_TEAM_ID="lin_api_mock_secret"):
+            snapshot = self.request("/snapshot")
+            self.assertFalse(snapshot["linear_configured"])
+            self.assertNotIn("lin_api_mock_secret", json.dumps(snapshot))
+            with self.assertRaises(HTTPError) as failure:
+                self.request("/linear/preview", {})
+            self.assertEqual(failure.exception.code, 400)
+
     def test_off_during_linear_preview(self):
         entered, release = threading.Event(), threading.Event()
         def pending(team):
@@ -101,7 +110,8 @@ class Desktop(unittest.TestCase):
             release.wait(4)
             return []
         self.request("/power", {"mode": "on"})
-        with patch.dict("os.environ", LINEAR_TEAM_ID="team"), patch.object(linear, "preview", pending):
+        with patch.dict("os.environ", LINEAR_TEAM_ID="11111111-1111-4111-8111-111111111111"), \
+                patch.object(linear, "preview", pending):
             worker = threading.Thread(target=self.request, args=("/linear/preview", {}))
             worker.start()
             try:

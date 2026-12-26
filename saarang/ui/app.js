@@ -249,11 +249,11 @@ function detail() {
 }
 
 function linearPreview() {
-  if (view.firstElementChild?.dataset.linear === data.linear_team) return;
+  if (view.firstElementChild?.dataset.linear === String(data.linear_configured)) return;
   const panel = group("panel", element("h2", "Linear issues"));
-  panel.dataset.linear = data.linear_team;
+  panel.dataset.linear = String(data.linear_configured);
   view.replaceChildren(panel);
-  if (!data.linear_team) {
+  if (!data.linear_configured) {
     panel.append(element("p", "Set LINEAR_TEAM_ID and save a read-only API key in macOS Keychain as Saarang Linear, account api."));
     return;
   }
@@ -274,7 +274,7 @@ function linearPreview() {
         const issue = element("details");
         issue.append(element("summary", ticket.identifier + " · " + ticket.title),
                      element("small", "Updated " + ticket.updated_at),
-                     element("p", ticket.description), element("p", ticket.url));
+                     element("p", ticket.description || ""), element("p", ticket.url));
         results.append(issue);
       }
     } catch (failure) {
