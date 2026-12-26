@@ -179,6 +179,19 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
 
+    def test_invalid_direct_lookup_retains_newer_attempt(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        malformed = dict(self.run_info, run_attempt=2, conclusion="invalid")
+        with patch.object(cloud, "api", return_value=malformed):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        reopened = Store(self.store.path)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
     def test_exclusion_rejection_keeps_active_attempt(self):
         from saarang.__main__ import main
         token = self.store.claim(self.generation)

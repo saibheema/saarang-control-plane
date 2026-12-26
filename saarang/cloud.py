@@ -257,6 +257,8 @@ def resolve_legacy(store, record, run_id):
 def recover(record, active=None, store=None):
     if store:
         store.reopen_cloud(record["request"])
+    if record["head"] != WORKER_SHA:
+        raise CloudError("Evidence is from an obsolete worker commit")
     run = find_run(record)
     if store and not store.observe_attempt(run):
         raise CloudError("Workflow attempt regressed")
@@ -312,9 +314,9 @@ def cancel(record, store=None):
             identified = find_run(record)
         except (CloudError, OSError, TypeError, KeyError, ValueError):
             # The primary identity is unresolved. Continue cancelling independently verified runs.
-            for other in store.duplicate_ids(record["request"]):
+            for other in set(store.duplicate_ids(record["request"])) | {record["run"]}:
                 ref = store.observed_ref(other)
-                if other == record["run"] or not ref:
+                if not ref:
                     continue
                 try:
                     match = find_run({**record, "ref": ref, "run": other})
@@ -404,7 +406,15 @@ def cancel(record, store=None):
                 run = observed
             else:
                 ref = store.observed_ref(run_id) if store else None
-                run = find_run({**record, "run": run_id, "ref": ref or record.get("ref", REF)})
+                identity = {**record, "run": run_id, "ref": ref or record.get("ref", REF)}
+                raw = api(f"{RUNS}/{run_id}")
+                try:
+                    run = checked_run(identity, raw)
+                except CloudError:
+                    if store and isinstance(raw, dict) and raw.get("status") == "completed":
+                        verified = checked_run(identity, {**raw, "status": "unknown", "conclusion": None})
+                        store.observe_matches(record["request"], [verified])
+                    raise
                 if observed and not same_status(observed, run):
                     pending = True
             if store and not store.observe_attempt(run):
