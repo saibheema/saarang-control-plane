@@ -185,6 +185,10 @@ function detail() {
     element("small", "Revision " + job.revision + " · Attempt " + job.attempt));
   if (job.plan) {
     plan.append(element("p", job.plan.change || job.plan.question || job.plan.error));
+    if (job.plan.commit) {
+      plan.append(element("p", job.plan.branch + " · " + job.plan.commit, "muted"),
+                  element("p", job.plan.files.join(", ")), element("pre", job.plan.test_command));
+    }
     for (const check of job.plan.checks || []) plan.append(element("p", check, "muted"));
   }
   if (job.linear) {
@@ -293,8 +297,10 @@ function linearPreview() {
               const imported = await linearRequest("/linear/import", {
                 id: ticket.id, fingerprint: ticket.fingerprint, repository
               });
-              const snapshot = await request("/snapshot");
-              if (snapshot && view.contains(issue)) openJob(imported.job);
+              if (view.contains(issue)) {
+                data = imported.snapshot;
+                openJob(imported.job);
+              }
             } catch (failure) {
               notice.textContent = failure.message;
             } finally {
@@ -338,7 +344,14 @@ function render() {
   if (page === "Jobs" || page === "Inbox") return jobs();
   const report = {
     Activity: () => timeline(null),
-    Spend: () => element("p", "No model calls in demo mode. Local compute is unmetered."),
+    Spend: () => {
+      const calls = data.jobs.filter(job => job.plan?.usage);
+      return calls.length ? group("timeline", ...calls.map(job => {
+        const usage = job.plan.usage;
+        return element("p", job.linear.identifier + " · " + usage.input_tokens +
+                       " input tokens · " + usage.output_tokens + " output tokens · Unpriced");
+      })) : element("p", "No recorded model calls.");
+    },
     Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
       " · Local SQLite · Offline fixture"),
     Repositories: () => element("p", data.repository || "Label normalization · Local fixture · labels.py")

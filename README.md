@@ -32,6 +32,10 @@ Set `LINEAR_TEAM_ID` to the team UUID. In macOS Keychain Access, create a passwo
 
 For import, set `SAARANG_REPOSITORY` to the GitHub owner and repository, such as `owner/project`, in the same launch environment. Expand a previewed issue and click **Import issue**. The backend re-reads the issue, checks eligibility and compares the displayed revision before saving it. Reimporting the same version reuses the job. A newer version invalidates approvals. An imported issue can be queued while Off. Change the issue in Linear to revise its requirements. Real issue text is stored in the local SQLite journal. The tracker adapter uses read-only access.
 
+## Repository planning
+
+For the first planning pilot, sign in to GitHub CLI and Codex CLI. Set `SAARANG_PLAN_FILES` to a comma-separated list of up to five repository-relative text paths, and `SAARANG_TEST_COMMAND` to the intended verification command. Turning On rechecks the issue, reads those files at one GitHub commit, and sends the selected text and issue requirements to Codex for a plan. The job shows the pinned commit, scope, acceptance checks and test command. Review the proposal before approving. The planner records token usage and has a 90-second deadline. It does not execute the test command. Repository builds and publication require the next worker phase.
+
 ## GitHub-hosted fixture
 
 The optional GitHub Actions worker runs the same built-in fixture in the public Saarang repository. It sends a random correlation ID to the `saarang-worker-v1` tag, checks the workflow and commit and retrieves a matching evidence artifact. The draft is still simulated. This mode requires GitHub CLI access to dispatch the workflow in `saibheema/saarang-control-plane`.

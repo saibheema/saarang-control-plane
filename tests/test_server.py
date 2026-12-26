@@ -126,7 +126,7 @@ class Desktop(unittest.TestCase):
             self.assertEqual(reopened.snapshot()["jobs"][0]["revision"], 2)
             current.return_value = None
             with patch.object(fixture, "plan") as demo:
-                fixture.advance(reopened, reopened.power("on"))
+                reopened.run_claim(reopened.claim(reopened.power("on"), "repository"))
                 demo.assert_not_called()
             self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "failed")
             self.assertIn("no longer eligible", reopened.snapshot()["jobs"][0]["plan"]["error"])

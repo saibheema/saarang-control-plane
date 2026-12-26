@@ -135,16 +135,37 @@ def preview(team, issue_id=None):
         preview_lock.release()
 
 
-def run_preview(team, issue_id=None):
+def run_preview(team, issue_id=None, active=None):
     """Bound the entire HTTP exchange, including DNS and slowly streamed responses."""
     reader, writer = os.pipe()
     try:
         command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader)]
         if issue_id:
             command.append(issue_id)
-        result = subprocess.run(command,
-                                pass_fds=(reader,), capture_output=True, timeout=27, check=True)
-        payload = json.loads(result.stdout)
+        if active is None:
+            result = subprocess.run(command, pass_fds=(reader,), capture_output=True, timeout=27, check=True)
+            output = result.stdout
+        else:
+            deadline = time.monotonic() + 27
+            with subprocess.Popen(command, pass_fds=(reader,), stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as process:
+                try:
+                    while active():
+                        if time.monotonic() >= deadline:
+                            raise IntakeError("Linear refresh timed out")
+                        try:
+                            output, _ = process.communicate(timeout=0.25)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    else:
+                        raise IntakeError("Linear refresh cancelled")
+                    if process.returncode:
+                        raise IntakeError("Linear refresh failed")
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+        payload = json.loads(output)
         if "error" in payload:
             raise IntakeError(payload["error"])
         return [Ticket(**item) for item in payload["tickets"]]
@@ -221,11 +242,11 @@ def configured_repository():
     return None
 
 
-def read_current(issue_id):
+def read_current(issue_id, active=None):
     team = configured_team()
     if not team or not isinstance(issue_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", issue_id):
         raise ValueError("Check the Linear team and issue ID")
-    tickets = preview(team, issue_id)
+    tickets = run_preview(team, issue_id, active) if active else preview(team, issue_id)
     return tickets[0] if tickets else None
 
 

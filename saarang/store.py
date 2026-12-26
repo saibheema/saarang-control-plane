@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
-from . import cloud, fixture, linear
+from . import cloud, fixture, linear, project
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
@@ -151,6 +151,13 @@ class Store:
                               SELECT request,'legacy'
                               FROM dispatches""")
                 db.execute("PRAGMA user_version=2")
+                db.commit()
+            if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+                db.execute("""INSERT OR IGNORE INTO verified_runs
+                              SELECT request,run FROM dispatches WHERE run IS NOT NULL
+                              AND (run IN (SELECT run FROM observed_refs)
+                                   OR run IN (SELECT run FROM observed_attempts))""")
+                db.execute("PRAGMA user_version=3")
                 db.commit()
 
     @contextmanager
@@ -325,7 +332,9 @@ class Store:
             db.execute("UPDATE machine SET expires=?", (now+30,))
             return True
 
-    def claim(self, generation):
+    def claim(self, generation, queue="demo"):
+        if queue not in ("demo", "repository"):
+            raise ValueError("Unknown execution queue")
         with self.transaction() as db:
             now = lease_time()
             machine = self._machine(db, now)
@@ -336,8 +345,9 @@ class Store:
             if db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
                 return None
             row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued')
+                                AND (ticket LIKE 'linear:%') = ?
                                 AND (? OR id NOT IN (SELECT job FROM cloud_jobs))
-                                ORDER BY state,id LIMIT 1""", (self.cloud_enabled,)).fetchone()
+                                ORDER BY state,id LIMIT 1""", (queue == "repository", self.cloud_enabled)).fetchone()
             if not row:
                 return None
             state = "planning" if row["state"] == "queued" else "building"
@@ -381,13 +391,13 @@ class Store:
             return db.execute("SELECT 1 FROM jobs WHERE claim=? AND state='building'",
                               (token,)).fetchone() is not None
 
-    def _cloud_active(self, token):
+    def renew_claim(self, token):
         with self.transaction() as db:
             now = lease_time()
             machine = self._machine(db, now)
             if self.stop_requested.is_set() or machine["mode"] == "off":
                 return False
-            count = db.execute("UPDATE jobs SET expires=? WHERE claim=? AND state='building'",
+            count = db.execute("UPDATE jobs SET expires=? WHERE claim=? AND state IN ('planning','building')",
                                (now+30, token)).rowcount
             if count:
                 db.execute("UPDATE machine SET expires=?", (now+30,))
@@ -639,15 +649,19 @@ class Store:
             remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
             imported = self.linear_input(db, row)
         try:
-            if imported:
+            if row["ticket"].startswith("linear:"):
+                if not imported:
+                    raise Conflict("Missing Linear revision metadata")
+                def active():
+                    return self.renew_claim(token)
                 ticket = imported["ticket"]
                 if ticket.team != linear.configured_team() or imported["repository"] != linear.configured_repository():
                     raise Conflict("Restore the original Linear team and repository mapping")
-                if linear.read_current(ticket.id) != ticket:
+                if linear.read_current(ticket.id, active) != ticket:
                     raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
                 if row["state"] == "planning":
-                    result = {"question": "Configure the repository worker to plan this issue."}
-                    state = "blocked"
+                    result = project.plan(ticket, imported["repository"], active, lock_fd)
+                    state = "blocked" if "question" in result else "design"
                 else:
                     raise Conflict("Repository worker unavailable")
             elif row["state"] == "planning":
@@ -659,9 +673,9 @@ class Store:
                 if remote:
                     previous = self.recoverable_cloud(row)
                     if previous:
-                        result = cloud.recover(previous, lambda: self._cloud_active(token), self)
+                        result = cloud.recover(previous, lambda: self.renew_claim(token), self)
                     else:
-                        result = cloud.dispatch(self, token, lambda: self._cloud_active(token), lock_fd)
+                        result = cloud.dispatch(self, token, lambda: self.renew_claim(token), lock_fd)
                 else:
                     result = fixture.build(lock_fd, lambda: self._active(token))
                 passed = result.get("passed") is True and fixture.valid(result)
@@ -699,8 +713,11 @@ class Store:
             if expected != approval(row):
                 raise Conflict("Job changed. Refresh before acting.")
             state = row["state"]
-            if self.linear_input(db, row) and action in ("revise", "fresh"):
+            if row["ticket"].startswith("linear:") and action in ("revise", "fresh"):
                 raise Conflict("Edit the issue in Linear and import the new revision")
+            if row["ticket"].startswith("linear:") and action == "approve":
+                if not self.linear_input(db, row) or state == "review":
+                    raise Conflict("Repository jobs require verified repository evidence")
             if action in ("resume", "handback") and db.execute(
                     "SELECT 1 FROM dispatches WHERE job=? AND conclusion IS NULL", (job_id,)).fetchone():
                 raise Conflict("Confirm cloud termination before resuming")
@@ -778,8 +795,9 @@ class Store:
                 remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
                 job["executor"] = "cloud" if remote else "local"
                 imported = self.linear_input(db, row)
-                if imported:
+                if row["ticket"].startswith("linear:"):
                     job["executor"] = "repository"
+                if imported:
                     job["repository"] = imported["repository"]
                     job["linear"] = vars(imported["ticket"])
                 dispatch = db.execute("SELECT run,conclusion FROM dispatches WHERE job=? ORDER BY rowid DESC",

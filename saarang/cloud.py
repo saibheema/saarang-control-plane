@@ -147,7 +147,11 @@ def preserve_observation(store, record, raw):
         store.record_unresolved(record["request"], raw)
     elif raw["id"] == store.cloud_candidate(record["request"]):
         store.record_observations(record["request"], [raw], associate=False)
-    verified = observed_identity(record, raw)
+    try:
+        verified = observed_identity(record, raw)
+    except IdentityMismatch:
+        # The caller preserves the original error, including malformed provider responses.
+        return
     store.observe_matches(record["request"], [verified])
 
 
@@ -387,7 +391,10 @@ def cancel(record, store=None):
             identified = find_run(record, store=store)
         except (CloudError, OSError, TypeError, KeyError, ValueError):
             # The primary identity is unresolved. Continue cancelling independently verified runs.
-            for other in set(store.duplicate_ids(record["request"])) - {record["run"]}:
+            secondary = set(store.duplicate_ids(record["request"]))
+            if candidate:
+                secondary.add(candidate)
+            for other in secondary - {record["run"]}:
                 ref = store.observed_ref(other) or "legacy"
                 try:
                     match = find_run({**record, "ref": ref, "run": other}, store=store)

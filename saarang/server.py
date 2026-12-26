@@ -71,6 +71,10 @@ class Runner:
                 self.fault = None
                 if fixture.advance(self.store, generation):
                     self.wake.set()
+                else:
+                    token = self.store.claim(generation, "repository")
+                    if token and self.store.run_claim(token):
+                        self.wake.set()
             except (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError,
                     AttributeError, subprocess.SubprocessError) as error:
                 self.fault = str(error)
@@ -313,7 +317,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise Conflict("Runner is shutting down")
                     job_id = runner.store.import_linear(ticket, repository)
                     runner.wake.set()
-                    return self.reply({"job": job_id})
+                    return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
             with self.server.controls:

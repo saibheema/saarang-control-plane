@@ -489,6 +489,10 @@ class HostedFixture(unittest.TestCase):
         self.store.record_unresolved("abc", dict(self.run_info, display_title=None))
         args = ["saarang", "exclude-unrelated", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
         with patch.object(sys, "argv", args), patch.object(cloud, "api", return_value=dict(
+                self.run_info, display_title="Different job", status=None)):
+            with self.assertRaises(cloud.CloudError):
+                main()
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", return_value=dict(
                 self.run_info, display_title="Different job")):
             main()
         self.assertEqual(self.store.duplicate_ids("abc"), [])
@@ -723,10 +727,27 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "second")
         self.store.link_cloud("second", 456)
         self.store.record_unresolved("second", dict(self.run_info, display_title=None))
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM verified_runs")
+            db.execute("PRAGMA user_version=2")
         reopened = Store(self.store.path)
         reopened.retire_unverified("second", 123)
         self.assertIn(123, reopened.duplicate_ids("first"))
         self.assertEqual(reopened.duplicate_ids("second"), [])
+
+    def test_legacy_timeout_cancels_candidate_with_observed_ref(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.store.record_candidate("abc", 456)
+        other = dict(self.run_info, id=456, display_title="Saarang abc", status="queued", conclusion=None)
+        self.store.observe_attempt(other)
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        with patch.object(cloud, "api", side_effect=[TimeoutError(), other, {}]) as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
 
     def test_legacy_lookup_failure_does_not_prevent_duplicate_cancellation(self):
         token = self.store.claim(self.generation)
