@@ -545,6 +545,28 @@ class HostedFixture(unittest.TestCase):
                 patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(record, self.store))
 
+    def test_missing_candidate_is_not_terminal(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+                patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+
+    def test_earlier_attempt_after_initial_probe_is_rejected(self):
+        def api(path, payload=None, lock_fd=None):
+            result = self.api(path, payload)
+            if path.endswith("/runs/123") and not hasattr(self, "seen_first"):
+                self.seen_first = True
+                return dict(result, run_attempt=2)
+            return result
+        with patch.object(cloud, "api", api), patch.object(cloud, "gh", self.artifact):
+            fixture.advance(self.store, self.generation)
+        self.assertIsNotNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+
     def test_ambiguous_discovery_persists_ids(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)

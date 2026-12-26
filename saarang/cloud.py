@@ -221,6 +221,8 @@ def cancel(record, store=None):
         pending = True
         matches = []
     listed = {}
+    if store and len({item["id"] for item in matches} | known) > 1:
+        store.record_duplicates(record["request"], matches)
     for item in matches:
         if store and not store.observe_attempt(item):
             pending = True
@@ -239,6 +241,7 @@ def cancel(record, store=None):
         except (CloudError, OSError, KeyError, TypeError, ValueError):
             pending = True
         else:
+            pending = True
             listed[candidate] = observed
             ids.add(candidate)
     if not ids:
@@ -247,8 +250,6 @@ def cancel(record, store=None):
         pending = True
     if store and len(ids) == 1 and not record["run"]:
         store.link_cloud(record["request"], next(iter(ids)))
-    if len(ids) > 1 and store:
-        store.record_duplicates(record["request"], matches)
     results = []
     for run_id in sorted(ids):
         observed = listed.get(run_id)
@@ -303,11 +304,11 @@ def confirm_completion(store, record, active):
         if error.matches:
             store.record_duplicates(record["request"], error.matches)
         raise
-    for run in matches:
-        store.observe_attempt(run)
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
+    for run in matches:
+        store.observe_attempt(run)
     if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
         raise CloudError("Inconsistent workflow status")
     if not any(run["id"] == final["id"] for run in matches):
@@ -336,7 +337,8 @@ def dispatch(store, token, active, lock_fd):
         store.record_candidate(request_id, record["run"])
         if not active():
             raise CloudError("Claim revoked")
-        find_run(record)
+        initial = find_run(record)
+        store.observe_attempt(initial)
         store.link_cloud(request_id, record["run"])
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:

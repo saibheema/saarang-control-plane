@@ -42,6 +42,8 @@ If a crash leaves an ambiguous dispatch with no run ID, check the job history fo
 
 For an older journal that lacks both a workflow ref and a run ID, verify the historical run in GitHub Actions and link it explicitly with `python3 -m saarang link-legacy --request ID --run RUN_ID`. The command verifies the correlation ID, commit and workflow before recording the link. Reopen in cloud mode for reconciliation.
 
+If an old journal points to an unrelated workflow, inspect the matching GitHub run and use `python3 -m saarang repair-run --request ID --run RUN_ID` with Saarang closed. The command rejects a replacement if the original identity is valid. It checks the replacement identity and logs the correction before the next cloud-mode launch.
+
 ## Development reviews
 
 Each milestone gets a separate LLM critic and judge review. The critic looks for defects with concrete reproduction steps. The judge checks the phase requirements against the source, test results and critic findings. Resolve blocking issues and repeat both reviews on the corrected snapshot. Keep raw review inputs and logs outside the repository.
