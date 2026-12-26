@@ -20,7 +20,8 @@ class RepositoryWorkflow(unittest.TestCase):
         self.team = "11111111-1111-4111-8111-111111111111"
         self.repository = "owner/project"
         self.config = patch.dict("os.environ", LINEAR_TEAM_ID=self.team, SAARANG_REPOSITORY=self.repository,
-                                 SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest")
+                                 SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
+                                 SAARANG_EXPECTED_CHECKS="labels")
         self.config.start()
         self.addCleanup(self.config.stop)
         self.ticket = linear.Ticket(self.team, "alpha", "TEST-1", fixture.TASK, "Trim and case-fold labels",
@@ -29,8 +30,11 @@ class RepositoryWorkflow(unittest.TestCase):
         self.sha = "a"*40
         self.source = b"def normalize(label):\n    return label\n"
         self.responses = [{"full_name": self.repository, "default_branch": "main", "archived": False},
-                          {"sha": self.sha},
+                          {"sha": self.sha, "commit": {"tree": {"sha": "b"*40}}},
+                          {"truncated": False, "tree": [{"path": "labels.py", "type": "blob",
+                                                         "mode": "100644", "sha": "c"*40}]},
                           {"type": "file", "path": "labels.py", "encoding": "base64",
+                           "sha": "c"*40,
                            "size": len(self.source), "content": base64.b64encode(self.source).decode()}]
         self.plan = {"change": "Trim and case-fold labels", "checks": ["Mixed case", "Leading spaces"],
                      "files": ["labels.py"]}
@@ -94,7 +98,8 @@ class RepositoryWorkflow(unittest.TestCase):
     def test_build_requires_red_baseline_green_candidate_and_independent_approval(self):
         image = "sha256:" + "f"*64
         plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
-                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image}
+                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image,
+                "protected": [], "expected_checks": ["labels"]}
         changes = {"labels.py": "def normalize(label):\n    return label.strip().casefold()\n"}
         for after, approved in ((1, True), (0, False), (0, True)):
             calls = [(changes, {}), ({"passed": approved, "reason": "Reviewed"}, {})]
@@ -114,7 +119,8 @@ class RepositoryWorkflow(unittest.TestCase):
     def test_green_baseline_and_stale_commit_prevent_generation(self):
         image = "sha256:" + "f"*64
         plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
-                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image}
+                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image,
+                "protected": [], "expected_checks": ["labels"]}
         for sha in (self.sha, "b"*40):
             with patch.dict("os.environ", SAARANG_TEST_IMAGE=image), \
                     patch.object(project, "github", side_effect=self.responses), \
@@ -156,6 +162,15 @@ class RepositoryWorkflow(unittest.TestCase):
         workers = Store(self.store.path).pending_workers()
         self.assertEqual(len(workers), 1)
         self.assertTrue(workers[0].startswith("saarang-"))
+        with self.assertRaises(Conflict):
+            self.store.power("on")
+
+    def test_reject_symlink_target_before_reading_contents(self):
+        self.responses[2]["tree"][0]["mode"] = "120000"
+        with patch.object(project, "github", side_effect=self.responses) as github:
+            with self.assertRaises(project.PlanningError):
+                project.context(self.repository, ["labels.py"], lambda: True)
+        self.assertEqual(github.call_count, 3)
 
     def test_cancel_during_github_read(self):
         started = threading.Event()

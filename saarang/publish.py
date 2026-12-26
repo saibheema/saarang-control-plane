@@ -4,11 +4,12 @@ import json
 import os
 import re
 import subprocess
-import urllib.error
+import difflib
 import urllib.request
 from urllib.parse import urlencode, quote
 
 from .linear import NoRedirect
+from .project import suite_digest
 
 
 class PublicationError(RuntimeError):
@@ -44,21 +45,36 @@ def api(token, path, body=None):
         raise PublicationError("GitHub request unconfirmed. Reconcile before retrying.") from error
 
 
-def validate(plan, evidence, repository):
+def validate(plan, evidence, repository, sources=None):
     changes = evidence.get("changes")
     if (plan.get("repository") != repository or evidence.get("base") != plan["commit"]
             or not re.fullmatch("[0-9a-f]{40}", plan["commit"])
             or evidence.get("passed") is not True or not evidence.get("review")
+            or type(evidence["before"]["exit"]) is not int or type(evidence["after"]["exit"]) is not int
             or evidence["before"]["exit"] != 1 or evidence["after"]["exit"] != 0
             or evidence.get("image") != plan["image"] or not plan["image"]
             or evidence.get("test_command") != plan["test_command"]
             or not isinstance(changes, dict) or not changes or not set(changes) <= set(plan["files"])
+            or not set(changes) <= set(plan["scope"]) or set(changes) & set(plan["protected"])
+            or not evidence.get("diff") or not evidence.get("suite")
             or any(path.startswith(".github/") for path in changes)
             or hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest() != evidence["candidate"]):
         raise PublicationError("The candidate is missing approved evidence or has changed")
+    for key in ("before", "after"):
+        checks = evidence[key]["checks"]
+        if (not checks or set(checks) != set(plan["expected_checks"])
+                or not all(type(value) is bool for value in checks.values())
+                or all(checks.values()) != (key == "after")):
+            raise PublicationError("The verified checks are incomplete")
+    if sources is not None:
+        diff = "".join("".join(difflib.unified_diff(
+            sources[path].splitlines(True), changes[path].splitlines(True), "a/" + path, "b/" + path))
+            for path in sorted(changes))
+        if evidence["diff"] != diff or evidence["suite"] != suite_digest(plan, sources):
+            raise PublicationError("The candidate or suite differs from the pinned source")
 
 
-def draft(ticket, plan, evidence, branch, active, checkpoint, prior):
+def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False):
     """A durable checkpoint precedes each externally visible write.
 
     A timed-out branch or PR request may be reconciled by lookup, never repeated blindly.
@@ -69,6 +85,11 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior):
     token = installation_token()
 
     def request(path, data=None):
+        if data is not None:
+            with write_lock:
+                if not active():
+                    raise PublicationError("Publication stopped")
+                return api(token, path, data)
         if not active():
             raise PublicationError("Publication stopped")
         return api(token, path, data)
@@ -84,6 +105,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior):
     if pulls:
         pull = pulls[0]
     else:
+        if reconcile:
+            raise PublicationError("No matching draft found. Check GitHub before continuing.")
         if prior.get("pr_sent"):
             raise PublicationError("The draft request is unconfirmed. Check GitHub before reconciling.")
         current = request(f"{base}/commits/{quote(plan['branch'], safe='')}")
@@ -111,12 +134,16 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior):
             ref = request(f"{base}/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
             if ref["object"]["sha"] != head:
                 raise PublicationError("Unconfirmed branch head")
+        if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
+            raise PublicationError("Base branch changed before draft creation")
         checkpoint(head, True)
         pull = request(f"{base}/pulls", {"title": f"{ticket.identifier} {ticket.title}", "draft": True,
                                          "head": branch, "base": plan["branch"],
                                          "body": f"{ticket.url}\n\nVerified against {plan['commit']} with "
                                                  f"the configured test command. Candidate {evidence['candidate']}."})
     if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
+            or pull["head"]["repo"]["full_name"].lower() != repository
+            or pull["base"]["sha"] != plan["commit"]
             or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
             or pull["state"] != "open" or pull["draft"] is not True
             or not re.fullmatch(r"https://github.com/" + re.escape(repository) + r"/pull/[1-9][0-9]*",

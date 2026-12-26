@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from saarang import linear, publish
+from saarang import linear, publish, project
 from saarang.store import Conflict, Store
 
 
@@ -20,7 +20,7 @@ class Draft(unittest.TestCase):
         self.image = "sha256:" + "f"*64
         settings = patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY=self.repository,
                               SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
-                              SAARANG_TEST_IMAGE=self.image, SAARANG_PUBLISH="1")
+                              SAARANG_TEST_IMAGE=self.image, SAARANG_PUBLISH="1", SAARANG_EXPECTED_CHECKS="labels")
         settings.start()
         self.addCleanup(settings.stop)
         self.ticket = linear.Ticket(team, "alpha", "TEST-1", "Normalize labels", "Trim whitespace",
@@ -30,11 +30,15 @@ class Draft(unittest.TestCase):
         self.head = "b"*40
         self.plan = {"repository": self.repository, "branch": "main", "commit": self.base,
                      "scope": ["labels.py"], "files": ["labels.py"], "image": self.image,
-                     "test_command": "python3 -m unittest"}
+                     "test_command": "python3 -m unittest", "protected": [], "expected_checks": ["labels"]}
+        self.sources = {"labels.py": "def normalize(label):\n    return label\n"}
         changes = {"labels.py": "def normalize(label):\n    return label.strip()\n"}
         self.evidence = {"passed": True, "base": self.base, "image": self.image, "changes": changes,
                          "test_command": self.plan["test_command"], "review": "Verified",
-                         "before": {"exit": 1}, "after": {"exit": 0},
+                         "before": {"exit": 1, "checks": {"labels": False}},
+                         "after": {"exit": 0, "checks": {"labels": True}},
+                         "suite": project.suite_digest(self.plan, self.sources),
+                         "diff": "--- a/labels.py\n+++ b/labels.py\n@@ -1,2 +1,2 @@\n def normalize(label):\n-    return label\n+    return label.strip()\n",
                          "candidate": hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()}
         with self.store.transaction() as db:
             db.execute("UPDATE jobs SET state='review',plan=?,evidence=? WHERE id=?",
@@ -45,7 +49,7 @@ class Draft(unittest.TestCase):
         self.ref = None
         self.response_lost = False
         for replacement in (patch.object(linear, "read_current", return_value=self.ticket),
-                            patch("saarang.project.context", return_value=("main", self.base, {})),
+                            patch("saarang.project.context", return_value=("main", self.base, self.sources)),
                             patch.object(publish, "installation_token", return_value="test-key"),
                             patch.object(publish, "api", self.provider)):
             replacement.start()
@@ -75,8 +79,8 @@ class Draft(unittest.TestCase):
         if path.endswith("/pulls"):
             self.assertTrue(body["draft"])
             self.pull = {"draft": True, "state": "open", "html_url": "https://github.com/owner/project/pull/1",
-                         "head": {"ref": body["head"], "sha": self.head},
-                         "base": {"ref": "main", "repo": {"full_name": self.repository}}}
+                         "head": {"ref": body["head"], "sha": self.head, "repo": {"full_name": self.repository}},
+                         "base": {"ref": "main", "sha": self.base, "repo": {"full_name": self.repository}}}
             if self.response_lost:
                 raise publish.PublicationError("Response lost")
             return self.pull
@@ -128,7 +132,7 @@ class Draft(unittest.TestCase):
         self.assertFalse(self.writes)
 
     def test_stale_head_prevents_publication(self):
-        with patch("saarang.project.context", return_value=("main", "9"*40, {})):
+        with patch("saarang.project.context", return_value=("main", "9"*40, self.sources)):
             with self.assertRaises(Conflict):
                 self.run_draft()
         self.assertFalse(self.writes)

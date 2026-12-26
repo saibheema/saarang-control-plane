@@ -118,9 +118,12 @@ def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-def approval(job):
-    return digest([job["id"], job["nonce"], job["ticket"], job["revision"], job["attempt"], job["task"],
-                   job["state"], job["plan"], job["evidence"]])
+def approval(job, generation=None):
+    values = [job["id"], job["nonce"], job["ticket"], job["revision"], job["attempt"], job["task"],
+              job["state"], job["plan"], job["evidence"]]
+    if job["ticket"].startswith("linear:"):
+        values.append(generation)
+    return digest(values)
 
 
 def event(db, job, kind, detail=None):
@@ -328,6 +331,8 @@ class Store:
                 raise ValueError("Unknown machine mode")
             if mode == "on" and db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
                 raise Conflict("Awaiting confirmation of cloud worker termination")
+            if mode == "on" and db.execute("SELECT 1 FROM docker_workers").fetchone():
+                raise Conflict("Awaiting confirmation of Docker worker termination")
             if mode == "pause" and machine["mode"] == "off":
                 raise Conflict("Machine is off")
             if mode == "on":
@@ -358,6 +363,8 @@ class Store:
             if db.execute("SELECT 1 FROM jobs WHERE claim IS NOT NULL").fetchone():
                 return None
             if db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
+                return None
+            if db.execute("SELECT 1 FROM docker_workers").fetchone():
                 return None
             row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued','publish_pending')
                                 AND (ticket LIKE 'linear:%') = ?
@@ -675,7 +682,8 @@ class Store:
                            (head, pr_sent, row["id"]))
                 event(db, row["id"], "draft requested" if pr_sent else "branch requested", {"head": head})
 
-        url = publish.draft(ticket, plan, evidence, intent["branch"], active, checkpoint, intent)
+        url = publish.draft(ticket, plan, evidence, intent["branch"], active, checkpoint, intent, self.dispatch_lock,
+                            reconcile=bool(intent["pr_sent"]))
         return {"pr": url, "digest": intent["digest"]}
 
     def track_worker(self, name, started):
@@ -710,7 +718,13 @@ class Store:
                 ticket = imported["ticket"]
                 if ticket.team != linear.configured_team() or imported["repository"] != linear.configured_repository():
                     raise Conflict("Restore the original Linear team and repository mapping")
-                if linear.read_current(ticket.id, active) != ticket:
+                if row["state"] == "publishing":
+                    with self.transaction() as db:
+                        sent = db.execute("SELECT pr_sent FROM draft_intents WHERE job=?", (row["id"],)).fetchone()
+                    reconcile = bool(sent and sent["pr_sent"])
+                else:
+                    reconcile = False
+                if not reconcile and linear.read_current(ticket.id, active) != ticket:
                     raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
                 if row["state"] == "publishing":
                     result = self._publish(row, ticket, imported["repository"], active)
@@ -719,7 +733,10 @@ class Store:
                     result = project.plan(ticket, imported["repository"], active, lock_fd)
                     state = "blocked" if "question" in result else "design"
                 else:
-                    result = project.build(ticket, json.loads(row["plan"]), active, lock_fd, self.track_worker)
+                    plan = json.loads(row["plan"])
+                    if plan["repository"] != imported["repository"]:
+                        raise Conflict("The plan references a different repository")
+                    result = project.build(ticket, plan, active, lock_fd, self.track_worker)
                     state = "review" if result["passed"] else "failed"
             elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
@@ -767,11 +784,11 @@ class Store:
 
     def act(self, job_id, action, expected, task=None):
         generation = None
-        if action in ("approve", "publish"):
+        if action in ("approve", "publish", "continue_draft"):
             with self.transaction() as db:
                 machine = self._machine(db)
                 row = find(db, job_id)
-                if approval(row) != expected:
+                if approval(row, machine["generation"]) != expected:
                     raise Conflict("Job changed. Refresh before acting.")
                 imported = self.linear_input(db, row)
             if imported:
@@ -791,11 +808,18 @@ class Store:
                 if linear.read_current(ticket.id, active) != ticket:
                     raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
                 plan = json.loads(row["plan"])
+                if plan["repository"] != imported["repository"]:
+                    raise Conflict("The plan references a different repository")
                 config = project.settings()
                 if not config or (config["files"], config["test_command"], config["image"]) != (
                         plan["scope"], plan["test_command"], plan["image"]):
                     raise Conflict("The repository configuration changed. Replan before approving.")
-                branch, sha, _ = project.context(imported["repository"], [], active)
+                if config["protected"] != plan["protected"] or config["checks"] != plan["expected_checks"]:
+                    raise Conflict("The verification suite changed. Replan before approving.")
+                paths = plan["scope"] if action in ("publish", "continue_draft") else []
+                branch, sha, sources = project.context(imported["repository"], paths, active)
+                if action in ("publish", "continue_draft"):
+                    publish.validate(plan, json.loads(row["evidence"]), imported["repository"], sources)
                 if branch != plan["branch"] or sha != plan["commit"]:
                     raise Conflict("The repository changed. Replan before approving.")
                 if not active():
@@ -810,7 +834,7 @@ class Store:
             if generation is not None and (self.stop_requested.is_set() or machine["mode"] != "on"
                                            or machine["generation"] != generation):
                 raise Conflict("Runner stopped during approval")
-            if expected != approval(row):
+            if expected != approval(row, machine["generation"]):
                 raise Conflict("Job changed. Refresh before acting.")
             state = row["state"]
             if row["ticket"].startswith("linear:") and action in ("revise", "fresh"):
@@ -834,7 +858,19 @@ class Store:
                 db.execute("INSERT INTO draft_intents(job,revision,digest,branch) VALUES (?,?,?,?)",
                            (job_id, row["revision"], approved, branch))
                 target = "publish_pending"
+            elif action == "continue_draft" and state == "publication_pending":
+                if not publish.enabled() or not db.execute(
+                        "SELECT 1 FROM draft_intents WHERE job=? AND head IS NOT NULL AND pr_sent=0",
+                        (job_id,)).fetchone():
+                    raise Conflict("Check the recorded branch before continuing")
+                target = "publish_pending"
+            elif action == "abandon" and state == "publication_pending":
+                if not db.execute("DELETE FROM draft_intents WHERE job=? AND head IS NULL", (job_id,)).rowcount:
+                    raise Conflict("A branch may exist. Check GitHub before proceeding.")
+                target = "review"
             elif action == "reconcile" and state == "publication_pending":
+                if not db.execute("SELECT 1 FROM draft_intents WHERE job=? AND pr_sent=1", (job_id,)).fetchone():
+                    raise Conflict("A draft was never requested. Review the approved branch.")
                 target = "publish_pending"
             elif action == "approve" and state == "design":
                 target = "approved"
@@ -910,7 +946,7 @@ class Store:
             for row in db.execute("SELECT * FROM jobs ORDER BY id DESC"):
                 job = {key: row[key] for key in ("id", "ticket", "task", "state",
                        "revision", "attempt", "pr")}
-                job["approval"] = approval(row)
+                job["approval"] = approval(row, machine["generation"])
                 remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
                 job["executor"] = "cloud" if remote else "local"
                 imported = self.linear_input(db, row)
@@ -920,6 +956,9 @@ class Store:
                     job["repository"] = imported["repository"]
                     job["linear"] = vars(imported["ticket"])
                 if row["state"] == "publication_pending":
+                    intent = db.execute("SELECT head,pr_sent FROM draft_intents WHERE job=?", (row["id"],)).fetchone()
+                    job["draft_sent"] = bool(intent["pr_sent"])
+                    job["branch_sent"] = bool(intent["head"])
                     job["publication_error"] = json.loads(db.execute(
                         "SELECT detail FROM events WHERE job=? AND kind='publication_pending' ORDER BY id DESC",
                         (row["id"],)).fetchone()["detail"])["error"]

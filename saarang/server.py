@@ -57,6 +57,8 @@ class Runner:
                         self.wait_worker()
                         self.stopping = False
                 record = self.store.pending_cloud()
+                if self.store.pending_workers():
+                    self.cleanup_workers()
                 if record and self.store.cloud_enabled:
                     conclusion = cloud.cancel(record, self.store)
                     if conclusion:
@@ -328,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
-            if self.path == "/act" and payload.get("action") in ("approve", "publish"):
+            if self.path == "/act" and payload.get("action") in ("approve", "publish", "continue_draft"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)
             else:

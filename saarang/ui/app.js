@@ -183,7 +183,11 @@ function detail() {
     if (data.publishing_enabled && data.mode === "on") act("Create draft PR", "publish");
     act("Reject", "reject");
   }
-  if (job.state === "publication_pending") act("Reconcile draft", "reconcile");
+  if (job.state === "publication_pending" && job.draft_sent) act("Reconcile draft", "reconcile");
+  if (job.state === "publication_pending" && job.branch_sent && !job.draft_sent && data.mode === "on") {
+    act("Continue draft", "continue_draft");
+  }
+  if (job.state === "publication_pending" && !job.branch_sent) act("Return to review", "abandon");
   if (job.state === "failed" && job.cloud?.conclusion === "success") {
     act("Start fresh run", "fresh");
   }
@@ -195,6 +199,7 @@ function detail() {
       plan.append(element("p", job.plan.branch + " · " + job.plan.commit, "muted"),
                   element("p", "Edits · " + job.plan.files.join(", ")),
                   element("p", "Scope · " + job.plan.scope.join(", ")),
+                  element("p", "Required checks · " + job.plan.expected_checks.join(", ")),
                   element("p", job.plan.image || "Planning only", "muted"),
                   element("pre", job.plan.test_command));
     }
