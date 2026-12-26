@@ -371,6 +371,11 @@ class Store:
                 raise Conflict("Dispatch changed before repair")
             event(db, record["job"], "cloud link corrected", {"previous": record["run"], "run": run})
 
+    def record_duplicates(self, request, matches):
+        with self.transaction() as db:
+            row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
+            event(db, row["job"], "duplicate runs", [{"run": r["id"], "status": r["status"]} for r in matches])
+
     def pending_cloud(self):
         with self.transaction() as db:
             row = db.execute("""SELECT d.*,r.ref,d.request IN (SELECT request FROM sent_dispatches) AS sent

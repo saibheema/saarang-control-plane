@@ -49,6 +49,12 @@ def main():
             if args.command == "repair-run":
                 if not record["run"] or not args.run or record["run"] == args.run:
                     parser.error("Specify a new independently verified run ID with --run")
+                try:
+                    cloud.find_run(record)
+                except cloud.IdentityMismatch:
+                    pass
+                else:
+                    parser.error("The existing run matches. Reopen in cloud mode to reconcile.")
                 corrected = cloud.find_run({**record, "run": cloud.check_run_id(args.run)})
                 store.power("off")
                 store.repair_cloud_link(record, corrected["id"])

@@ -25,7 +25,7 @@ class HostedFixture(unittest.TestCase):
         fixture.advance(self.store, self.generation)
         self.store.act(job, "approve", self.store.snapshot()["jobs"][0]["approval"])
         self.head = cloud.WORKER_SHA
-        self.run_info = {"id": 123, "head_sha": self.head, "event": "workflow_dispatch",
+        self.run_info = {"id": 123, "run_attempt": 1, "head_sha": self.head, "event": "workflow_dispatch",
                          "head_branch": cloud.REF, "path": ".github/workflows/fixture.yml",
                          "status": "completed", "conclusion": "success"}
 
@@ -244,11 +244,47 @@ class HostedFixture(unittest.TestCase):
         self.store.link_cloud("abc", 456)
         self.run_info.update(display_title="Saarang abc")
         args = ["saarang", "repair-run", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
-        with patch.object(sys, "argv", args), patch.object(cloud, "api", self.api):
+        wrong = dict(self.run_info, id=456, display_title="unrelated")
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", side_effect=[wrong, self.run_info]):
             main()
         record = self.store.pending_cloud()
         self.assertEqual(record["run"], 123)
         self.assertEqual(self.store.snapshot()["events"][0]["kind"], "cloud link corrected")
+
+    def test_repair_rejects_active_run(self):
+        from saarang.__main__ import main
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        args = ["saarang", "repair-run", "--db", str(self.store.path), "--request", "abc", "--run", "456"]
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", self.api):
+            with self.assertRaises(SystemExit):
+                main()
+        self.assertEqual(self.store.pending_cloud()["run"], 123)
+
+    def test_duplicate_runs_wait_for_all_terminations(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc")
+        active = dict(self.run_info, id=456, status="in_progress", conclusion=None)
+        record = self.store.pending_cloud()
+        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info, active]}])), \
+                patch.object(cloud, "api", return_value={}) as api:
+            self.assertIsNone(cloud.cancel(record, self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
+        active.update(status="completed", conclusion="cancelled")
+        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info, active]}])):
+            self.assertEqual(cloud.cancel(record, self.store), "duplicate runs terminated")
+
+    def test_rerun_cannot_reuse_evidence(self):
+        self.run_info["run_attempt"] = 2
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh") as gh:
+            fixture.advance(self.store, self.generation)
+            gh.assert_not_called()
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
 
     def test_unbound_legacy_requires_operator_run_selection(self):
         token = self.store.claim(self.generation)

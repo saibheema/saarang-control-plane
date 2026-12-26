@@ -77,6 +77,8 @@ class Runner:
 
     def power(self, mode, expected=None):
         with self.lock:
+            if self.closed.is_set() and mode != "off":
+                raise ValueError("Runner is shutting down")
             if mode == "off":
                 self.generation = None
                 self.stopping = True
@@ -180,6 +182,8 @@ class Runner:
         raise RuntimeError("Cloud stop unconfirmed. Restart in cloud mode to reconcile.")
 
     def request(self, route, payload):
+        if self.closed.is_set():
+            raise ValueError("Runner is shutting down")
         if route == "/power":
             if payload["mode"] != "off" and type(payload.get("generation")) is not int:
                 raise ValueError("Missing power generation")

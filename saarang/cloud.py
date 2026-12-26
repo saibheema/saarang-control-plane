@@ -25,6 +25,10 @@ class CloudError(RuntimeError):
     pass
 
 
+class IdentityMismatch(CloudError):
+    pass
+
+
 def gh(*args, payload=None, lock_fd=None):
     binary = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
     if not binary:
@@ -74,7 +78,7 @@ def checked_run(record, run, verify_head=True):
             or run["path"].split("@")[0] != ".github/workflows/fixture.yml"
             or run["display_title"] != "Saarang " + record["request"]
             or run["head_sha"] != record["head"]):
-        raise CloudError("GitHub run identity mismatch")
+        raise IdentityMismatch("GitHub run identity mismatch")
     check_run_id(run["id"])
     if record["run"] and run["id"] != record["run"]:
         raise CloudError("Unexpected run identifier")
@@ -98,9 +102,7 @@ def download(record):
     return {**evidence, "cloud": {k: record[k] for k in ("request", "run", "head")}}
 
 
-def find_run(record, verify_head=True, absence_check=False):
-    if record["run"]:
-        return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
+def matching_runs(record, absence_check=False):
     ref = record.get("ref", REF)
     if ref == "legacy" and not absence_check:
         raise CloudError("Unbound historical dispatch. Identify the run before recovery.")
@@ -111,8 +113,14 @@ def find_run(record, verify_head=True, absence_check=False):
             not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list)
             for page in pages):
         raise CloudError("Invalid workflow list")
-    matches = [run for page in pages for run in page["workflow_runs"]
-               if run["display_title"] == "Saarang " + record["request"]]
+    return [checked_run(record, run) for page in pages for run in page["workflow_runs"]
+            if run["display_title"] == "Saarang " + record["request"]]
+
+
+def find_run(record, verify_head=True, absence_check=False):
+    if record["run"]:
+        return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
+    matches = matching_runs(record, absence_check)
     if len(matches) > 1:
         raise CloudError("Ambiguous dispatch, inspect GitHub Actions")
     return checked_run(record, matches[0], verify_head) if matches else None
@@ -128,6 +136,8 @@ def resolve_legacy(store, record, run_id):
 
 def recover(record, active=None):
     run = find_run(record)
+    if run.get("run_attempt") != 1:
+        raise CloudError("Rerun evidence is unsupported")
     if run["status"] != "completed" or run["conclusion"] != "success":
         raise CloudError("Previous run is no longer successful")
     if active and not active():
@@ -139,7 +149,18 @@ def cancel(record, store=None):
     """An ambiguous or unfinished dispatch stays pending until confirmed terminal."""
     if not record["sent"]:
         return "not dispatched"
-    run = find_run(record, verify_head=False)
+    if not record["run"] and record.get("ref") != "legacy":
+        matches = matching_runs(record)
+        if len(matches) > 1:
+            if store:
+                store.record_duplicates(record["request"], matches)
+            for match in matches:
+                if match["status"] != "completed":
+                    request_cancellation(match["id"], store)
+            return "duplicate runs terminated" if all(run["status"] == "completed" for run in matches) else None
+        run = matches[0] if matches else None
+    else:
+        run = find_run(record, verify_head=False)
     if not run:
         return None
     if store and record.get("ref") == "legacy":
@@ -148,14 +169,18 @@ def cancel(record, store=None):
         store.link_cloud(record["request"], run["id"])
     if run["status"] == "completed":
         return run["conclusion"]
+    request_cancellation(run["id"], store)
+    return None
+
+
+def request_cancellation(run_id, store):
     if store:
         import fcntl
         with store.path.with_name(store.path.name + ".worker.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            api(f"{RUNS}/{run['id']}/cancel", {}, lock_fd=lock.fileno())
+            api(f"{RUNS}/{run_id}/cancel", {}, lock_fd=lock.fileno())
     else:
-        api(f"{RUNS}/{run['id']}/cancel", {})
-    return None
+        api(f"{RUNS}/{run_id}/cancel", {})
 
 
 def dispatch(store, token, active, lock_fd):
@@ -190,6 +215,8 @@ def dispatch(store, token, active, lock_fd):
             store.finish_cloud(request_id, run["conclusion"])
             if run["conclusion"] != "success":
                 raise CloudError("Cloud worker ended without success")
+            if run.get("run_attempt") != 1:
+                raise CloudError("Rerun evidence is unsupported")
             if not active():
                 raise CloudError("Claim revoked")
             return download(record)
