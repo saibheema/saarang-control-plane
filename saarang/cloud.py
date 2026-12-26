@@ -86,6 +86,9 @@ def checked_run(record, run, verify_head=True):
         raise CloudError("Invalid workflow response")
     if type(run.get("run_attempt")) is not int or not 1 <= run["run_attempt"] < 2**63:
         raise CloudError("Invalid workflow attempt")
+    if any(not isinstance(run.get(key), str) or not run[key].strip()
+           for key in ("head_branch", "head_sha", "event", "display_title", "path")):
+        raise CloudError("Malformed workflow identity")
     if run["status"] == "completed" and run["conclusion"] not in (
             "success", "cancelled", "failure", "timed_out", "skipped",
             "neutral", "action_required", "stale", "startup_failure"):
@@ -260,8 +263,12 @@ def cancel(record, store=None):
         known.add(record["run"])
     candidate = store.cloud_candidate(record["request"]) if store else None
     pending = False
+    refs = {record.get("ref", REF)}
+    if store:
+        refs.update(ref for run_id in known if (ref := store.observed_ref(run_id)))
     try:
-        matches = matching_runs({**record, "run": None})
+        matches = [run for ref in sorted(refs)
+                   for run in matching_runs({**record, "ref": ref, "run": None})]
     except PartialListing as error:
         if not known and not candidate and not error.matches:
             raise

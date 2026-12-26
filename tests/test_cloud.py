@@ -318,7 +318,20 @@ class HostedFixture(unittest.TestCase):
             db.execute("UPDATE dispatch_refs SET ref='legacy'")
         with patch.object(cloud, "api", self.api):
             cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
-        with patch.object(cloud, "api", side_effect=[self.run_info, tagged]):
+        pages = [json.dumps([{"total_count": 1, "workflow_runs": [run]}]) for run in (self.run_info, tagged)]
+        with patch.object(cloud, "gh", side_effect=pages), patch.object(cloud, "api", side_effect=[self.run_info, tagged]):
+            self.assertEqual(cloud.cancel(self.store.pending_cloud(), self.store), "duplicate runs terminated")
+
+    def test_malformed_candidate_not_discarded(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        other = dict(self.run_info, id=456)
+        pages = json.dumps([{"total_count": 1, "workflow_runs": [other]}])
+        with patch.object(cloud, "gh", return_value=pages), \
+                patch.object(cloud, "api", side_effect=[dict(self.run_info, head_branch=None), other]):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
 
     def test_cancellation_attempted_for_all_matches(self):
