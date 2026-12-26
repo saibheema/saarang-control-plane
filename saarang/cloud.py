@@ -142,15 +142,23 @@ def recover(record, active=None):
         raise CloudError("Previous run is no longer successful")
     if active and not active():
         raise CloudError("Claim revoked")
-    return download(record)
+    evidence = download(record)
+    if active and not active():
+        raise CloudError("Claim revoked")
+    final = find_run(record)
+    if final["status"] != "completed" or final["conclusion"] != "success" or final.get("run_attempt") != 1:
+        raise CloudError("Run changed during evidence retrieval")
+    return evidence
 
 
 def cancel(record, store=None):
     """An ambiguous or unfinished dispatch stays pending until confirmed terminal."""
     if not record["sent"]:
         return "not dispatched"
-    if not record["run"] and record.get("ref") != "legacy":
-        matches = matching_runs(record)
+    if record.get("ref") != "legacy" and (not record["run"] or store):
+        matches = matching_runs({**record, "run": None})
+        if record["run"] and not any(item["id"] == record["run"] for item in matches):
+            matches.append(find_run(record))
         known = store.duplicate_ids(record["request"]) if store else []
         if len(matches) > 1 or known:
             if store:
@@ -224,7 +232,10 @@ def dispatch(store, token, active, lock_fd):
             if not active():
                 raise CloudError("Claim revoked")
             evidence = download(record)
-            if not active() or find_run(record).get("run_attempt") != 1:
+            if not active():
+                raise CloudError("Claim revoked")
+            final = find_run(record)
+            if final["status"] != "completed" or final["conclusion"] != "success" or final.get("run_attempt") != 1:
                 raise CloudError("Run changed during evidence retrieval")
             return evidence
         time.sleep(3)

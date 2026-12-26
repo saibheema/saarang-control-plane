@@ -99,7 +99,7 @@ class HostedFixture(unittest.TestCase):
         self.store.act(job["id"], "approve", self.store.snapshot()["jobs"][0]["approval"])
         with patch.object(cloud, "api", side_effect=self.api) as api, patch.object(cloud, "gh", self.artifact):
             fixture.advance(self.store, self.generation)
-            self.assertEqual(api.call_count, 1)
+            self.assertEqual(api.call_count, 2)
             self.assertTrue(api.call_args.args[0].endswith("runs/123"))
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
 
@@ -279,6 +279,9 @@ class HostedFixture(unittest.TestCase):
                 patch.object(cloud, "api", side_effect=[active, {}]):
             self.assertIsNone(cloud.cancel(record, self.store))
         active.update(status="completed", conclusion="cancelled")
+        self.store.power("off")
+        with self.assertRaises(Conflict):
+            self.store.acknowledge_missing("abc")
         with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info, active]}])):
             self.assertEqual(cloud.cancel(record, self.store), "duplicate runs terminated")
 
@@ -288,6 +291,28 @@ class HostedFixture(unittest.TestCase):
             fixture.advance(self.store, self.generation)
             gh.assert_not_called()
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+
+    def test_recovery_rejects_new_attempt_during_download(self):
+        self.request = "abc"
+        self.run_info["display_title"] = "Saarang abc"
+        record = {"run": 123, "request": "abc", "head": self.head}
+        with patch.object(cloud, "api", side_effect=[self.run_info, dict(self.run_info, run_attempt=2)]), \
+                patch.object(cloud, "gh", self.artifact):
+            with self.assertRaises(cloud.CloudError):
+                cloud.recover(record)
+
+    def test_cancel_discovers_late_duplicate_after_link(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        active = dict(self.run_info, id=456, status="queued", conclusion=None)
+        pages = json.dumps([{"workflow_runs": [self.run_info, active]}])
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api") as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
+        self.assertEqual(set(self.store.duplicate_ids("abc")), {123, 456})
 
     def test_takeover_serialized_with_dispatch(self):
         submitted, release, taken = threading.Event(), threading.Event(), threading.Event()
@@ -570,7 +595,8 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
         terminal = dict(self.run_info, status="completed", conclusion="cancelled")
-        with patch.object(cloud, "api", side_effect=[self.run_info, {}, terminal]) as api:
+        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+                patch.object(cloud, "api", side_effect=[self.run_info, {}, terminal]) as api:
             runner = Runner(self.store.path, cloud_enabled=True)
             runner.close()
         self.assertTrue(api.call_args_list[1].args[0].endswith("/cancel"))

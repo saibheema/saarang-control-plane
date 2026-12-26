@@ -425,6 +425,8 @@ class Store:
             row = db.execute("SELECT * FROM dispatches WHERE request=?", (request,)).fetchone()
             if machine["mode"] != "off" or not row or row["run"] or row["conclusion"]:
                 raise Conflict("Only unresolved dispatches without a run ID can be acknowledged")
+            if db.execute("SELECT 1 FROM duplicate_runs WHERE request=?", (request,)).fetchone():
+                raise Conflict("Previously discovered runs require terminal confirmation")
             db.execute("UPDATE dispatches SET conclusion='operator confirmed absent' WHERE request=?",
                        (request,))
             event(db, row["job"], "operator confirmed absent", {"request": request})
