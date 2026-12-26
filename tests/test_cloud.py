@@ -231,13 +231,24 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(record, Store(self.store.path)))
 
     def test_malformed_title_prevents_completion(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc")
         for title in (None, "", "  "):
             malformed = dict(self.run_info, id=456, display_title=title)
             pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, malformed]}])
             with patch.object(cloud, "gh", return_value=pages):
                 with self.assertRaises(cloud.PartialListing):
-                    cloud.matching_runs({"head": self.head, "request": "abc", "run": None})
+                    cloud.find_run({**self.store.pending_cloud(), "run": None}, store=self.store)
+            reopened = Store(self.store.path)
+            self.assertIn(456, reopened.duplicate_ids("abc"))
+            active = dict(self.run_info, id=456, status="queued", conclusion=None)
+            with patch.object(cloud, "api", side_effect=[self.run_info, active]), \
+                    patch.object(cloud, "request_cancellation") as cancel:
+                self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+                cancel.assert_called_once_with(456, reopened)
 
     def test_discovery_survives_failed_individual_lookup(self):
         token = self.store.claim(self.generation)
@@ -353,12 +364,13 @@ class HostedFixture(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute("UPDATE dispatch_refs SET ref='legacy'")
         self.run_info.update(display_title="Saarang abc", head_branch="main")
-        other = dict(self.run_info, id=456, head_branch=cloud.REF, status="queued", conclusion=None)
+        other = dict(self.run_info, id=456, head_branch=cloud.REF, run_attempt=2, conclusion="invalid")
         record = self.store.recoverable_cloud(self.store.snapshot()["jobs"][0])
         with patch.object(cloud, "api", side_effect=[self.run_info, other]):
             with self.assertRaises(cloud.CloudError):
                 cloud.recover(record, store=self.store)
         self.assertIn(456, self.store.duplicate_ids("abc"))
+        self.assertFalse(Store(self.store.path).observe_attempt(dict(other, run_attempt=1)))
         self.assertIsNotNone(self.store.pending_cloud())
 
     def test_invalid_attempt_type(self):
@@ -432,6 +444,22 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(reopened.duplicate_ids("abc"), [123])
 
     def test_exclude_unrelated_requires_identity_mismatch(self):
+        from saarang.__main__ import main
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.observe_matches("abc", [], [123])
+        args = ["saarang", "exclude-unrelated", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
+        self.run_info.update(display_title="Saarang abc")
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", return_value=dict(
+                self.run_info, run_attempt=2, conclusion="invalid")):
+            with self.assertRaises(cloud.CloudError):
+                main()
+        self.assertFalse(Store(self.store.path).observe_attempt(self.run_info))
+        with self.assertRaises(Conflict):
+            self.store.retire_unverified("abc", 123)
+
+    def test_exclude_unrelated_disproven_id(self):
         from saarang.__main__ import main
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
@@ -1213,6 +1241,66 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
                 time.sleep(0.01)
             self.assertTrue(runner.owner.closed)
         self.assertIsNotNone(self.store.pending_cloud())
+
+    def test_desktop_pipe_closes_during_dispatch(self):
+        root = self.store.path.parent
+        script = root / "gh"
+        script.write_text(f"""#!{sys.executable}
+import json, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+if "/commits/" in sys.argv[2]:
+    print(json.dumps({{"sha": "{self.head}"}}))
+elif "/dispatches" in sys.argv[2]:
+    request = json.load(sys.stdin)["inputs"]["request"]
+    with (root / "requests").open("a") as log:
+        print(request, file=log)
+    while not (root / "release").exists():
+        time.sleep(0.02)
+else:
+    run = {self.run_info!r}
+    run["display_title"] = "Saarang " + (root / "requests").read_text().strip()
+    if "--paginate" in sys.argv:
+        print(json.dumps([{{"total_count": 1, "workflow_runs": [run]}}]))
+    else:
+        print(json.dumps(run))
+""")
+        script.chmod(0o700)
+        host = """
+from pathlib import Path
+from unittest.mock import patch
+from saarang import server
+import sys
+server.Runner.shutdown_timeout = 0.5
+start = server.create_server
+def create(*args):
+    instance = start(*args)
+    if sys.argv[3] == "on":
+        instance.runner.power("on")
+    return instance
+with patch.object(server, "create_server", create), patch("shutil.which", return_value=sys.argv[2]):
+    server.serve(Path(sys.argv[1]), desktop=True, cloud_enabled=True)
+"""
+        command = [sys.executable, "-c", host, str(self.store.path), str(script)]
+        with subprocess.Popen([*command, "on"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.PIPE) as process:
+            try:
+                deadline = time.monotonic() + 8
+                while not (root / "requests").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue((root / "requests").exists())
+                process.stdin.close()
+                self.assertNotEqual(process.wait(4), 0)
+                self.assertIn(b"unconfirmed", process.stderr.read())
+                self.assertIsNotNone(self.store.pending_cloud())
+            finally:
+                (root / "release").touch()
+                if process.poll() is None:
+                    process.kill()
+        subprocess.run([*command, "off"], input=b"", capture_output=True, timeout=10, check=True)
+        self.assertEqual(len((root / "requests").read_text().splitlines()), 1)
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["mode"], "off")
 
     def test_restart_after_shutdown_during_dispatch(self):
         submitted, release = threading.Event(), threading.Event()

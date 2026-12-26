@@ -50,8 +50,7 @@ def main():
                 if not args.run or args.run not in store.duplicate_ids(args.request):
                     parser.error("Specify the recorded unverified run ID with --run")
                 try:
-                    verified = cloud.find_run({**record, "run": cloud.check_run_id(args.run)})
-                    store.observe_matches(record["request"], [verified])
+                    cloud.find_run({**record, "run": cloud.check_run_id(args.run)}, store=store)
                 except cloud.IdentityMismatch:
                     store.retire_unverified(args.request, args.run)
                     return
@@ -60,13 +59,12 @@ def main():
                 if not record["run"] or not args.run or record["run"] == args.run:
                     parser.error("Specify a new independently verified run ID with --run")
                 try:
-                    original = cloud.find_run(record)
-                    store.observe_matches(record["request"], [original])
+                    cloud.find_run(record, store=store)
                 except cloud.IdentityMismatch:
                     pass
                 else:
                     parser.error("The existing run matches. Reopen in cloud mode to reconcile.")
-                corrected = cloud.find_run({**record, "run": cloud.check_run_id(args.run)})
+                corrected = cloud.find_run({**record, "run": cloud.check_run_id(args.run)}, store=store)
                 store.power("off")
                 store.repair_cloud_link(record, corrected)
                 return
@@ -85,8 +83,7 @@ def main():
             candidate = store.cloud_candidate(args.request)
             if candidate:
                 try:
-                    verified = cloud.find_run({**record, "run": candidate})
-                    store.observe_matches(record["request"], [verified])
+                    cloud.find_run({**record, "run": candidate}, store=store)
                 except cloud.IdentityMismatch:
                     pass
                 else:

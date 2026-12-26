@@ -200,6 +200,8 @@ def matching_runs(record, absence_check=False, store=None):
             ids.add(identifier)
             if not isinstance(entry.get("display_title"), str) or not entry["display_title"].strip():
                 incomplete = True
+                if identifier not in excluded:
+                    unresolved.append(identifier)
                 continue
             if entry["display_title"] == "Saarang " + record["request"]:
                 try:
@@ -281,7 +283,7 @@ def recover(record, active=None, store=None):
         candidate = store.cloud_candidate(record["request"])
         if candidate and candidate != run["id"]:
             try:
-                related = find_run({**record, "run": candidate})
+                related = find_run({**record, "run": candidate}, store=store)
             except IdentityMismatch:
                 pass
             else:
@@ -335,7 +337,7 @@ def cancel(record, store=None):
                 if not ref:
                     continue
                 try:
-                    match = find_run({**record, "ref": ref, "run": other})
+                    match = find_run({**record, "ref": ref, "run": other}, store=store)
                     store.observe_matches(record["request"], [match])
                     if match["status"] != "completed":
                         request_cancellation(other, store)
