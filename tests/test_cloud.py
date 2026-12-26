@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from saarang import cloud, fixture
 from saarang.server import Runner
-from saarang.store import Conflict, Store
+from saarang.store import Conflict, Store, lease_time
 
 
 class HostedFixture(unittest.TestCase):
@@ -122,7 +122,7 @@ class HostedFixture(unittest.TestCase):
         self.store.act(job["id"], "retry", job["approval"])
         fixture.advance(self.store, self.generation)
         self.store.act(job["id"], "approve", self.store.snapshot()["jobs"][0]["approval"])
-        now = [100]
+        now = [lease_time()]
         def lookup(*args):
             now[0] += 12
             return self.api(*args)
@@ -227,9 +227,31 @@ class HostedFixture(unittest.TestCase):
         reopened = Store(self.store.path, cloud_enabled=True)
         with self.assertRaises(Conflict):
             reopened.power("on")
+        job = reopened.snapshot()["jobs"][0]
+        with self.assertRaises(Conflict):
+            reopened.act(job["id"], "resume", job["approval"])
         reopened.acknowledge_missing("abc")
         self.assertIsNone(reopened.pending_cloud())
         self.assertEqual(reopened.snapshot()["events"][0]["kind"], "operator confirmed absent")
+        self.assertIsNone(reopened.claim(reopened.power("on")))
+
+    def test_unbound_legacy_requires_operator_run_selection(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        with self.store.transaction() as db:
+            db.execute("DROP TABLE dispatch_refs")
+            db.execute("PRAGMA user_version=1")
+        reopened = Store(self.store.path, cloud_enabled=True)
+        record = reopened.pending_cloud()
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs":[self.run_info]}])):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record, reopened)
+        self.assertIsNone(reopened.pending_cloud()["run"])
+        with patch.object(cloud, "api", self.api):
+            cloud.resolve_legacy(reopened, record, 123)
+            self.assertEqual(cloud.cancel(reopened.pending_cloud(), reopened), "success")
 
     def test_shutdown_retries_after_database_and_provider_errors(self):
         runner = Runner(self.store.path, cloud_enabled=True)

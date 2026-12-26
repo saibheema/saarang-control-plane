@@ -24,7 +24,8 @@ def demo():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing"])
+    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy"])
+    parser.add_argument("--run", type=int)
     parser.add_argument("--request")
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--cloud", action="store_true")
@@ -32,7 +33,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.command == "demo":
         demo()
-    elif args.command == "acknowledge-missing":
+    elif args.command in ("acknowledge-missing", "link-legacy"):
         import fcntl
         from . import cloud
         if not args.request:
@@ -45,6 +46,12 @@ if __name__ == "__main__":
             record = store.pending_cloud()
             if not record or record["request"] != args.request or record["run"]:
                 parser.error("No unresolved dispatch with that ID")
+            if args.command == "link-legacy":
+                if not args.run:
+                    parser.error("Specify the independently verified GitHub run ID with --run")
+                store.power("off")
+                cloud.resolve_legacy(store, record, args.run)
+                return
             if cloud.find_run(record, verify_head=False):
                 parser.error("Run found. Restart in cloud mode to reconcile.")
             store.power("off")

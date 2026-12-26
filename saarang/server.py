@@ -98,7 +98,7 @@ class Runner:
         deadline = time.monotonic() + 20
         stop = cloud.shutdown_deadline.get()
         if stop is not None:
-            deadline = min(deadline, stop)
+            deadline = stop
         with path.open("a") as lock:
             while True:
                 try:

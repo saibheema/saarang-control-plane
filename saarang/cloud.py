@@ -102,6 +102,8 @@ def find_run(record, verify_head=True):
     if record["run"]:
         return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
     ref = record.get("ref", REF)
+    if ref == "legacy":
+        raise CloudError("Unbound historical dispatch. Identify the run before recovery.")
     branch = "" if ref == "legacy" else "&branch=" + ref
     pages = json.loads(gh("api", "--paginate", "--slurp",
                           f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100"))
@@ -114,6 +116,14 @@ def find_run(record, verify_head=True):
     if len(matches) > 1:
         raise CloudError("Ambiguous dispatch, inspect GitHub Actions")
     return checked_run(record, matches[0], verify_head) if matches else None
+
+
+def resolve_legacy(store, record, run_id):
+    if record["ref"] != "legacy" or record["run"]:
+        raise CloudError("Expected an unbound historical dispatch")
+    run = find_run({**record, "run": check_run_id(run_id)})
+    store.link_cloud(record["request"], run["id"])
+    store.bind_legacy_ref(record["request"], run["head_branch"])
 
 
 def recover(record, active=None):

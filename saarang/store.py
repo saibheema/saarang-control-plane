@@ -456,6 +456,9 @@ class Store:
             if expected != approval(row):
                 raise Conflict("Job changed. Refresh before acting.")
             state = row["state"]
+            if action in ("resume", "handback") and db.execute(
+                    "SELECT 1 FROM dispatches WHERE job=? AND conclusion IS NULL", (job_id,)).fetchone():
+                raise Conflict("Confirm cloud termination before resuming")
             if action == "approve" and state == "design":
                 target = "approved"
             elif action == "approve" and state == "review":
