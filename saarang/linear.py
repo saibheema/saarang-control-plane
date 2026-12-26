@@ -1,6 +1,7 @@
 """Read-only intake for a single configured Linear team."""
 import http.client
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -118,9 +119,10 @@ def preview(team):
 
 def run_preview(team):
     """Bound the entire HTTP exchange, including DNS and slowly streamed responses."""
+    reader, writer = os.pipe()
     try:
-        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), team],
-                                capture_output=True, timeout=27, check=True)
+        result = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader)],
+                                pass_fds=(reader,), capture_output=True, timeout=27, check=True)
         payload = json.loads(result.stdout)
         if "error" in payload:
             raise IntakeError(payload["error"])
@@ -129,6 +131,9 @@ def run_preview(team):
         raise IntakeError("Linear preview timed out") from error
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         raise IntakeError("Unable to read Linear issues") from error
+    finally:
+        os.close(reader)
+        os.close(writer)
 
 
 def read_issues(team):
@@ -173,7 +178,14 @@ def read_issues(team):
     raise IntakeError("Too many pages for one preview")
 
 
+def watch_host(descriptor):
+    # The write end belongs only to the backend. EOF means the desktop has quit.
+    os.read(descriptor, 1)
+    os._exit(1)
+
+
 if __name__ == "__main__":
+    threading.Thread(target=watch_host, args=(int(sys.argv[2]),), daemon=True).start()
     try:
         print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1])]}))
     except IntakeError as error:

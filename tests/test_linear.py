@@ -1,6 +1,7 @@
 import io
 import json
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -89,6 +90,24 @@ class Intake(unittest.TestCase):
         with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("preview", 27)):
             with self.assertRaisesRegex(linear.IntakeError, "timed out"):
                 self.worker("team")
+
+    def test_worker_round_trip(self):
+        path = linear.__file__
+        command = """import io, json, runpy, sys
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+with patch("subprocess.check_output", return_value="private-key"), \
+        patch("urllib.request.build_opener") as opener:
+    opener.return_value.open.return_value = io.BytesIO(json.dumps(RESPONSE).encode())
+    runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        # Exercise the actual worker script with simulated Keychain and HTTPS.
+        command = command.replace("RESPONSE", repr(page([issue()])))
+        run = subprocess.run
+        def invoke(args, **kwargs):
+            return run([sys.executable, "-c", command, path, *args[3:]], **kwargs)
+        with patch("subprocess.run", side_effect=invoke):
+            self.assertEqual(self.worker("team")[0].identifier, "TEST-1")
 
     def test_redirects_never_forward_credentials(self):
         from email.message import Message
