@@ -1177,6 +1177,7 @@ class HostedFixture(unittest.TestCase):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
+        self.store.observe_attempt(dict(self.run_info, id=456, head_branch="main"))
         self.store.observe_matches("abc", [], [456])
         reopened = Store(self.store.path)
         other = dict(self.run_info, display_title="Saarang abc", id=456, head_branch="main",
@@ -1203,10 +1204,9 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc")
-        self.store.observe_matches("abc", [self.run_info])
         malformed = dict(self.run_info, run_attempt=2, display_title=None)
         pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
-        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", self.api):
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", side_effect=cloud.CloudError):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
         reopened = Store(self.store.path)
         with patch.object(cloud, "api", self.api):
@@ -1340,10 +1340,12 @@ else:
         print(json.dumps(run))
 """)
         host = """
+import faulthandler, sys, subprocess
 from pathlib import Path
+diagnostics = Path(sys.argv[1]).with_suffix(".trace").open("w")
+faulthandler.dump_traceback_later(10, file=diagnostics)
 from unittest.mock import patch
 from saarang import server
-import sys, subprocess
 run = subprocess.run
 def launch(command, **kwargs):
     if "fixture-gh" in command:
@@ -1377,8 +1379,8 @@ with patch.object(server, "create_server", create), patch("shutil.which", return
                         self.fail(process.stderr.read().decode())
                     time.sleep(0.02)
                 if not (root / "requests").exists():
-                    job = Store(journal).snapshot()["jobs"][0]
-                    self.fail(f"Dispatch did not start. State {job['state']}, evidence {job['evidence']}")
+                    trace = journal.with_suffix(".trace")
+                    self.fail(trace.read_text() if trace.exists() else "Desktop process did not start")
                 process.stdin.close()
                 self.assertNotEqual(process.wait(4), 0)
                 self.assertIn(b"unconfirmed", process.stderr.read())

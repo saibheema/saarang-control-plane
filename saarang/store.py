@@ -395,8 +395,9 @@ class Store:
         with self.transaction() as db:
             db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
             if type(attempt) is int and 1 <= attempt < 2**63:
-                db.execute("""UPDATE observed_attempts SET attempt=? WHERE run=? AND attempt<?""",
-                           (attempt, identifier, attempt))
+                db.execute("""INSERT INTO observed_attempts VALUES (?,?)
+                              ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
+                           (identifier, attempt))
 
     def observe_matches(self, request, matches, unresolved=()):
         """Persist all verified identities and attempts in one transaction before any further I/O."""

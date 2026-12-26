@@ -58,7 +58,8 @@ def gh(*args, payload=None, lock_fd=None):
     if lock_fd is not None:
         # The supervisor shares the lock and enforces its own deadline after a host crash.
         supervisor = Path(__file__).with_name("locked_cli.py")
-        command = [sys.executable, "-I", str(supervisor), str(timeout), str(lock_fd), *command]
+        command = [sys.executable, "-I", str(supervisor), str(max(0.01, timeout - 0.5)),
+                   str(lock_fd), *command]
     try:
         result = subprocess.run(command, input=json.dumps(payload) if payload is not None else "",
                                 text=True, capture_output=True, timeout=timeout, env=env,
@@ -327,6 +328,7 @@ def cancel(record, store=None):
             cancel_verified_legacy_runs(record, store)
         raise CloudError("Use link-legacy to identify the historical run")
     candidate_error = False
+    historical = record.get("historical") or record.get("ref") == "legacy"
     identified = None
     if store and record.get("ref") == "legacy":
         candidate = store.cloud_candidate(record["request"])
@@ -372,7 +374,7 @@ def cancel(record, store=None):
     candidate = store.cloud_candidate(record["request"]) if store else None
     pending = candidate_error
     refs = {record.get("ref", REF)}
-    if store:
+    if store and historical:
         refs.update(ref for run_id in known if (ref := store.observed_ref(run_id)))
     matches = []
     for ref in sorted(refs):
@@ -438,10 +440,10 @@ def cancel(record, store=None):
             if observed and observed["status"] not in ("completed", "unknown"):
                 run = observed
             else:
-                ref = store.observed_ref(run_id) if store else None
+                ref = store.observed_ref(run_id) if store and historical else None
                 # Older journals may lack the ref of a secondary run.
                 fallback = record.get("ref", REF)
-                if record.get("historical") and run_id != record["run"]:
+                if historical and run_id != record["run"]:
                     fallback = "legacy"
                 identity = {**record, "run": run_id, "ref": ref or fallback}
                 raw = api(f"{RUNS}/{run_id}")
