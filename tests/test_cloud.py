@@ -35,6 +35,8 @@ class HostedFixture(unittest.TestCase):
 
     def list_runs(self, *args, **kwargs):
         self.assertIn("--paginate", args)
+        if "branch=" in args[-1] and f"branch={self.run_info['head_branch']}&" not in args[-1]:
+            return json.dumps([{"total_count": 0, "workflow_runs": []}])
         return json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])
 
     def api(self, path, payload=None, lock_fd=None):
@@ -484,7 +486,7 @@ class HostedFixture(unittest.TestCase):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
-        self.store.observe_matches("abc", [], [123])
+        self.store.record_unresolved("abc", dict(self.run_info, display_title=None))
         args = ["saarang", "exclude-unrelated", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
         with patch.object(sys, "argv", args), patch.object(cloud, "api", return_value=dict(
                 self.run_info, display_title="Different job")):
@@ -1204,13 +1206,15 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc")
-        malformed = dict(self.run_info, run_attempt=2, display_title=None)
-        pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
-        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", side_effect=cloud.CloudError):
-            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
-        reopened = Store(self.store.path)
-        with patch.object(cloud, "api", self.api):
-            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+        for attempt, fields in enumerate(({"display_title": None}, {"head_sha": "invalid"}), start=2):
+            malformed = dict(self.run_info, run_attempt=attempt, **fields)
+            pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
+            with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", side_effect=cloud.CloudError):
+                self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            reopened = Store(self.store.path)
+            self.assertFalse(reopened.observe_attempt(dict(self.run_info, run_attempt=attempt-1)))
+            with patch.object(cloud, "api", self.api):
+                self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
 
     def test_orphaned_dispatch_cli_retains_worker_lock(self):
         root = self.store.path.parent

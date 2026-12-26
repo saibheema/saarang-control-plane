@@ -120,6 +120,16 @@ def observed_identity(record, run):
     return checked_run(record, {**run, "status": "unknown", "conclusion": None})
 
 
+def preserve_observation(store, record, raw):
+    if not isinstance(raw, dict) or raw.get("id") != record["run"]:
+        return
+    title = raw.get("display_title")
+    if not isinstance(title, str) or not title.strip() or title == "Saarang " + record["request"]:
+        store.record_unresolved(record["request"], raw)
+    verified = observed_identity(record, raw)
+    store.observe_matches(record["request"], [verified])
+
+
 def download(record):
     with tempfile.TemporaryDirectory() as root:
         gh("run", "download", str(record["run"]), "--repo", REPO,
@@ -230,6 +240,8 @@ def matching_runs(record, absence_check=False, store=None):
                 try:
                     matches.append(observed_identity(record, entry))
                 except (CloudError, KeyError, TypeError):
+                    if store and entry["id"] not in excluded:
+                        store.record_unresolved(record["request"], entry)
                     continue
     if incomplete:
         raise PartialListing(matches, unresolved)
@@ -242,11 +254,8 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
         try:
             run = checked_run(record, raw, verify_head)
         except CloudError:
-            if store and isinstance(raw, dict):
-                if raw.get("id") == record["run"] and not str(raw.get("display_title") or "").strip():
-                    store.record_unresolved(record["request"], raw)
-                verified = observed_identity(record, raw)
-                store.observe_matches(record["request"], [verified])
+            if store:
+                preserve_observation(store, record, raw)
             raise
         if store:
             store.observe_matches(record["request"], [run])
@@ -375,7 +384,7 @@ def cancel(record, store=None):
     pending = candidate_error
     refs = {record.get("ref", REF)}
     if store and historical:
-        refs.update(ref for run_id in known if (ref := store.observed_ref(run_id)))
+        refs.update(("main", REF))
     matches = []
     for ref in sorted(refs):
         try:
@@ -450,11 +459,8 @@ def cancel(record, store=None):
                 try:
                     run = checked_run(identity, raw)
                 except CloudError:
-                    if store and isinstance(raw, dict):
-                        if raw.get("id") == run_id and not str(raw.get("display_title") or "").strip():
-                            store.record_unresolved(record["request"], raw)
-                        verified = observed_identity(identity, raw)
-                        store.observe_matches(record["request"], [verified])
+                    if store:
+                        preserve_observation(store, identity, raw)
                     raise
                 if observed and not same_status(observed, run):
                     pending = True

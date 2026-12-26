@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS dispatch_candidates (
 CREATE TABLE IF NOT EXISTS observed_attempts (
     run INTEGER PRIMARY KEY, attempt INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS unresolved_attempts (
+    run INTEGER PRIMARY KEY, attempt INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS excluded_runs (
     request TEXT REFERENCES dispatches(request), run INTEGER NOT NULL, PRIMARY KEY(request,run)
 );
@@ -377,11 +380,12 @@ class Store:
 
     def _observe(self, db, run):
         db.execute("INSERT OR IGNORE INTO observed_refs VALUES (?,?)", (run["id"], run["head_branch"]))
+        previous = db.execute("SELECT attempt FROM unresolved_attempts WHERE run=?", (run["id"],)).fetchone()
         result = db.execute("""INSERT INTO observed_attempts VALUES (?,?)
                                ON CONFLICT(run) DO UPDATE SET attempt=excluded.attempt
                                WHERE excluded.attempt>=observed_attempts.attempt""",
                             (run["id"], run["run_attempt"]))
-        return result.rowcount == 1
+        return result.rowcount == 1 and (not previous or previous["attempt"] <= run["run_attempt"])
 
     def observed_ref(self, run_id):
         with self.transaction() as db:
@@ -395,7 +399,7 @@ class Store:
         with self.transaction() as db:
             db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
             if type(attempt) is int and 1 <= attempt < 2**63:
-                db.execute("""INSERT INTO observed_attempts VALUES (?,?)
+                db.execute("""INSERT INTO unresolved_attempts VALUES (?,?)
                               ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
                            (identifier, attempt))
 
