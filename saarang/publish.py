@@ -74,6 +74,33 @@ def validate(plan, evidence, repository, sources=None):
             raise PublicationError("The candidate or suite differs from the pinned source")
 
 
+def verify_commit(request, base, head, parent, changes):
+    """Check the actual Git objects before exposing a branch or accepting a draft."""
+    commit = request(f"{base}/git/commits/{head}")
+    if commit["sha"] != head or [item["sha"] for item in commit["parents"]] != [parent]:
+        raise PublicationError("Unexpected commit identity or parent")
+    original = request(f"{base}/git/commits/{parent}")
+    if original["sha"] != parent:
+        raise PublicationError("Unexpected base commit")
+
+    def files(sha):
+        tree = request(f"{base}/git/trees/{sha}?recursive=1")
+        if tree["truncated"] or tree["sha"] != sha:
+            raise PublicationError("Cannot verify the entire Git tree")
+        return {item["path"]: (item["mode"], item["type"], item["sha"])
+                for item in tree["tree"] if item["type"] != "tree"}
+
+    expected = files(original["tree"]["sha"])
+    for path, content in changes.items():
+        if path not in expected or expected[path][:2] != ("100644", "blob"):
+            raise PublicationError("The approved path is not a regular file")
+        data = content.encode()
+        blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        expected[path] = ("100644", "blob", blob)
+    if files(commit["tree"]["sha"]) != expected:
+        raise PublicationError("The commit does not contain the approved change")
+
+
 def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False):
     """A durable checkpoint precedes each externally visible write.
 
@@ -103,6 +130,9 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
     if len(pulls) > 1:
         raise PublicationError("Multiple pull requests found. Check GitHub.")
     if pulls:
+        if not prior.get("pr_sent") or not head:
+            raise PublicationError("An unrelated draft exists for the selected branch")
+        verify_commit(request, base, head, plan["commit"], evidence["changes"])
         pull = pulls[0]
     else:
         if reconcile:
@@ -117,6 +147,7 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
         if matches:
             if not head or matches[0]["object"]["sha"] != head:
                 raise PublicationError("The branch belongs to a different commit")
+            verify_commit(request, base, head, plan["commit"], evidence["changes"])
         elif head:
             raise PublicationError("The branch request is unconfirmed. Check GitHub before reconciling.")
         else:
@@ -130,6 +161,7 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             head = commit["sha"]
             if not re.fullmatch("[0-9a-f]{40}", head):
                 raise PublicationError("Invalid commit response")
+            verify_commit(request, base, head, plan["commit"], changes)
             checkpoint(head, False)
             ref = request(f"{base}/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
             if ref["object"]["sha"] != head:

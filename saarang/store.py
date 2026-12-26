@@ -928,6 +928,8 @@ class Store:
             elif action in ("interrupt", "takeover") and state in (
                     "queued", "planning", "approved", "building", "design", "review", "blocked"):
                 previous = {"planning": "queued", "building": "approved"}.get(state, state)
+                if row["ticket"].startswith("linear:") and previous == "approved":
+                    previous = "design"
                 target = "held" if action == "takeover" else "interrupted"
                 db.execute("""UPDATE jobs SET state=?,previous=?,claim=NULL,nonce=? WHERE id=?""",
                            (target, previous, uuid.uuid4().hex, job_id))

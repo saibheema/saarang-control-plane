@@ -65,6 +65,17 @@ class Draft(unittest.TestCase):
             return [self.pull] if self.pull else []
         if path.endswith("/commits/main"):
             return {"sha": self.base, "commit": {"tree": {"sha": "c"*40}}}
+        if path.endswith("/git/commits/" + self.head):
+            return {"sha": self.head, "tree": {"sha": "d"*40}, "parents": [{"sha": self.base}]}
+        if path.endswith("/git/commits/" + self.base):
+            return {"sha": self.base, "tree": {"sha": "c"*40}}
+        if "/git/trees/" in path:
+            tree = path.split("/")[-1].split("?")[0]
+            content = self.sources if tree == "c"*40 else self.evidence["changes"]
+            data = content["labels.py"].encode()
+            blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+            return {"sha": tree, "truncated": False, "tree": [
+                {"path": "labels.py", "type": "blob", "mode": "100644", "sha": blob}]}
         if "/git/matching-refs/" in path:
             return [self.ref] if self.ref else []
         if path.endswith("/git/trees"):
@@ -106,6 +117,18 @@ class Draft(unittest.TestCase):
         self.store = Store(self.path)
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
+
+    def test_wrong_tree_blocks_branch_creation(self):
+        def wrong_tree(token, path, body=None):
+            result = self.provider(token, path, body)
+            if path.endswith("d"*40 + "?recursive=1"):
+                result["tree"][0]["sha"] = "0"*40
+            return result
+        with patch.object(publish, "api", wrong_tree):
+            result = self.run_draft()
+        self.assertEqual(result["state"], "publication_pending")
+        self.assertIsNone(self.ref)
+        self.assertIsNone(self.pull)
 
     def test_approval_rejects_tampered_candidate(self):
         self.evidence["changes"]["labels.py"] = "changed"

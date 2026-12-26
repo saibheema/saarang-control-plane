@@ -95,6 +95,19 @@ class RepositoryWorkflow(unittest.TestCase):
         self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "design")
         self.assertIsNone(reopened.claim(reopened.power("on"), "repository"))
 
+    def test_manual_interrupt_and_takeover_require_new_approval(self):
+        generation = self.store.power("on")
+        for stop, resume in (("interrupt", "resume"), ("takeover", "handback")):
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET state='approved',plan=? WHERE id=?",
+                           ('{"image":"sha256:example"}', self.job))
+            self.assertTrue(self.store.claim(generation, "repository"))
+            for action in (stop, resume):
+                job = self.store.snapshot()["jobs"][0]
+                self.store.act(self.job, action, job["approval"])
+            self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "design")
+            self.assertIsNone(self.store.claim(generation, "repository"))
+
     def test_missing_source_never_executes_demo(self):
         with self.store.transaction() as db:
             db.execute("DELETE FROM linear_inputs")

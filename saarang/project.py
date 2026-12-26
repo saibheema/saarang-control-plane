@@ -91,13 +91,14 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
                             if len(output) > 1024 * 1024:
                                 raise PlanningError("Repository operation exceeded the output limit")
             return subprocess.CompletedProcess(command, process.returncode, output.decode(errors="replace"), "")
-        finally:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait()
+        except BaseException:
+            # The leader may have exited while a descendant still owns the output pipe.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
 
 
 def github(path, active):
