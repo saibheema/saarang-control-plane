@@ -123,8 +123,11 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     await page.getByText("TEST-1", {exact: true}).waitFor();
     await click("Linear");
     await page.getByText("New Linear issue").click();
-    await page.getByLabel("Issue title").fill("Fix names");
     await page.getByLabel("Acceptance criteria").fill("Trim whitespace");
+    await page.getByLabel("Issue title").fill("\u0085");
+    await click("Create Linear issue");
+    await page.getByText("Enter a title and acceptance criteria.").waitFor();
+    await page.getByLabel("Issue title").fill("\u0085Fix names\u0085");
     await click("Create Linear issue");
     await page.getByText("TEST-2 · owner/project").waitFor();
     await page.getByText("Runner · off").waitFor();

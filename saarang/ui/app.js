@@ -431,15 +431,16 @@ function linearPreview() {
     description.placeholder = "Describe the change and acceptance criteria";
     const status = element("p");
     const create = button("Create Linear issue", async () => {
-      if (!title.value.trim() || !description.value.trim()) {
+      // Match Python str.strip() before validation, fingerprinting and submission.
+      const trim = text => text.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "");
+      const fields = {title: trim(title.value), description: trim(description.value)};
+      if (!fields.title || !fields.description) {
         status.textContent = "Enter a title and acceptance criteria.";
         return;
       }
       create.disabled = true;
       const epoch = stopEpoch;
       try {
-        const trim = text => text.replace(/^[\s\u0085\u001c-\u001f]+|[\s\u0085\u001c-\u001f]+$/g, "");
-        const fields = {title: trim(title.value), description: trim(description.value)};
         const requestKey = JSON.stringify([data.linear_team, repository, fields.title, fields.description])
           .replace(/[\u007f-\uffff]/g, char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
         const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
