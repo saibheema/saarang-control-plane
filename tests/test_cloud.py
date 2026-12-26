@@ -526,6 +526,25 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(record, reopened))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
 
+    def test_partial_listing_attempt_survives_restart(self):
+        def listing(*args):
+            if "--paginate" in args:
+                rerun = dict(self.run_info, run_attempt=2, status="queued", conclusion=None)
+                return json.dumps([{"total_count": 2, "workflow_runs": [rerun]}])
+            return self.artifact(*args)
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", listing):
+            fixture.advance(self.store, self.generation)
+        reopened = Store(self.store.path, cloud_enabled=True)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
+    def test_missing_linked_run_is_not_terminal(self):
+        self.run_info.update(display_title="Saarang abc")
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+                patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(record, self.store))
+
     def test_ambiguous_discovery_persists_ids(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
@@ -790,11 +809,12 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
         terminal = dict(self.run_info, status="completed", conclusion="cancelled")
-        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
-                patch.object(cloud, "api", side_effect=[self.run_info, {}, terminal]) as api:
+        pages = [json.dumps([{"workflow_runs": [item]}]) for item in (self.run_info, terminal)]
+        with patch.object(cloud, "gh", side_effect=pages), \
+                patch.object(cloud, "api", side_effect=[{}, terminal]) as api:
             runner = Runner(self.store.path, cloud_enabled=True)
             runner.close()
-        self.assertTrue(api.call_args_list[1].args[0].endswith("/cancel"))
+        self.assertTrue(api.call_args_list[0].args[0].endswith("/cancel"))
         self.assertIsNone(self.store.pending_cloud())
         self.assertEqual(self.store.snapshot()["jobs"][0]["cloud"]["conclusion"], "cancelled")
 

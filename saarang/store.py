@@ -413,6 +413,9 @@ class Store:
 
     def record_duplicates(self, request, matches):
         with self.transaction() as db:
+            db.executemany("""INSERT INTO observed_attempts VALUES (?,?)
+                              ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
+                           [(r["id"], r["run_attempt"]) for r in matches])
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
             db.executemany("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)",
                            [(request, r["id"]) for r in matches])

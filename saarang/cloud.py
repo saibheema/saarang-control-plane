@@ -243,6 +243,8 @@ def cancel(record, store=None):
             ids.add(candidate)
     if not ids:
         return None
+    if ids - listed.keys():
+        pending = True
     if store and len(ids) == 1 and not record["run"]:
         store.link_cloud(record["request"], next(iter(ids)))
     if len(ids) > 1 and store:
@@ -308,6 +310,8 @@ def confirm_completion(store, record, active):
         raise CloudError("Multiple matching runs require reconciliation")
     if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
         raise CloudError("Inconsistent workflow status")
+    if not any(run["id"] == final["id"] for run in matches):
+        raise CloudError("Linked run missing from workflow listing")
     store.finish_cloud(record["request"], final["conclusion"])
     if final["conclusion"] != "success" or final.get("run_attempt") != 1:
         raise CloudError("Run changed during evidence retrieval")
