@@ -1,0 +1,339 @@
+import fcntl
+import hashlib
+import json
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import fixture
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS machine (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    mode TEXT NOT NULL, generation INTEGER NOT NULL, expires REAL NOT NULL, boot TEXT
+);
+INSERT OR IGNORE INTO machine VALUES(1, 'off', 0, 0, NULL);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY, nonce TEXT NOT NULL, ticket TEXT UNIQUE NOT NULL, task TEXT NOT NULL,
+    revision INTEGER NOT NULL, state TEXT NOT NULL, plan TEXT,
+    evidence TEXT, claim TEXT, generation INTEGER, expires REAL,
+    attempt INTEGER NOT NULL DEFAULT 0, previous TEXT, pr TEXT,
+    executing INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, job INTEGER REFERENCES jobs(id),
+    created REAL NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+    source TEXT NOT NULL, delivery TEXT NOT NULL, job INTEGER REFERENCES jobs(id),
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (source, delivery)
+);
+CREATE TABLE IF NOT EXISTS publications (
+    job INTEGER PRIMARY KEY REFERENCES jobs(id), digest TEXT NOT NULL, pr TEXT NOT NULL
+);
+"""
+
+class Conflict(ValueError):
+    """The action no longer matches the current job or machine."""
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def digest(value):
+    return hashlib.sha256(encode(value).encode()).hexdigest()
+
+
+def lease_time():
+    # Use elapsed time including suspend on macOS and Linux.
+    clock = time.CLOCK_MONOTONIC if sys.platform == "darwin" else time.CLOCK_BOOTTIME
+    return time.clock_gettime(clock)
+
+
+def boot_id():
+    if sys.platform == "darwin":
+        return subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                                       text=True).strip()
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def approval(job):
+    return digest([job["id"], job["nonce"], job["ticket"], job["revision"], job["attempt"], job["task"],
+                   job["state"], job["plan"], job["evidence"]])
+
+
+def event(db, job, kind, detail=None):
+    db.execute("INSERT INTO events(job,created,kind,detail) VALUES (?,?,?,?)",
+               (job, time.time(), kind, encode(detail)))
+
+
+def find(db, job_id):
+    if type(job_id) is not int or not 1 <= job_id < 2**63:
+        raise Conflict("Invalid job identifier")
+    job = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if job is None:
+        raise Conflict("Unknown job")
+    return job
+
+
+class Store:
+    def __init__(self, path):
+        self.boot = boot_id()
+        self.path = Path(path).resolve()
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.transaction() as db:
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def transaction(self):
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        finally:
+            db.close()
+
+    def file(self, task, ticket=None, revision=1, delivery=None, source="demo"):
+        task = task.strip()
+        if ticket is not None and (not isinstance(ticket, str) or not ticket.strip()):
+            raise ValueError("Invalid ticket identifier")
+        if delivery is not None and (not isinstance(delivery, str) or not delivery.strip()):
+            raise ValueError("Invalid delivery identifier")
+        if not isinstance(source, str) or not source.strip() or ":" in source:
+            raise ValueError("Invalid tracker name")
+        if type(revision) is not int or not 1 <= revision < 2**63:
+            raise ValueError("Invalid revision")
+        if not task or len(task) > 4000:
+            raise ValueError("Provide a task of 1–4000 characters and a positive revision")
+        with self.transaction() as db:
+            if delivery:
+                fingerprint = digest([ticket, revision, task])
+                seen = db.execute("SELECT job,fingerprint FROM deliveries WHERE source=? AND delivery=?",
+                                  (source, delivery)).fetchone()
+                if seen:
+                    if seen["fingerprint"] != fingerprint:
+                        raise Conflict("Conflicting delivery ID")
+                    return seen["job"]
+            key = f"{source}:{ticket or uuid.uuid4().hex}"
+            current = db.execute("SELECT * FROM jobs WHERE ticket=?", (key,)).fetchone()
+            if not current:
+                job = db.execute(
+                    "INSERT INTO jobs(nonce,ticket,task,revision,state) VALUES (?,?,?,?,'queued')",
+                    (uuid.uuid4().hex, key, task, revision)).lastrowid
+                event(db, job, "filed", {"task": task, "revision": revision})
+            else:
+                job = current["id"]
+                if revision > current["revision"]:
+                    if current["pr"]:
+                        raise Conflict("Published ticket requires a follow-up")
+                    db.execute("""UPDATE jobs SET task=?,revision=?,state='queued',
+                                  plan=NULL,evidence=NULL,previous=NULL
+                                  WHERE id=?""", (task, revision, job))
+                    event(db, job, "revised", {"task": task, "revision": revision})
+                elif revision == current["revision"] and task != current["task"]:
+                    raise Conflict("Different task for the same revision")
+            if delivery:
+                db.execute("INSERT INTO deliveries VALUES (?,?,?,?)", (source, delivery, job, fingerprint))
+            return job
+
+    def _machine(self, db, now=None):
+        machine = db.execute("SELECT * FROM machine").fetchone()
+        if now is None:
+            now = lease_time()
+        overdue = db.execute("SELECT 1 FROM jobs WHERE claim IS NOT NULL AND expires<=?", (now,)).fetchone()
+        expired = machine["boot"] != self.boot or machine["expires"] <= now or overdue
+        if machine["mode"] != "off" and expired:
+            self._stop(db, "expired")
+            # Persist revocation independently of any rejected action that follows.
+            db.commit()
+            db.execute("BEGIN IMMEDIATE")
+            return self._machine(db)
+        return machine
+
+    def _stop(self, db, reason):
+        db.execute("UPDATE machine SET mode='off',generation=generation+1,expires=0")
+        for row in db.execute("SELECT id,state FROM jobs WHERE claim IS NOT NULL"):
+            if row["state"] == "queued":
+                db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
+                continue
+            previous = "queued" if row["state"] == "planning" else "approved"
+            db.execute("""UPDATE jobs SET state='interrupted',previous=?,claim=NULL,nonce=?
+                          WHERE id=?""", (previous, uuid.uuid4().hex, row["id"]))
+            event(db, row["id"], "interrupted", reason)
+        event(db, None, reason)
+
+    def power(self, mode):
+        with self.transaction() as db:
+            now = lease_time()
+            machine = self._machine(db, now)
+            if mode == "off":
+                if machine["mode"] != "off":
+                    self._stop(db, "off")
+                return None
+            if mode not in ("on", "pause"):
+                raise ValueError("Unknown machine mode")
+            if mode == "pause" and machine["mode"] == "off":
+                raise Conflict("Machine is off")
+            if machine["mode"] != mode:
+                db.execute("UPDATE machine SET mode=?,expires=?,boot=?",
+                           (mode, now+30, self.boot))
+                event(db, None, mode)
+            return machine["generation"]
+
+    def heartbeat(self, generation):
+        with self.transaction() as db:
+            now = lease_time()
+            machine = self._machine(db, now)
+            if machine["generation"] != generation or machine["mode"] == "off":
+                return False
+            db.execute("UPDATE machine SET expires=?", (now+30,))
+            return True
+
+    def claim(self, generation):
+        with self.transaction() as db:
+            now = lease_time()
+            machine = self._machine(db, now)
+            if machine["mode"] != "on" or machine["generation"] != generation:
+                return None
+            if db.execute("SELECT 1 FROM jobs WHERE claim IS NOT NULL").fetchone():
+                return None
+            row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued')
+                                ORDER BY state,id LIMIT 1""").fetchone()
+            if not row:
+                return None
+            state = "planning" if row["state"] == "queued" else "building"
+            token = uuid.uuid4().hex
+            db.execute("""UPDATE jobs SET state=?,claim=?,generation=?,expires=?,executing=0,
+                          attempt=attempt+? WHERE id=?""",
+                       (state, token, generation, now+20,
+                        int(state == "planning"), row["id"]))
+            event(db, row["id"], state)
+            return token
+
+    def run_claim(self, token):
+        """Only this trusted local path can supply a result for the current reservation."""
+        with self.transaction() as db:
+            self._machine(db)
+            reserved = db.execute("UPDATE jobs SET executing=1 WHERE claim=? AND executing=0",
+                                  (token,)).rowcount
+            if not reserved:
+                return False
+        # Hold the OS lock until the worker exits, even if its database lease is revoked.
+        with self.path.with_name(self.path.name + ".worker.lock").open("a") as lock:
+            deadline = lease_time() + 12
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if lease_time() >= deadline:
+                        with self.transaction() as db:
+                            if db.execute("SELECT 1 FROM jobs WHERE claim=?", (token,)).fetchone():
+                                self._stop(db, "worker busy")
+                        return False
+                    time.sleep(0.05)
+            return self._execute(token, lock.fileno())
+
+    def _active(self, token):
+        with self.transaction() as db:
+            self._machine(db)
+            return db.execute("SELECT 1 FROM jobs WHERE claim=? AND state='building'",
+                              (token,)).fetchone() is not None
+
+    def _execute(self, token, lock_fd):
+        with self.transaction() as db:
+            machine = self._machine(db)
+            row = db.execute("SELECT * FROM jobs WHERE claim=?", (token,)).fetchone()
+            if not row or row["generation"] != machine["generation"]:
+                return False
+            if row["state"] not in ("planning", "building"):
+                db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
+                return False
+        try:
+            if row["state"] == "planning":
+                result = fixture.plan(row["task"])
+                state = "design" if row["task"] == fixture.TASK else "blocked"
+            else:
+                result = fixture.build(lock_fd, lambda: self._active(token))
+                passed = result.get("passed") is True and fixture.valid(result)
+                state = "review" if passed else "failed"
+            detail = encode(result)
+        except Exception as error:
+            result = {"error": str(error)}
+            state = "failed"
+            detail = encode(result)
+        with self.transaction() as db:
+            self._machine(db)
+            current = find(db, row["id"])
+            if current["claim"] != token:
+                return False
+            if current["revision"] != row["revision"] or current["state"] != row["state"]:
+                db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
+                event(db, row["id"], "superseded", row["revision"])
+                return False
+            if row["state"] == "planning":
+                db.execute("UPDATE jobs SET plan=? WHERE id=?", (detail, row["id"]))
+            else:
+                db.execute("UPDATE jobs SET evidence=? WHERE id=?", (detail, row["id"]))
+            db.execute("UPDATE jobs SET state=?,claim=NULL WHERE id=?", (state, row["id"]))
+            event(db, row["id"], state, result)
+            return True
+
+    def act(self, job_id, action, expected):
+        with self.transaction() as db:
+            machine = self._machine(db)
+            row = find(db, job_id)
+            if expected != approval(row):
+                raise Conflict("Job changed. Refresh before acting.")
+            state = row["state"]
+            if action == "approve" and state == "design":
+                target = "approved"
+            elif action == "approve" and state == "review":
+                if machine["mode"] != "on":
+                    raise Conflict("Turn on the runner before publishing")
+                evidence = json.loads(row["evidence"])
+                if evidence.get("passed") is not True or not fixture.valid(evidence):
+                    raise Conflict("Invalid evidence")
+                latest = self._machine(db)
+                if latest["mode"] != "on" or latest["generation"] != machine["generation"]:
+                    raise Conflict("Machine lease expired")
+                pr = f"demo-pr/{job_id}"
+                db.execute("INSERT INTO publications VALUES (?,?,?)", (job_id, expected, pr))
+                db.execute("UPDATE jobs SET pr=? WHERE id=?", (pr, job_id))
+                target = "draft"
+            elif action == "reject" and state in ("design", "review"):
+                target = "rejected"
+            elif action == "retry" and state in ("failed", "rejected"):
+                target = "queued"
+                db.execute("UPDATE jobs SET plan=NULL,evidence=NULL WHERE id=?", (job_id,))
+            elif action == "resume" and state == "interrupted":
+                target = row["previous"]
+            else:
+                raise Conflict(f"Cannot {action} a {state} job")
+            db.execute("UPDATE jobs SET state=?,previous=NULL WHERE id=?", (target, job_id))
+            event(db, job_id, target, {"action": action, "approval": expected})
+
+    def snapshot(self):
+        with self.transaction() as db:
+            machine = self._machine(db)
+            jobs = []
+            for row in db.execute("SELECT * FROM jobs ORDER BY id DESC"):
+                job = {key: row[key] for key in ("id", "ticket", "task", "state",
+                       "revision", "attempt", "pr")}
+                job["approval"] = approval(row)
+                for key in ("plan", "evidence"):
+                    job[key] = json.loads(row[key]) if row[key] else None
+                jobs.append(job)
+            events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC")]
+            for item in events:
+                item["detail"] = json.loads(item["detail"])
+            return {"mode": machine["mode"], "jobs": jobs, "events": events}
