@@ -425,6 +425,11 @@ class Store:
                                  (run, record["request"], record["run"])).rowcount
             if not changed:
                 raise Conflict("Dispatch changed before repair")
+            # An unverified historical link can be retired after the CLI disproves it.
+            # Never discard an independently verified observation.
+            db.execute("""DELETE FROM duplicate_runs WHERE request=? AND run=?
+                          AND NOT EXISTS (SELECT 1 FROM observed_refs WHERE run=?)""",
+                       (record["request"], record["run"], record["run"]))
             if not db.execute("SELECT 1 FROM observed_attempts WHERE run=?", (record["run"],)).fetchone():
                 db.execute("DELETE FROM duplicate_runs WHERE request=? AND run=?",
                            (record["request"], record["run"]))

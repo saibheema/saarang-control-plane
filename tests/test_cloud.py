@@ -518,14 +518,16 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 456)
         self.run_info.update(display_title="Saarang abc")
-        self.store.record_duplicates("abc", [self.run_info, dict(self.run_info, id=456)])
+        self.store.observe_matches("abc", [self.run_info])
         args = ["saarang", "repair-run", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
         wrong = dict(self.run_info, id=456, display_title="unrelated")
         with patch.object(sys, "argv", args), patch.object(cloud, "api", side_effect=[wrong, self.run_info]):
             main()
         record = self.store.pending_cloud()
         self.assertEqual(record["run"], 123)
-        self.assertEqual(set(self.store.duplicate_ids("abc")), {123, 456})
+        self.assertEqual(self.store.duplicate_ids("abc"), [123])
+        with patch.object(cloud, "api", self.api):
+            self.assertEqual(cloud.cancel(record, self.store), "success")
         self.assertEqual(self.store.snapshot()["events"][0]["kind"], "cloud link corrected")
 
     def test_repair_rejects_active_run(self):
@@ -1166,6 +1168,19 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
                 patch.object(cloud, "api", side_effect=[other, self.run_info, self.run_info, {}]) as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
+
+    def test_legacy_candidate_outage_still_cancels_known_match(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.store.record_candidate("abc", 456)
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        with patch.object(cloud, "api", side_effect=[TimeoutError(), self.run_info, TimeoutError(), {}]) as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
 
     def test_link_legacy_preserves_candidate_on_other_ref(self):
         token = self.store.claim(self.generation)

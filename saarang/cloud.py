@@ -270,6 +270,7 @@ def cancel(record, store=None):
         return "not dispatched"
     if record.get("ref") == "legacy" and not record["run"]:
         raise CloudError("Use link-legacy to identify the historical run")
+    candidate_error = False
     if store and record.get("ref") == "legacy":
         candidate = store.cloud_candidate(record["request"])
         if candidate and not store.observed_ref(candidate):
@@ -277,6 +278,8 @@ def cancel(record, store=None):
                 verified = find_run({**record, "run": candidate})
             except IdentityMismatch:
                 pass
+            except (CloudError, OSError, ValueError, KeyError, TypeError):
+                candidate_error = True
             else:
                 store.observe_matches(record["request"], [verified])
     if record.get("ref") == "legacy" and record["run"] and store:
@@ -309,7 +312,7 @@ def cancel(record, store=None):
     if record["run"]:
         known.add(record["run"])
     candidate = store.cloud_candidate(record["request"]) if store else None
-    pending = False
+    pending = candidate_error
     refs = {record.get("ref", REF)}
     if store:
         refs.update(ref for run_id in known if (ref := store.observed_ref(run_id)))
@@ -422,10 +425,10 @@ def confirm_completion(store, record, active):
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
-    if set(store.duplicate_ids(record["request"])) - {final["id"]}:
-        raise CloudError("Previously observed duplicate requires reconciliation")
     for run in matches:
         store.observe_attempt(run)
+    if set(store.duplicate_ids(record["request"])) - {final["id"]}:
+        raise CloudError("Previously observed duplicate requires reconciliation")
     if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
         raise CloudError("Inconsistent workflow status")
     if not any(run["id"] == final["id"] for run in matches):
