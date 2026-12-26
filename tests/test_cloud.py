@@ -711,6 +711,23 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
 
+    def test_exclusion_is_scoped_to_the_current_dispatch(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "first", self.head)
+        self.store.mark_sent(token, "first")
+        self.store.link_cloud("first", 123)
+        self.run_info.update(display_title="Saarang first")
+        self.store.observe_matches("first", [self.run_info])
+        self.store.finish_cloud("first", "success")
+        self.store.reserve_cloud(token, "second", self.head)
+        self.store.mark_sent(token, "second")
+        self.store.link_cloud("second", 456)
+        self.store.record_unresolved("second", dict(self.run_info, display_title=None))
+        reopened = Store(self.store.path)
+        reopened.retire_unverified("second", 123)
+        self.assertIn(123, reopened.duplicate_ids("first"))
+        self.assertEqual(reopened.duplicate_ids("second"), [])
+
     def test_legacy_lookup_failure_does_not_prevent_duplicate_cancellation(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
@@ -718,7 +735,7 @@ class HostedFixture(unittest.TestCase):
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
         other = dict(self.run_info, id=456)
-        self.store.observe_matches("abc", [other])
+        self.store.record_unresolved("abc", dict(other, display_title=None))
         with self.store.transaction() as db:
             db.execute("UPDATE dispatch_refs SET ref='legacy'")
         with patch.object(cloud, "api", side_effect=[TimeoutError(), other, {}]) as api:
@@ -1295,11 +1312,13 @@ class HostedFixture(unittest.TestCase):
         with lock.open("a") as handle, patch.object(cloud.shutil, "which", return_value=str(script)):
             fcntl.flock(handle, fcntl.LOCK_EX)
             token = cloud.shutdown_deadline.set(time.monotonic() + 1)
+            start = time.monotonic()
             try:
                 with self.assertRaisesRegex(cloud.CloudError, "timed out"):
                     cli("api", "test", payload={}, lock_fd=handle.fileno())
             finally:
                 cloud.shutdown_deadline.reset(token)
+            self.assertLess(time.monotonic() - start, 3)
         with lock.open("a") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 

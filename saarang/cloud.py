@@ -387,10 +387,8 @@ def cancel(record, store=None):
             identified = find_run(record, store=store)
         except (CloudError, OSError, TypeError, KeyError, ValueError):
             # The primary identity is unresolved. Continue cancelling independently verified runs.
-            for other in set(store.duplicate_ids(record["request"])) | {record["run"]}:
-                ref = store.observed_ref(other)
-                if not ref:
-                    continue
+            for other in set(store.duplicate_ids(record["request"])) - {record["run"]}:
+                ref = store.observed_ref(other) or "legacy"
                 try:
                     match = find_run({**record, "ref": ref, "run": other}, store=store)
                     store.observe_matches(record["request"], [match])

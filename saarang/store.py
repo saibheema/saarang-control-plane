@@ -80,6 +80,10 @@ CREATE TABLE IF NOT EXISTS excluded_runs (
 CREATE TABLE IF NOT EXISTS observed_refs (
     run INTEGER PRIMARY KEY, ref TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS verified_runs (
+    request TEXT NOT NULL REFERENCES dispatches(request), run INTEGER NOT NULL,
+    PRIMARY KEY(request, run)
+);
 """
 
 class Conflict(ValueError):
@@ -418,7 +422,9 @@ class Store:
         with self.transaction() as db:
             return self._observe(db, run)
 
-    def _observe(self, db, run):
+    def _observe(self, db, run, request=None):
+        if request is not None:
+            db.execute("INSERT OR IGNORE INTO verified_runs VALUES (?,?)", (request, run["id"]))
         db.execute("INSERT OR IGNORE INTO observed_refs VALUES (?,?)", (run["id"], run["head_branch"]))
         previous = db.execute("SELECT attempt FROM unresolved_attempts WHERE run=?", (run["id"],)).fetchone()
         result = db.execute("""INSERT INTO observed_attempts VALUES (?,?)
@@ -458,7 +464,7 @@ class Store:
                            [(request, run_id) for run_id in unresolved])
             for run in matches:
                 db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, run["id"]))
-                if not self._observe(db, run):
+                if not self._observe(db, run, request):
                     accepted = False
             return accepted
 
@@ -489,7 +495,7 @@ class Store:
         run = verified["id"]
         cloud.check_run_id(run)
         with self.transaction() as db:
-            self._observe(db, verified)
+            self._observe(db, verified, record["request"])
             changed = db.execute("""UPDATE dispatches SET run=? WHERE request=? AND run=?
                                     AND conclusion IS NULL""",
                                  (run, record["request"], record["run"])).rowcount
@@ -515,6 +521,8 @@ class Store:
 
     def record_duplicates(self, request, matches):
         with self.transaction() as db:
+            db.executemany("INSERT OR IGNORE INTO verified_runs VALUES (?,?)",
+                           [(request, r["id"]) for r in matches])
             db.executemany("INSERT OR IGNORE INTO observed_refs VALUES (?,?)",
                            [(r["id"], r["head_branch"]) for r in matches])
             db.executemany("""INSERT INTO observed_attempts VALUES (?,?)
@@ -539,9 +547,13 @@ class Store:
         with self.transaction() as db:
             job = db.execute("""SELECT job FROM dispatches WHERE request=? AND conclusion IS NULL
                                 AND (run IS NULL OR run<>?)""", (request, run_id)).fetchone()
-            if not job or db.execute("""SELECT 1 FROM observed_refs WHERE run=?
-                                      UNION SELECT 1 FROM observed_attempts WHERE run=?""",
-                                     (run_id, run_id)).fetchone():
+            owners = {row["request"] for row in db.execute("SELECT request FROM verified_runs WHERE run=?", (run_id,))}
+            # Preserve older, unscoped observations unless ownership can be established.
+            if not owners and db.execute("""SELECT 1 FROM observed_refs WHERE run=?
+                                            UNION SELECT 1 FROM observed_attempts WHERE run=?""",
+                                         (run_id, run_id)).fetchone():
+                owners.add(request)
+            if not job or request in owners:
                 raise Conflict("Only unverified, non-primary runs can be removed")
             removed = db.execute("DELETE FROM duplicate_runs WHERE request=? AND run=?",
                                  (request, run_id)).rowcount
@@ -591,7 +603,7 @@ class Store:
                                     AND d.conclusion IS NULL AND r.ref='legacy'""", (request,)).fetchone()
             if not current:
                 raise Conflict("Legacy dispatch changed")
-            self._observe(db, verified)
+            self._observe(db, verified, request)
             db.execute("INSERT OR IGNORE INTO legacy_dispatches VALUES (?)", (request,))
             db.execute("UPDATE dispatches SET run=? WHERE request=?", (verified["id"], request))
             db.execute("UPDATE dispatch_refs SET ref=? WHERE request=?", (verified["head_branch"], request))
