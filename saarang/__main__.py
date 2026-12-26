@@ -22,7 +22,7 @@ def demo():
         print(json.dumps(store.snapshot(), indent=2))
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy"])
     parser.add_argument("--run", type=int)
@@ -59,3 +59,7 @@ if __name__ == "__main__":
     else:
         from .server import serve
         serve(args.db, args.desktop, args.cloud)
+
+
+if __name__ == "__main__":
+    main()

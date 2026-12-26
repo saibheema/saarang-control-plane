@@ -40,8 +40,8 @@ The [successful pilot](https://github.com/saibheema/saarang-control-plane/action
 
 If a crash leaves an ambiguous dispatch with no run ID, check the job history for the correlation ID and inspect GitHub Actions for that exact ID. After confirming that no run exists, quit the app and run `python3 -m saarang acknowledge-missing --request ID` against the affected database. Use `--db PATH` for a pilot journal. This checks GitHub again and records the operator's decision. It never resubmits the job.
 
-## Development reviews
-
 For an older journal that lacks both a workflow ref and a run ID, verify the historical run in GitHub Actions and link it explicitly with `python3 -m saarang link-legacy --request ID --run RUN_ID`. The command verifies the correlation ID, commit and workflow before recording the link. Reopen in cloud mode for reconciliation.
+
+## Development reviews
 
 Each milestone gets a separate LLM critic and judge review. The critic looks for defects with concrete reproduction steps. The judge checks the phase requirements against the source, test results and critic findings. Resolve blocking issues and repeat both reviews on the corrected snapshot. Keep raw review inputs and logs outside the repository.
