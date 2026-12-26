@@ -68,6 +68,8 @@ def checked_run(record, run, verify_head=True):
             or not isinstance(run.get("status"), str)
             or (run["status"] == "completed" and not isinstance(run.get("conclusion"), str))):
         raise CloudError("Invalid workflow response")
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
+        raise CloudError("Invalid workflow attempt")
     if run["status"] == "completed" and run["conclusion"] not in (
             "success", "cancelled", "failure", "timed_out", "skipped",
             "neutral", "action_required", "stale", "startup_failure"):
@@ -186,10 +188,19 @@ def cancel(record, store=None):
             raise
         pending = True
         matches = []
-    listed = {item["id"]: item for item in matches}
+    listed = {}
+    for item in matches:
+        prior = listed.get(item["id"])
+        if prior and not same_status(prior, item):
+            pending = True
+            if prior["status"] != "completed":
+                continue
+        listed[item["id"]] = item
     ids = known | listed.keys()
     if not ids:
         return None
+    if store and len(ids) == 1 and not record["run"]:
+        store.link_cloud(record["request"], next(iter(ids)))
     if len(ids) > 1 and store:
         store.record_duplicates(record["request"], matches)
     results = []
@@ -202,8 +213,6 @@ def cancel(record, store=None):
                 run = find_run({**record, "run": run_id})
                 if observed and not same_status(observed, run):
                     pending = True
-            if store and not record["run"] and len(ids) == 1:
-                store.link_cloud(record["request"], run_id)
             if run["status"] != "completed":
                 pending = True
                 request_cancellation(run_id, store)

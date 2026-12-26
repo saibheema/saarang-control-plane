@@ -163,6 +163,30 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", return_value=dict(self.run_info, run_attempt=1)):
             self.assertIsNone(cloud.cancel(record, self.store))
 
+    def test_discovery_survives_failed_individual_lookup(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc")
+        with patch.object(cloud, "api", side_effect=cloud.CloudError("unavailable")):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        self.assertEqual(Store(self.store.path).pending_cloud()["run"], 123)
+
+    def test_conflicting_listing_entries_do_not_confirm_stop(self):
+        self.run_info.update(display_title="Saarang abc")
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        active = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
+        pages = json.dumps([{"workflow_runs":[active, self.run_info]}])
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", return_value={}):
+            self.assertIsNone(cloud.cancel(record, self.store))
+
+    def test_invalid_attempt_type(self):
+        self.run_info.update(display_title="Saarang abc")
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        for attempt in (True, 1.0, 0):
+            with self.assertRaises(cloud.CloudError):
+                cloud.checked_run(record, dict(self.run_info, run_attempt=attempt))
+
     def test_cancellation_attempted_for_all_matches(self):
         record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)

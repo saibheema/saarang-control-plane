@@ -163,7 +163,8 @@ class Store:
                 seen = db.execute("SELECT job,fingerprint FROM deliveries WHERE source=? AND delivery=?",
                                   (source, delivery)).fetchone()
                 if seen:
-                    if seen["fingerprint"] != fingerprint:
+                    old_local = executor == "local" and seen["fingerprint"] == digest([ticket, revision, task])
+                    if seen["fingerprint"] != fingerprint and not old_local:
                         raise Conflict("Conflicting delivery ID")
                     return seen["job"]
             key = f"{source}:{ticket or uuid.uuid4().hex}"
