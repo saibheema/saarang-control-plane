@@ -89,6 +89,8 @@ class HostedFixture(unittest.TestCase):
 
     def test_mismatched_artifact(self):
         def tamper(*args):
+            if "--paginate" in args:
+                return self.list_runs(*args)
             self.artifact(*args)
             path = Path(args[-1]) / "evidence.json"
             value = json.loads(path.read_text())
@@ -97,6 +99,7 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", tamper):
             fixture.advance(self.store, self.generation)
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+        self.assertIn("Evidence does not match", self.store.snapshot()["jobs"][0]["evidence"]["error"])
 
     def test_retry_recovers_artifact_without_redispatch(self):
         with patch.object(cloud, "api", self.api), patch.object(cloud, "download", side_effect=TimeoutError):
@@ -509,12 +512,30 @@ class HostedFixture(unittest.TestCase):
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 123)
-        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None, run_attempt=2)
         args = ["saarang", "repair-run", "--db", str(self.store.path), "--request", "abc", "--run", "456"]
         with patch.object(sys, "argv", args), patch.object(cloud, "api", self.api):
             with self.assertRaises(SystemExit):
                 main()
         self.assertEqual(self.store.pending_cloud()["run"], 123)
+        self.run_info.update(status="completed", conclusion="success", run_attempt=1)
+        reopened = Store(self.store.path)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
+    def test_legacy_lookup_failure_does_not_prevent_duplicate_cancellation(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        other = dict(self.run_info, id=456)
+        self.store.observe_matches("abc", [other])
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        with patch.object(cloud, "api", side_effect=[TimeoutError(), other, {}]) as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
 
     def test_duplicate_runs_wait_for_all_terminations(self):
         token = self.store.claim(self.generation)

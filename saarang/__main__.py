@@ -50,7 +50,8 @@ def main():
                 if not record["run"] or not args.run or record["run"] == args.run:
                     parser.error("Specify a new independently verified run ID with --run")
                 try:
-                    cloud.find_run(record)
+                    original = cloud.find_run(record)
+                    store.observe_matches(record["request"], [original])
                 except cloud.IdentityMismatch:
                     pass
                 else:

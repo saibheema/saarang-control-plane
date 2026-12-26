@@ -248,7 +248,22 @@ def cancel(record, store=None):
     if record.get("ref") == "legacy" and not record["run"]:
         raise CloudError("Use link-legacy to identify the historical run")
     if record.get("ref") == "legacy" and record["run"] and store:
-        identified = find_run(record)
+        try:
+            identified = find_run(record)
+        except (CloudError, OSError, TypeError, KeyError, ValueError):
+            # The primary identity is unresolved. Continue cancelling independently verified runs.
+            for other in store.duplicate_ids(record["request"]):
+                ref = store.observed_ref(other)
+                if other == record["run"] or not ref:
+                    continue
+                try:
+                    match = find_run({**record, "ref": ref, "run": other})
+                    store.observe_matches(record["request"], [match])
+                    if match["status"] != "completed":
+                        request_cancellation(other, store)
+                except (CloudError, OSError, TypeError, KeyError, ValueError):
+                    continue
+            return None
         store.observe_attempt(identified)
         store.bind_legacy_ref(record["request"], identified["head_branch"])
         record = {**record, "ref": identified["head_branch"]}
