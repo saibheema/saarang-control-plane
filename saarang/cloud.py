@@ -149,11 +149,16 @@ def recover(record, active=None, store=None):
     evidence = download(record)
     if active and not active():
         raise CloudError("Claim revoked")
-    final = find_run(record)
-    if final["status"] != "completed" and store:
-        store.reopen_cloud(record["request"])
-    if final["status"] != "completed" or final["conclusion"] != "success" or final.get("run_attempt") != 1:
-        raise CloudError("Run changed during evidence retrieval")
+    if store:
+        try:
+            confirm_completion(store, record, active)
+        except CloudError:
+            store.reopen_cloud(record["request"])
+            raise
+    else:
+        final = find_run(record)
+        if final["status"] != "completed" or final["conclusion"] != "success" or final.get("run_attempt") != 1:
+            raise CloudError("Run changed during evidence retrieval")
     return evidence
 
 
@@ -177,9 +182,12 @@ def cancel(record, store=None):
             for run_id in set(known)-reported:
                 matches.append(find_run({**record, "run": run_id}))
             for match in matches:
+                if match["status"] == "completed":
+                    match = find_run({**record, "run": match["id"]})
                 if match["status"] != "completed":
                     request_cancellation(match["id"], store)
-            return "duplicate runs terminated" if all(run["status"] == "completed" for run in matches) else None
+                    return None
+            return "duplicate runs terminated"
         run = matches[0] if matches else None
     else:
         run = find_run(record, verify_head=False)
@@ -189,6 +197,8 @@ def cancel(record, store=None):
         store.bind_legacy_ref(record["request"], run["head_branch"])
     if not record["run"] and store:
         store.link_cloud(record["request"], run["id"])
+    if run["status"] == "completed" and store:
+        run = find_run({**record, "run": run["id"]})
     if run["status"] == "completed":
         return run["conclusion"]
     request_cancellation(run["id"], store)
@@ -220,7 +230,8 @@ def confirm_completion(store, record, active):
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
-    store.finish_cloud(record["request"], final["conclusion"])
+    if record.get("conclusion") != "success":
+        store.finish_cloud(record["request"], final["conclusion"])
     if final["conclusion"] != "success" or final.get("run_attempt") != 1:
         raise CloudError("Run changed during evidence retrieval")
 
