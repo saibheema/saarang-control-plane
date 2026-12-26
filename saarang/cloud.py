@@ -124,7 +124,8 @@ def preserve_observation(store, record, raw):
     if not isinstance(raw, dict) or raw.get("id") != record["run"]:
         return
     title = raw.get("display_title")
-    if not isinstance(title, str) or not title.strip() or title == "Saarang " + record["request"]:
+    if (not isinstance(title, str) or not title.strip() or title == "Saarang " + record["request"]
+            or raw["id"] in store.duplicate_ids(record["request"])):
         store.record_unresolved(record["request"], raw)
     verified = observed_identity(record, raw)
     store.observe_matches(record["request"], [verified])
@@ -211,6 +212,17 @@ def matching_runs(record, absence_check=False, store=None):
         for page in valid)
     ids = set()
     excluded = store.excluded_ids(record["request"]) if store else set()
+    if store:
+        known = set(store.duplicate_ids(record["request"])) | {record["run"]}
+        observations = []
+        for entry in entries:
+            if not isinstance(entry, dict) or type(entry.get("id")) is not int or not 1 <= entry["id"] < 2**63:
+                continue
+            title = entry.get("display_title")
+            if entry["id"] not in excluded and (entry["id"] in known or not isinstance(title, str)
+                                                or not title.strip() or title == "Saarang " + record["request"]):
+                observations.append(entry)
+        store.record_observations(record["request"], observations)
     matches = []
     unresolved = []
     for entry in entries:
@@ -224,8 +236,6 @@ def matching_runs(record, absence_check=False, store=None):
                     continue
                 incomplete = True
                 unresolved.append(identifier)
-                if store:
-                    store.record_unresolved(record["request"], entry)
                 continue
             if entry["display_title"] == "Saarang " + record["request"]:
                 try:
@@ -241,8 +251,6 @@ def matching_runs(record, absence_check=False, store=None):
                 try:
                     matches.append(observed_identity(record, entry))
                 except (CloudError, KeyError, TypeError):
-                    if store and entry["id"] not in excluded:
-                        store.record_unresolved(record["request"], entry)
                     continue
     if incomplete:
         raise PartialListing(matches, unresolved)

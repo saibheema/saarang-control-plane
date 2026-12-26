@@ -1238,7 +1238,8 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc")
-        for attempt, fields in enumerate(({"display_title": None}, {"head_sha": "invalid"}), start=2):
+        for attempt, fields in enumerate(({"display_title": None}, {"head_sha": "invalid"},
+                                         {"display_title": "Unexpected title"}), start=2):
             malformed = dict(self.run_info, run_attempt=attempt, **fields)
             pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
             with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", side_effect=cloud.CloudError):

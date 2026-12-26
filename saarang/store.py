@@ -393,15 +393,21 @@ class Store:
             return row["ref"] if row else None
 
     def record_unresolved(self, request, run):
-        """A missing title prevents cancellation, but an ID still identifies a newer attempt."""
-        identifier = cloud.check_run_id(run["id"])
-        attempt = run.get("run_attempt")
+        self.record_observations(request, [run])
+
+    def record_observations(self, request, entries):
+        """Journal a complete listing before handling any individual run."""
+        if not entries:
+            return
         with self.transaction() as db:
-            db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
-            if type(attempt) is int and 1 <= attempt < 2**63:
-                db.execute("""INSERT INTO unresolved_attempts VALUES (?,?)
-                              ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
-                           (identifier, attempt))
+            for run in entries:
+                identifier = cloud.check_run_id(run["id"])
+                attempt = run.get("run_attempt")
+                db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
+                if type(attempt) is int and 1 <= attempt < 2**63:
+                    db.execute("""INSERT INTO unresolved_attempts VALUES (?,?)
+                                  ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
+                               (identifier, attempt))
 
     def observe_matches(self, request, matches, unresolved=()):
         """Persist all verified identities and attempts in one transaction before any further I/O."""
