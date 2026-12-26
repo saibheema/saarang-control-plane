@@ -33,15 +33,17 @@ class Runner:
             try:
                 fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.desktop = desktop
-                self.saved_settings = self.store.workspace()
+                self.saved_settings = {}
                 self.restart_required = False
                 self.settings_fault = None
-                if desktop and self.saved_settings:
+                if desktop:
                     try:
-                        workspace.activate(self.saved_settings)
-                        self.store.cloud_enabled = cloud_enabled or self.saved_settings["cloud"]
-                    except ValueError:
-                        self.saved_settings = {}
+                        saved = self.store.workspace()
+                        if saved is not None:
+                            workspace.activate(saved)
+                            self.saved_settings = saved
+                            self.store.cloud_enabled = cloud_enabled or saved["cloud"]
+                    except (ValueError, project.PlanningError, TypeError, RecursionError):
                         self.settings_fault = "Review and save the workspace settings before starting."
                         self.restart_required = True
                 self.store.power("off")
@@ -248,16 +250,21 @@ class Runner:
             if not self.desktop:
                 raise Conflict("Open the Mac app to save settings")
             values = workspace.validate(payload["settings"])
-            with self.linear_lock, self.lock:
-                if self.closed.is_set() or self.stopping or not self.idle.is_set():
-                    raise Conflict("Wait until the runner is idle")
-                if self.off_generation != payload["generation"]:
-                    raise Conflict("Select Off before saving the workspace")
-                self.store.save_workspace(values, payload["generation"])
-                self.saved_settings = values
-                self.off_generation = self.store.snapshot()["generation"]
-                self.restart_required = True
-                self.settings_fault = None
+            if not self.linear_lock.acquire(blocking=False):
+                raise Conflict("Wait for the Linear request to finish")
+            try:
+                with self.lock:
+                    if self.closed.is_set() or self.stopping or not self.idle.is_set():
+                        raise Conflict("Wait until the runner is idle")
+                    if self.off_generation != payload["generation"]:
+                        raise Conflict("Select Off before saving the workspace")
+                    self.store.save_workspace(values, payload["generation"])
+                    self.saved_settings = values
+                    self.off_generation = self.store.snapshot()["generation"]
+                    self.restart_required = True
+                    self.settings_fault = None
+            finally:
+                self.linear_lock.release()
         elif route == "/act":
             if self.stopping:
                 raise ValueError("Stop is pending")
@@ -363,6 +370,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Duplicate request fields") from error
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if self.path.startswith("/linear/") and self.server.runner.restart_required:
+                raise Conflict("Reopen Saarang to activate the saved workspace")
             if self.path == "/linear/preview":
                 # Keep provider I/O outside the runner lock so Off stays responsive.
                 team = linear.configured_team()

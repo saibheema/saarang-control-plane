@@ -221,7 +221,12 @@ class Store:
     def workspace(self):
         with self.transaction() as db:
             row = db.execute("SELECT settings FROM workspace WHERE id=1").fetchone()
-            return json.loads(row["settings"]) if row else {}
+            if not row:
+                return None
+            saved = project.read_json(row["settings"])
+            if not isinstance(saved, dict):
+                raise ValueError("Invalid workspace settings")
+            return saved
 
     def save_workspace(self, values, generation):
         with self.transaction() as db:

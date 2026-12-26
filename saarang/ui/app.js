@@ -465,7 +465,7 @@ function repositories() {
   const form = element("form", undefined, "settings");
   const values = data.settings || {};
   const fields = {};
-  let generation = data.generation;
+  form.dataset.generation = String(data.generation);
   function field(key, title, example) {
     const input = element("input");
     input.placeholder = example;
@@ -513,9 +513,9 @@ function repositories() {
       const settings = {cloud: cloud.checked};
       for (const [key, input] of Object.entries(fields)) settings[key] = input.value;
       save.disabled = true;
-      const result = await request("/settings", {settings, generation});
+      const result = await request("/settings", {settings, generation: Number(form.dataset.generation)});
       if (result) {
-        generation = result.generation;
+        form.dataset.generation = String(result.generation);
         notice.textContent = "Saved. Quit and reopen Saarang to apply these settings.";
       }
       save.disabled = data.mode !== "off" || stopping;
@@ -598,7 +598,13 @@ async function send(route, payload, epoch) {
       error.hidden = true;
       return result;
     }
-    if (payload?.mode === "off") stopping = false;
+    if (payload?.mode === "off") {
+      stopping = false;
+      const form = view.querySelector(".settings");
+      if (form && JSON.stringify(data.settings) === JSON.stringify(result.settings)) {
+        form.dataset.generation = String(result.generation);
+      }
+    }
     const changed = !connected || JSON.stringify(data) !== JSON.stringify(result);
     connected = true;
     data = result;
