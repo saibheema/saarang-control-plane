@@ -35,7 +35,7 @@ class HostedFixture(unittest.TestCase):
 
     def list_runs(self, *args, **kwargs):
         self.assertIn("--paginate", args)
-        return json.dumps([{"workflow_runs": [self.run_info]}])
+        return json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])
 
     def api(self, path, payload=None, lock_fd=None):
         if path.endswith("/commits/" + cloud.REF):
@@ -188,7 +188,7 @@ class HostedFixture(unittest.TestCase):
     def test_malformed_title_prevents_completion(self):
         self.run_info.update(display_title="Saarang abc")
         malformed = dict(self.run_info, id=456, display_title=None)
-        pages = json.dumps([{"workflow_runs": [self.run_info, malformed]}])
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, malformed]}])
         with patch.object(cloud, "gh", return_value=pages):
             with self.assertRaises(cloud.PartialListing):
                 cloud.matching_runs({"head": self.head, "request": "abc", "run": None})
@@ -207,7 +207,7 @@ class HostedFixture(unittest.TestCase):
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
-        pages = json.dumps([{"workflow_runs": [self.run_info]}, {"workflow_runs": None}])
+        pages = json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}, {"workflow_runs": None}])
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api") as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
@@ -218,7 +218,7 @@ class HostedFixture(unittest.TestCase):
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
-        pages = json.dumps([{"workflow_runs": [self.run_info]}])
+        pages = json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])
         with patch.object(cloud, "gh", side_effect=cloud.IncompletePages(pages)), \
                 patch.object(cloud, "api") as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
@@ -227,7 +227,7 @@ class HostedFixture(unittest.TestCase):
 
     def test_timeout_preserves_complete_first_page(self):
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
-        raw = "[" + json.dumps({"workflow_runs":[self.run_info]}) + ',{"workflow'
+        raw = "[" + json.dumps({"total_count": 1, "workflow_runs": [self.run_info]}) + ',{"workflow'
         timeout = subprocess.TimeoutExpired("gh", 15, output=raw.encode())
         with patch.object(subprocess, "run", side_effect=timeout), \
                 patch.object(cloud.shutil, "which", return_value="gh"), \
@@ -258,7 +258,7 @@ class HostedFixture(unittest.TestCase):
         self.store.link_cloud("abc", 123)
         record = self.store.pending_cloud()
         active = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
-        pages = json.dumps([{"workflow_runs":[active, self.run_info]}])
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [active, self.run_info]}])
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", return_value={}):
             self.assertIsNone(cloud.cancel(record, self.store))
 
@@ -281,7 +281,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
         invalid = dict(self.run_info, id=456, head_sha="a"*40)
-        pages = json.dumps([{"workflow_runs": [self.run_info, invalid]}])
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, invalid]}])
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api") as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
@@ -298,10 +298,33 @@ class HostedFixture(unittest.TestCase):
             with self.assertRaises(cloud.CloudError):
                 cloud.checked_run(record, dict(self.run_info, run_attempt=attempt))
 
+    def test_invalid_or_missing_counts_fail_closed(self):
+        record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
+        self.run_info.update(display_title="Saarang abc")
+        for item in ({"workflow_runs": [self.run_info]},
+                     {"total_count": True, "workflow_runs": [self.run_info]}):
+            with patch.object(cloud, "gh", return_value=json.dumps([item])):
+                with self.assertRaises(cloud.PartialListing):
+                    cloud.matching_runs(record)
+
+    def test_legacy_recovery_checks_each_previously_observed_ref(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        tagged = dict(self.run_info, id=456, head_branch=cloud.REF, conclusion="cancelled")
+        self.store.observe_matches("abc", [self.run_info, tagged])
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        with patch.object(cloud, "api", self.api):
+            cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
+        with patch.object(cloud, "api", side_effect=[self.run_info, tagged]):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+
     def test_cancellation_attempted_for_all_matches(self):
         record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
-        pages = json.dumps([{"workflow_runs":[self.run_info, dict(self.run_info, id=456)]}])
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, dict(self.run_info, id=456)]}])
         with patch.object(cloud, "gh", return_value=pages), \
                 patch.object(cloud, "api", side_effect=[cloud.CloudError("failed"), {}]) as api:
             self.assertIsNone(cloud.cancel(record))
@@ -374,7 +397,7 @@ class HostedFixture(unittest.TestCase):
     def test_recovery_finds_second_page(self):
         record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
         self.run_info["display_title"] = "Saarang abc"
-        pages = [{"workflow_runs": []}, {"workflow_runs": [self.run_info]}]
+        pages = [{"total_count": 1, "workflow_runs": []}, {"total_count": 1, "workflow_runs": [self.run_info]}]
         with patch.object(cloud, "gh", return_value=json.dumps(pages)) as gh, patch.object(cloud, "api", self.api):
             self.assertEqual(cloud.cancel(record), "success")
             self.assertIn("--paginate", gh.call_args.args)
@@ -468,18 +491,18 @@ class HostedFixture(unittest.TestCase):
         self.run_info.update(display_title="Saarang abc")
         active = dict(self.run_info, id=456, status="in_progress", conclusion=None)
         record = self.store.pending_cloud()
-        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info, active]}])), \
+        with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, active]}])), \
                 patch.object(cloud, "api", side_effect=[self.run_info, {}]) as api:
             self.assertIsNone(cloud.cancel(record, self.store))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
-        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])), \
+        with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])), \
                 patch.object(cloud, "api", side_effect=[self.run_info, active, {}]):
             self.assertIsNone(cloud.cancel(record, self.store))
         active.update(status="completed", conclusion="cancelled")
         self.store.power("off")
         with self.assertRaises(Conflict):
             self.store.acknowledge_missing("abc")
-        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info, active]}])), \
+        with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, active]}])), \
                 patch.object(cloud, "api", side_effect=[self.run_info, active]):
             self.assertEqual(cloud.cancel(record, self.store), "duplicate runs terminated")
 
@@ -506,7 +529,7 @@ class HostedFixture(unittest.TestCase):
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc")
         active = dict(self.run_info, id=456, status="queued", conclusion=None)
-        pages = json.dumps([{"workflow_runs": [self.run_info, active]}])
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, active]}])
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", side_effect=[self.run_info, {}]) as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
@@ -558,7 +581,7 @@ class HostedFixture(unittest.TestCase):
         def listing(*args):
             if "--paginate" in args:
                 duplicate = dict(self.run_info, id=456, status="queued", conclusion=None)
-                return json.dumps([{"workflow_runs": [self.run_info, duplicate]}])
+                return json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, duplicate]}])
             return self.artifact(*args)
         with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", listing):
             fixture.advance(self.store, self.generation)
@@ -569,7 +592,7 @@ class HostedFixture(unittest.TestCase):
         def listing(*args):
             if "--paginate" in args:
                 rerun = dict(self.run_info, run_attempt=2, status="in_progress", conclusion=None)
-                return json.dumps([{"workflow_runs": [rerun]}])
+                return json.dumps([{"total_count": 1, "workflow_runs": [rerun]}])
             return self.artifact(*args)
         with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", listing):
             fixture.advance(self.store, self.generation)
@@ -611,7 +634,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 123)
         record = self.store.pending_cloud()
-        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+        with patch.object(cloud, "gh", return_value='[{"total_count": 0, "workflow_runs": []}]'), \
                 patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(record, self.store))
 
@@ -621,7 +644,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.record_candidate("abc", 123)
         self.run_info.update(display_title="Saarang abc")
-        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+        with patch.object(cloud, "gh", return_value='[{"total_count": 0, "workflow_runs": []}]'), \
                 patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
 
@@ -631,7 +654,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.record_candidate("abc", 123)
         self.run_info.update(display_title="Saarang abc")
-        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+        with patch.object(cloud, "gh", return_value='[{"total_count": 0, "workflow_runs": []}]'), \
                 patch.object(cloud, "api", side_effect=[dict(self.run_info, run_attempt=2), self.run_info]):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
         reopened = Store(self.store.path)
@@ -644,7 +667,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.record_candidate("abc", 123)
         self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
-        pages = json.dumps([{"workflow_runs": [dict(self.run_info, id=456)]}])
+        pages = json.dumps([{"total_count": 1, "workflow_runs": [dict(self.run_info, id=456)]}])
         with patch.object(cloud, "gh", return_value=pages), \
                 patch.object(cloud, "api", side_effect=[self.run_info, {}, {}]):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
@@ -684,7 +707,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.run_info.update(display_title="Saarang abc")
         duplicate = dict(self.run_info, id=456, status="queued", conclusion=None)
-        pages = json.dumps([{"workflow_runs": [self.run_info, duplicate]}])
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, duplicate]}])
         with patch.object(cloud, "gh", return_value=pages):
             with self.assertRaises(cloud.CloudError):
                 cloud.find_run(self.store.pending_cloud(), store=self.store)
@@ -709,7 +732,7 @@ class HostedFixture(unittest.TestCase):
         reopened = Store(self.store.path, cloud_enabled=True)
         record = reopened.pending_cloud()
         self.run_info.update(display_title="Saarang abc", head_branch="main")
-        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs":[self.run_info]}])):
+        with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])):
             with self.assertRaises(cloud.CloudError):
                 cloud.cancel(record, reopened)
         self.assertIsNone(reopened.pending_cloud()["run"])
@@ -725,7 +748,7 @@ class HostedFixture(unittest.TestCase):
             db.execute("DROP TABLE dispatch_refs")
             db.execute("PRAGMA user_version=0")
         params = ["saarang", "acknowledge-missing", "--db", str(self.store.path), "--request", "old"]
-        with patch.object(sys, "argv", params), patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'):
+        with patch.object(sys, "argv", params), patch.object(cloud, "gh", return_value='[{"total_count": 0, "workflow_runs": []}]'):
             main()
         self.assertIsNone(self.store.pending_cloud())
         self.assertEqual(self.store.snapshot()["mode"], "off")
@@ -786,7 +809,7 @@ class HostedFixture(unittest.TestCase):
         self.run_info.update(display_title="Saarang abc", conclusion="cancelled")
         with patch.object(cloud, "api", self.api), \
                 patch.object(cloud, "gh", side_effect=[subprocess.TimeoutExpired("gh", 15),
-                          json.dumps([{"workflow_runs": [self.run_info]}])]):
+                          json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])]):
             runner = Runner(self.store.path, cloud_enabled=True)
             try:
                 deadline = time.monotonic() + 4
@@ -846,7 +869,7 @@ class HostedFixture(unittest.TestCase):
             fixture.advance(self.store, self.generation)
         record = self.store.pending_cloud()
         self.assertIsNone(record["run"])
-        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])), \
+        with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])), \
                 patch.object(cloud, "api", misroute):
             self.assertEqual(cloud.cancel(record, self.store), "success")
         self.assertEqual(self.store.pending_cloud()["run"], 123)
@@ -916,7 +939,7 @@ class HostedFixture(unittest.TestCase):
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
         self.run_info.update(display_title="Saarang abc", head_branch="main")
-        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])):
+        with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])):
             with self.assertRaises(cloud.CloudError):
                 cloud.cancel(self.store.pending_cloud(), self.store)
         self.assertIsNotNone(self.store.pending_cloud())
@@ -957,7 +980,7 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
         terminal = dict(self.run_info, status="completed", conclusion="cancelled")
-        pages = [json.dumps([{"workflow_runs": [item]}]) for item in (self.run_info, terminal)]
+        pages = [json.dumps([{"total_count": 1, "workflow_runs": [item]}]) for item in (self.run_info, terminal)]
         with patch.object(cloud, "gh", side_effect=pages), \
                 patch.object(cloud, "api", side_effect=[{}, terminal]) as api:
             runner = Runner(self.store.path, cloud_enabled=True)
@@ -1044,7 +1067,7 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
             while not runner.owner.closed and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(runner.owner.closed)
-            pages = json.dumps([{"workflow_runs": [self.run_info]}])
+            pages = json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])
             with patch.object(cloud, "gh", return_value=pages):
                 recovered = Runner(self.store.path, cloud_enabled=True)
                 recovered.close()

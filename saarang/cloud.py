@@ -165,7 +165,8 @@ def matching_runs(record, absence_check=False):
     valid = [page for page in pages if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list)]
     entries = [run for page in valid for run in page["workflow_runs"]]
     incomplete = failed or len(valid) != len(pages) or any(
-        "total_count" in page and page["total_count"] != len(entries) for page in valid)
+        type(page.get("total_count")) is not int or page["total_count"] != len(entries)
+        for page in valid)
     ids = set()
     matches = []
     for entry in entries:
@@ -217,8 +218,8 @@ def recover(record, active=None, store=None):
     if store:
         store.reopen_cloud(record["request"])
     run = find_run(record)
-    if store:
-        store.observe_attempt(run)
+    if store and not store.observe_attempt(run):
+        raise CloudError("Workflow attempt regressed")
     if store and record.get("ref") == "legacy":
         store.bind_legacy_ref(record["request"], run["head_branch"])
         record = {**record, "ref": run["head_branch"]}
@@ -314,7 +315,8 @@ def cancel(record, store=None):
             if observed and observed["status"] != "completed":
                 run = observed
             else:
-                run = find_run({**record, "run": run_id})
+                ref = store.observed_ref(run_id) if store else None
+                run = find_run({**record, "run": run_id, "ref": ref or record.get("ref", REF)})
                 if observed and not same_status(observed, run):
                     pending = True
             if store and not store.observe_attempt(run):

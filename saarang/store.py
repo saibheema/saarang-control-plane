@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS dispatch_candidates (
 CREATE TABLE IF NOT EXISTS observed_attempts (
     run INTEGER PRIMARY KEY, attempt INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS observed_refs (
+    run INTEGER PRIMARY KEY, ref TEXT NOT NULL
+);
 """
 
 class Conflict(ValueError):
@@ -367,11 +370,17 @@ class Store:
             return self._observe(db, run)
 
     def _observe(self, db, run):
+        db.execute("INSERT OR IGNORE INTO observed_refs VALUES (?,?)", (run["id"], run["head_branch"]))
         result = db.execute("""INSERT INTO observed_attempts VALUES (?,?)
                                ON CONFLICT(run) DO UPDATE SET attempt=excluded.attempt
                                WHERE excluded.attempt>=observed_attempts.attempt""",
                             (run["id"], run["run_attempt"]))
         return result.rowcount == 1
+
+    def observed_ref(self, run_id):
+        with self.transaction() as db:
+            row = db.execute("SELECT ref FROM observed_refs WHERE run=?", (run_id,)).fetchone()
+            return row["ref"] if row else None
 
     def observe_matches(self, request, matches):
         """Persist all verified identities and attempts in one transaction before any further I/O."""
@@ -428,6 +437,8 @@ class Store:
 
     def record_duplicates(self, request, matches):
         with self.transaction() as db:
+            db.executemany("INSERT OR IGNORE INTO observed_refs VALUES (?,?)",
+                           [(r["id"], r["head_branch"]) for r in matches])
             db.executemany("""INSERT INTO observed_attempts VALUES (?,?)
                               ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
                            [(r["id"], r["run_attempt"]) for r in matches])
