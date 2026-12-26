@@ -400,7 +400,7 @@ def cancel(record, store=None):
     for run_id in sorted(ids):
         observed = listed.get(run_id)
         try:
-            if observed and observed["status"] != "completed":
+            if observed and observed["status"] not in ("completed", "unknown"):
                 run = observed
             else:
                 ref = store.observed_ref(run_id) if store else None

@@ -157,6 +157,13 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", return_value={"path": None}):
             with self.assertRaises(cloud.CloudError):
                 cloud.cancel(record)
+        record["run"] = None
+        with patch.object(cloud, "gh", return_value='[{"workflow_runs":null}]'):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record)
+        with patch.object(cloud, "gh", return_value='[{"total_count":1,"workflow_runs":[]}]'):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record)
 
     def test_invalid_conclusion_does_not_erase_newer_attempt(self):
         token = self.store.claim(self.generation)
@@ -187,14 +194,6 @@ class HostedFixture(unittest.TestCase):
         reopened = Store(self.store.path)
         with patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
-        record["run"] = None
-        with patch.object(cloud, "gh", return_value='[{"workflow_runs":null}]'):
-            with self.assertRaises(cloud.CloudError):
-                cloud.cancel(record)
-        with patch.object(cloud, "gh", return_value='[{"total_count":1,"workflow_runs":[]}]'):
-            with self.assertRaises(cloud.CloudError):
-                cloud.cancel(record)
-
     def test_conflicting_cancellation_observations_keep_pending(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
