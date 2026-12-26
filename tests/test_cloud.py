@@ -376,6 +376,29 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
         self.assertIsNotNone(self.store.pending_cloud())
 
+    def test_contradictory_listing_keeps_pending(self):
+        def listing(*args):
+            if "--paginate" in args:
+                rerun = dict(self.run_info, run_attempt=2, status="in_progress", conclusion=None)
+                return json.dumps([{"workflow_runs": [rerun]}])
+            return self.artifact(*args)
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", listing):
+            fixture.advance(self.store, self.generation)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+        self.assertIsNotNone(self.store.pending_cloud())
+
+    def test_ambiguous_discovery_persists_ids(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc")
+        duplicate = dict(self.run_info, id=456, status="queued", conclusion=None)
+        pages = json.dumps([{"workflow_runs": [self.run_info, duplicate]}])
+        with patch.object(cloud, "gh", return_value=pages):
+            with self.assertRaises(cloud.CloudError):
+                cloud.find_run(self.store.pending_cloud(), store=self.store)
+        self.assertEqual(set(self.store.duplicate_ids("abc")), {123, 456})
+
     def test_rerun_during_download_keeps_pending(self):
         def download(*args):
             self.artifact(*args)

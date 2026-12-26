@@ -378,6 +378,12 @@ class Store:
                 raise Conflict("Dispatch changed before repair")
             event(db, record["job"], "cloud link corrected", {"previous": record["run"], "run": run})
 
+    def reopen_cloud(self, request):
+        with self.transaction() as db:
+            row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
+            db.execute("UPDATE dispatches SET conclusion=NULL WHERE request=?", (request,))
+            event(db, row["job"], "cloud work resumed", {"request": request})
+
     def record_duplicates(self, request, matches):
         with self.transaction() as db:
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
@@ -451,7 +457,7 @@ class Store:
                 if remote:
                     previous = self.recoverable_cloud(row)
                     if previous:
-                        result = cloud.recover(previous, lambda: self._cloud_active(token))
+                        result = cloud.recover(previous, lambda: self._cloud_active(token), self)
                     else:
                         result = cloud.dispatch(self, token, lambda: self._cloud_active(token), lock_fd)
                 else:

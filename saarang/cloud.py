@@ -117,11 +117,13 @@ def matching_runs(record, absence_check=False):
             if run["display_title"] == "Saarang " + record["request"]]
 
 
-def find_run(record, verify_head=True, absence_check=False):
+def find_run(record, verify_head=True, absence_check=False, store=None):
     if record["run"]:
         return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
     matches = matching_runs(record, absence_check)
     if len(matches) > 1:
+        if store:
+            store.record_duplicates(record["request"], matches)
         raise CloudError("Ambiguous dispatch, inspect GitHub Actions")
     return checked_run(record, matches[0], verify_head) if matches else None
 
@@ -134,8 +136,10 @@ def resolve_legacy(store, record, run_id):
     store.bind_legacy_ref(record["request"], run["head_branch"])
 
 
-def recover(record, active=None):
+def recover(record, active=None, store=None):
     run = find_run(record)
+    if run["status"] != "completed" and store:
+        store.reopen_cloud(record["request"])
     if run.get("run_attempt") != 1:
         raise CloudError("Rerun evidence is unsupported")
     if run["status"] != "completed" or run["conclusion"] != "success":
@@ -146,6 +150,8 @@ def recover(record, active=None):
     if active and not active():
         raise CloudError("Claim revoked")
     final = find_run(record)
+    if final["status"] != "completed" and store:
+        store.reopen_cloud(record["request"])
     if final["status"] != "completed" or final["conclusion"] != "success" or final.get("run_attempt") != 1:
         raise CloudError("Run changed during evidence retrieval")
     return evidence
@@ -155,6 +161,10 @@ def cancel(record, store=None):
     """An ambiguous or unfinished dispatch stays pending until confirmed terminal."""
     if not record["sent"]:
         return "not dispatched"
+    if record.get("ref") == "legacy" and record["run"] and store:
+        identified = find_run(record)
+        store.bind_legacy_ref(record["request"], identified["head_branch"])
+        record = {**record, "ref": identified["head_branch"]}
     if record.get("ref") != "legacy" and (not record["run"] or store):
         matches = matching_runs({**record, "run": None})
         if record["run"] and not any(item["id"] == record["run"] for item in matches):
@@ -204,6 +214,9 @@ def confirm_completion(store, record, active):
     if not active():
         raise CloudError("Claim revoked")
     matches = matching_runs({**record, "run": None})
+    if any(run["id"] == final["id"] and any(run.get(k) != final.get(k)
+            for k in ("status", "conclusion", "run_attempt")) for run in matches):
+        raise CloudError("Inconsistent workflow status")
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
@@ -236,7 +249,7 @@ def dispatch(store, token, active, lock_fd):
     while time.monotonic() < deadline:
         if not active():
             raise CloudError("Claim revoked")
-        run = find_run(record)
+        run = find_run(record, store=store)
         if run and not record["run"]:
             record["run"] = run["id"]
             store.link_cloud(request_id, record["run"])
