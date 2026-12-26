@@ -184,6 +184,7 @@ function detail() {
     act("Reject", "reject");
   }
   if (job.state === "publication_pending" && job.draft_sent) act("Reconcile PR", "reconcile");
+  if (job.pr && job.linear && data.publishing_enabled) act("Refresh PR", "refresh_pr");
   if (job.state === "publication_pending" && job.can_continue && data.mode === "on") {
     act("Continue draft", "continue_draft");
   }
@@ -433,11 +434,12 @@ function linearPreview() {
       const epoch = stopEpoch;
       try {
         const fields = {title: title.value.trim(), description: description.value.trim()};
+        const retries = data.linear_retries;
         const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
         const key = "linear:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
         const id = sessionStorage.getItem(key) || crypto.randomUUID();
         sessionStorage.setItem(key, id);
-        const result = await linearRequest("/linear/create", {id, ...fields});
+        const result = await linearRequest("/linear/create", {id, ...fields, retries});
         sessionStorage.removeItem(key);
         if (epoch === stopEpoch && view.contains(form)) {
           data = result.snapshot;
@@ -465,6 +467,7 @@ function repositories() {
   const form = element("form", undefined, "settings");
   const values = data.settings || {};
   const fields = {};
+  form.dataset.baseline = JSON.stringify(values);
   form.dataset.generation = String(data.generation);
   function field(key, title, example) {
     const input = element("input");
@@ -516,11 +519,15 @@ function repositories() {
       const result = await request("/settings", {settings, generation: Number(form.dataset.generation)});
       if (result) {
         form.dataset.generation = String(result.generation);
+        form.dataset.baseline = JSON.stringify(result.settings);
         notice.textContent = "Saved. Quit and reopen Saarang to apply these settings.";
       }
       save.disabled = data.mode !== "off" || stopping;
     };
     form.append(group("row", save, notice));
+    if (data.overrides?.length) {
+      form.append(element("p", "Launch overrides in effect · " + data.overrides.join(", "), "muted"));
+    }
   }
   panel.append(form);
   view.replaceChildren(panel);
@@ -601,7 +608,7 @@ async function send(route, payload, epoch) {
     if (payload?.mode === "off") {
       stopping = false;
       const form = view.querySelector(".settings");
-      if (form && JSON.stringify(data.settings) === JSON.stringify(result.settings)) {
+      if (form && form.dataset.baseline === JSON.stringify(result.settings)) {
         form.dataset.generation = String(result.generation);
       }
     }

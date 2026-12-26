@@ -359,6 +359,16 @@ class RepositoryWorkflow(unittest.TestCase):
             launch.assert_not_called()
         self.assertFalse(self.store.pending_workers())
 
+    def test_interrupted_receipt_write_does_not_publish_partial_id(self):
+        name = "saarang-" + "a"*32
+        target = {**self.target, "owner": "b"*32}
+        self.store.track_worker(name, True, target)
+        with patch("saarang.store.os.fsync", side_effect=OSError("Write interrupted")):
+            with self.assertRaises(OSError):
+                self.store.track_worker(name, True, {**target, "observed": "c"*64})
+        self.assertFalse(self.store.worker_receipt(name).exists())
+        self.assertEqual(self.store.worker_target(name), target)
+
     def test_observed_id_survives_database_contention(self):
         name = "saarang-" + "a"*32
         target = {**self.target, "owner": "b"*32}

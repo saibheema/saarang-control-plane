@@ -54,7 +54,8 @@ class Desktop(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runner.request("/settings", {**request, "settings": {**settings, "token": "private"}})
                 for command in ("python3 verify.py --token=sample", "python3 verify.py \ud800",
-                                "node verify.js --client_secret=example", "node verify.js --access_token=example"):
+                                "node verify.js --client_secret=example", "node verify.js --access_token=example",
+                                "python3 verify.py --key=sample", "python3 verify.py lin_api_123456789abcdef"):
                     with self.assertRaises(ValueError):
                         runner.request("/settings", {**request, "settings": {**settings, "command": command}})
                 result = runner.request("/settings", request)
@@ -97,6 +98,70 @@ class Desktop(unittest.TestCase):
                     runner.power("on")
             finally:
                 runner.close()
+
+    def test_workspace_repair_preserves_pending_linear_binding(self):
+        path = self.server.runner.store.path.with_name("repair.sqlite")
+        team = "11111111-1111-4111-8111-111111111111"
+        issue_id = "22222222-2222-4222-8222-222222222222"
+        settings = {"repository": "owner/project", "cloud": False, "team": team, "files": "",
+                    "protected": "", "command": "", "image": "", "cases": ""}
+        def lost(*args):
+            args[-1]()
+            raise linear.IntakeError("Lost response")
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_LINEAR_WRITE="1", LINEAR_STATE_ID=team, LINEAR_LABEL_ID=issue_id), \
+                patch.object(linear, "write_issue", side_effect=lost):
+            store = type(self.server.runner.store)(path)
+            with self.assertRaises(linear.IntakeError):
+                store.create_linear(issue_id, "Update labels", "Trim whitespace")
+            with store.transaction() as db:
+                db.execute("INSERT INTO workspace VALUES (1,?)", ("{",))
+        with patch.dict("os.environ", {}, clear=True):
+            runner = Runner(path, desktop=True)
+            try:
+                generation = runner.snapshot()["generation"]
+                with self.assertRaises(ValueError):
+                    runner.request("/settings", {"settings": {**settings, "repository": "owner/other"},
+                                                 "generation": generation})
+                result = runner.request("/settings", {"settings": settings, "generation": generation})
+                self.assertTrue(result["restart_required"])
+                self.assertEqual(result["pending_creations"], [issue_id])
+            finally:
+                runner.close()
+            runner = Runner(path, desktop=True)
+            try:
+                self.assertFalse(runner.restart_required)
+                with patch.object(linear, "run_preview", return_value=True):
+                    runner.store.acknowledge_creation(issue_id)
+                self.assertFalse(runner.snapshot()["pending_creations"])
+            finally:
+                runner.close()
+
+    def test_slow_settings_validation_cannot_block_off(self):
+        runner = self.server.runner
+        runner.desktop = True
+        started, resume = threading.Event(), threading.Event()
+        def validate(values):
+            started.set()
+            resume.wait(3)
+            return values
+        def submit():
+            with self.assertRaises(HTTPError) as error:
+                self.request("/settings", {"settings": {}, "generation": generation})
+            self.assertEqual(error.exception.code, 409)
+        generation = runner.snapshot()["generation"]
+        with patch("saarang.workspace.validate", side_effect=validate):
+            thread = threading.Thread(target=submit)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request("/power", {"mode": "off"})["mode"], "off")
+                self.assertTrue(thread.is_alive())
+            finally:
+                resume.set()
+                thread.join(4)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(runner.snapshot()["settings"])
 
     def test_repository_probe_is_authenticated_and_read_only(self):
         with patch("saarang.project.github", return_value={"full_name": "owner/project", "archived": False,
@@ -204,7 +269,15 @@ class Desktop(unittest.TestCase):
                 args[-1]()
                 return ticket
             writer.side_effect = create
-            self.assertEqual(self.request("/linear/create", data)["job"], 1)
+            with self.assertRaises(HTTPError):
+                self.request("/linear/create", data)
+            retry = {**data, "id": team, "retries": result["linear_retries"]}
+            read.return_value = False
+            with self.assertRaises(HTTPError):
+                self.request("/linear/create", retry)
+            read.return_value = True
+            self.assertEqual(self.request("/linear/create", retry)["job"], 1)
+            self.assertEqual(writer.call_args.args[1], uid)
             self.assertEqual(writer.call_count, 2)
 
     def test_shutdown_fences_delayed_linear_grant(self):

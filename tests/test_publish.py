@@ -253,6 +253,31 @@ class Draft(unittest.TestCase):
                     with self.assertRaises(Conflict):
                         self.store.import_linear(newer, self.repository)
 
+    def test_refresh_pr_before_followup_rechecks_remote_closure(self):
+        result = self.run_draft()
+        self.pull.update(state="closed", merged_at=None)
+        self.store.act(self.job, "refresh_pr", result["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "closed")
+        self.pull.update(state="open")
+        updated = replace(self.ticket, updated_at="2026-12-02T12:00:00Z", description="New request")
+        with self.assertRaises(Conflict):
+            self.store.import_linear(updated, self.repository)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "draft")
+        self.assertEqual(len(self.writes), 4)
+        self.pull.update(state="closed", merged_at=None)
+        current = self.store.snapshot()["jobs"][0]
+        self.store.act(self.job, "refresh_pr", current["approval"])
+        self.assertEqual(self.store.import_linear(updated, self.repository), self.job)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["revision"], 2)
+
+    def test_refresh_rejects_invalid_closed_metadata(self):
+        result = self.run_draft()
+        for value in (False, 0, "", "invalid"):
+            self.pull.update(state="closed", merged_at=value)
+            with self.assertRaises(publish.PublicationError):
+                self.store.act(self.job, "refresh_pr", result["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "draft")
+
     def test_reconcile_moved_base_records_warning_without_writes(self):
         self.response_lost = True
         self.assertEqual(self.run_draft()["state"], "publication_pending")

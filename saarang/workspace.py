@@ -25,8 +25,9 @@ def validate(values, check_files=True):
         raise ValueError("Check workspace settings")
     config = {key: values[key].strip() for key in FIELDS}
     config["cloud"] = values["cloud"]
-    if re.search(r"(?i)(?:(?:^|[^a-z0-9])(?:token|secret|password|api[-_]?key|authorization|credential|bearer)(?:$|[^a-z0-9])|"
-                 r"(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]{8,}|://[^/\s]+:[^/\s]+@)", config["command"]):
+    if re.search(r"(?i)(?:(?:^|[^a-z0-9])(?:token|secret|password|key|api[-_]?key|authorization|credential|bearer)"
+                 r"(?:$|[^a-z0-9])|(?:gh[pousr]_|github_pat_|lin_api_|sk-)[a-z0-9_-]{8,}|"
+                 r"://[^/\s]+:[^/\s]+@)", config["command"]):
         raise ValueError("Keep credentials out of test commands")
     if config["repository"]:
         repository = linear.configured_repository(config["repository"])
@@ -55,9 +56,13 @@ def validate(values, check_files=True):
 def activate(config):
     """Apply saved values once at desktop launch. Explicit launch variables take precedence."""
     config = validate(config, check_files=False)
+    overrides = []
     for key, name in FIELDS.items():
+        if name in os.environ and os.environ[name] != config[key]:
+            overrides.append(name)
         if config.get(key):
             os.environ.setdefault(name, config[key])
+    return overrides
 
 
 def check_repository(repository, active):

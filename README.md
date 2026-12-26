@@ -36,7 +36,7 @@ For import, set `SAARANG_REPOSITORY` to the GitHub owner and repository, such as
 
 To create issues from the desktop, also set `SAARANG_LINEAR_WRITE=1`, `LINEAR_STATE_ID` to the team's unstarted workflow state UUID and `LINEAR_LABEL_ID` to the `saarang` label UUID. Add a separate Keychain item named `Saarang Linear Writer`, account `api`, with a team-scoped key that can read the mapping and create issues. In **Linear**, open **New Linear issue**, enter a title and acceptance criteria and select **Create Linear issue**. This explicit action contacts Linear even while the runner is Off. A successful response queues the job locally. If the response is lost, check the issue in Linear and use **Check issue** to recover it by UUID. Recovery only reads the provider and requires the original title, description, team and repository. Submitting identical content for the same team and repository reuses the completed job or points to the pending request. The creation flow has been tested with simulated Linear responses.
 
-If a creation was authorized and the issue is missing, first check the UUID in Linear. Select **Confirm issue absence** under the pending request. Saarang reads the original team by UUID, including archived issues, and keeps the original reservation available for an explicit retry. A failed lookup or an existing issue keeps the request pending. This action never creates an issue.
+If a creation was authorized and the issue is missing, first check the UUID in Linear. Select **Confirm issue absence** under the pending request. Saarang reads the original team by UUID, including archived issues, and keeps the original reservation available for an explicit retry. A failed lookup or an existing issue keeps the request pending. This action never creates an issue. A retry rechecks absence and reuses the original UUID.
 
 ## Repository planning
 
@@ -56,7 +56,7 @@ Set `SAARANG_PUBLISH=1` and `SAARANG_GITHUB_BOT` to the expected App login, such
 
 The runner checks the ticket and verification settings again before creating the branch and draft. If GitHub advances the base, reconciliation verifies the original parent and approved tree, then displays a warning on the draft. Review the current base before merging.
 
-Use **Reconcile PR** for a lost response. Saarang records the observed PR status and checks the approved head and commit tree. A closed, unmerged PR permits a newer Linear revision. The previous receipt remains in activity. A converted or merged PR stays linked to the original revision.
+Use **Reconcile PR** for a lost response and **Refresh PR** to check an already linked PR. Saarang records the observed PR status and checks the approved head and commit tree. A closed, unmerged PR permits a newer Linear revision after a fresh check of the closure. The previous receipt remains in activity. A converted or merged PR stays linked to the original revision.
 
 ## GitHub-hosted fixture
 

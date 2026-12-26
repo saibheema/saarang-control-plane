@@ -6,6 +6,7 @@ import re
 import subprocess
 import difflib
 import sys
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode, quote
 
@@ -207,11 +208,11 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
         return exchange(token, path, data)
 
     def check_remote(expected_head):
+        if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
+            raise PublicationError("Base branch changed before publication")
         existing, remote_head = lookup(request, repository, branch)
         if existing or remote_head != expected_head:
             raise PublicationError("The approved branch head changed before publication")
-        if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
-            raise PublicationError("Base branch changed before publication")
 
     head = prior.get("head")
     pull, remote_head = lookup(request, repository, branch)
@@ -254,6 +255,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
         checkpoint(head, True, lambda: check_remote(head))
         pull = request(f"{base}/pulls", {"title": title, "draft": True, "head": branch,
                                          "base": plan["branch"], "body": description})
+        if pull.get("state") != "open" or pull.get("draft") is not True:
+            raise PublicationError("The new pull request did not return an open draft. Reconcile it.")
     if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
             or pull["user"]["login"].lower() != bot_login() or pull["title"] != title
             or pull["body"] != description
@@ -268,6 +271,14 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
     # The draft's head and parent establish the approved patch even if the base has advanced.
     status = "draft" if pull["draft"] else "open"
     if pull["state"] == "closed":
-        status = "merged" if pull["merged_at"] else "closed"
+        merged = pull["merged_at"]
+        if merged is not None:
+            try:
+                if datetime.fromisoformat(merged.replace("Z", "+00:00")).tzinfo is None:
+                    raise ValueError("Missing timezone")
+            except (AttributeError, ValueError, TypeError) as error:
+                raise PublicationError("GitHub returned invalid merge metadata") from error
+        status = "merged" if merged is not None else "closed"
     return {"pr": pull["html_url"], "pr_status": status, "base_sha": pull["base"]["sha"],
+            "head": head, "branch": branch, "bot": bot_login(),
             "base_changed": pull["base"]["sha"] != plan["commit"]}

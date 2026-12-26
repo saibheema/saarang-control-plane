@@ -34,15 +34,18 @@ class Runner:
                 fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.desktop = desktop
                 self.saved_settings = {}
+                self.overrides = []
                 self.restart_required = False
                 self.settings_fault = None
                 if desktop:
                     try:
                         saved = self.store.workspace()
                         if saved is not None:
-                            workspace.activate(saved)
+                            self.overrides = workspace.activate(saved)
                             self.saved_settings = saved
                             self.store.cloud_enabled = cloud_enabled or saved["cloud"]
+                            if cloud_enabled and not saved["cloud"]:
+                                self.overrides.append("--cloud")
                     except (ValueError, project.PlanningError, TypeError, RecursionError):
                         self.settings_fault = "Review and save the workspace settings before starting."
                         self.restart_required = True
@@ -258,10 +261,10 @@ class Runner:
                         raise Conflict("Wait until the runner is idle")
                     if self.off_generation != payload["generation"]:
                         raise Conflict("Select Off before saving the workspace")
-                    self.store.save_workspace(values, payload["generation"])
-                    self.saved_settings = values
-                    self.off_generation = self.store.snapshot()["generation"]
+                    self.off_generation = self.store.save_workspace(
+                        values, payload["generation"], repair=self.settings_fault is not None)
                     self.restart_required = True
+                    self.saved_settings = values
                     self.settings_fault = None
             finally:
                 self.linear_lock.release()
@@ -289,6 +292,7 @@ class Runner:
         data["restart_required"] = self.restart_required
         data["desktop"] = self.desktop
         data["settings"] = self.saved_settings
+        data["overrides"] = self.overrides
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
         if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):
@@ -395,7 +399,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply({"snapshot": runner.snapshot()})
                     if self.path == "/linear/create":
                         job_id = runner.store.create_linear(payload["id"], payload["title"], payload["description"],
-                                                            active=lambda: not runner.closed.is_set())
+                                                            active=lambda: not runner.closed.is_set(),
+                                                            retries=payload.get("retries"))
                     else:
                         job_id = runner.store.recover_creation(payload["id"])
                 runner.wake.set()
@@ -418,8 +423,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
-            if self.path == "/act" and payload.get("action") in (
-                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch"):
+            if self.path == "/settings":
+                # Validation can read a slow cases file. Power controls must remain independent.
+                data = self.server.runner.request(self.path, payload)
+            elif self.path == "/act" and payload.get("action") in (
+                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)
             else:
