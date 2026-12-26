@@ -1,8 +1,7 @@
 import io
 import json
-import tempfile
+import subprocess
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from saarang import linear
@@ -23,15 +22,9 @@ def page(nodes, cursor=None):
 
 class Intake(unittest.TestCase):
     def setUp(self):
-        root = tempfile.TemporaryDirectory()
-        self.addCleanup(root.cleanup)
-        home = patch.object(Path, "home", return_value=Path(root.name))
-        home.start()
-        self.addCleanup(home.stop)
-        self.key = Path(root.name) / ".saarang" / "linear.key"
-        self.key.parent.mkdir()
-        self.key.write_text("test-key")
-        self.key.chmod(0o600)
+        keychain = patch("subprocess.check_output", return_value="test-key\n")
+        self.keychain = keychain.start()
+        self.addCleanup(keychain.stop)
 
     def test_read_only_request(self):
         with patch("urllib.request.build_opener") as opener:
@@ -50,17 +43,18 @@ class Intake(unittest.TestCase):
     def test_pagination_deduplication_and_eligibility(self):
         first = page([issue(), issue(id="started", state={"type": "started"}),
                       issue(id="archived", archivedAt="yesterday"),
-                      issue(id="unlabeled", labels={"nodes": []})], "more")
+                      issue(id="unlabeled", labels={"nodes": [], "pageInfo": {"hasNextPage": False}})], "more")
         second = page([issue(), issue(id="beta", identifier="TEST-2")])
         with patch.object(linear, "fetch", side_effect=[first, second]) as fetch:
             tickets = linear.preview("team")
         self.assertEqual([t.id for t in tickets], ["alpha", "beta"])
-        self.assertEqual([call.args for call in fetch.call_args_list], [("team", None), ("team", "more")])
+        self.assertEqual([call.args[:2] for call in fetch.call_args_list], [("team", None), ("team", "more")])
 
     def test_inconsistent_pages_fail_closed(self):
         for second in (page([issue(title="Changed")]), page([], "more"),
                        page([issue(state={"type": "started"})]), page([issue(archivedAt="today")]),
-                       page([issue(labels={"nodes": []})]),
+                       page([issue(labels={"nodes": [], "pageInfo": {"hasNextPage": False}})]),
+                       page([issue(id="beta", labels={"nodes": [], "pageInfo": {"hasNextPage": True}})]),
                        page([issue(team={"id": "other"})]), page([issue(url="javascript:alert(1)")]),
                        {"errors": [{"message": "private"}]}, {"data": None}):
             with patch.object(linear, "fetch", side_effect=[page([issue()], "more"), second]):
@@ -68,13 +62,23 @@ class Intake(unittest.TestCase):
                     linear.preview("team")
                 self.assertNotIn("private", str(failure.exception))
 
-    def test_missing_or_shared_key(self):
-        self.key.chmod(0o644)
+    def test_missing_or_invalid_key(self):
+        for value in ("", "private\nheader", "x"*1025):
+            self.keychain.return_value = value
+            with self.assertRaises(linear.IntakeError):
+                linear.preview("team")
+        self.keychain.side_effect = subprocess.CalledProcessError(1, "security")
         with self.assertRaises(linear.IntakeError):
             linear.preview("team")
-        self.key.unlink()
-        with self.assertRaises(linear.IntakeError):
-            linear.preview("team")
+
+    def test_preview_deadline_and_exclusion(self):
+        with patch.object(linear, "fetch", return_value=page([])), \
+                patch.object(linear.time, "monotonic", side_effect=[0, 1, 26]):
+            with self.assertRaisesRegex(linear.IntakeError, "timed out"):
+                linear.preview("team")
+        with linear.preview_lock:
+            with self.assertRaisesRegex(linear.IntakeError, "already running"):
+                linear.preview("team")
 
     def test_redirects_never_forward_credentials(self):
         from email.message import Message

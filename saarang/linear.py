@@ -1,11 +1,11 @@
 """Read-only intake for a single configured Linear team."""
 import http.client
 import json
-import os
-import stat
+import subprocess
+import threading
+import time
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
 from urllib.parse import urlsplit
 
 QUERY = """
@@ -19,7 +19,7 @@ query SaarangIntake($team: String!, $after: String) {
         id identifier title description url updatedAt archivedAt
         team { id }
         state { type }
-        labels { nodes { name } }
+        labels(first: 250) { nodes { name } pageInfo { hasNextPage } }
       }
       pageInfo { hasNextPage endCursor }
     }
@@ -49,27 +49,23 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def api_key():
-    path = Path.home() / ".saarang" / "linear.key"
     try:
-        with path.open() as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise IntakeError("Use a private linear.key file with permissions 0600")
-            key = source.read(1024).strip()
-    except (OSError, UnicodeError) as error:
-        raise IntakeError("Provide a read-only API key in ~/.saarang/linear.key") from error
-    if not key:
-        raise IntakeError("The Linear key is empty")
+        key = subprocess.check_output(
+            ["/usr/bin/security", "find-generic-password", "-s", "Saarang Linear", "-a", "api", "-w"],
+            timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
+        raise IntakeError("Add a read-only Linear key to macOS Keychain as Saarang Linear") from error
+    if not key or len(key) > 1024 or not key.isascii() or not key.isprintable():
+        raise IntakeError("Invalid Linear API key")
     return key
 
 
-def fetch(team, after):
-    key = api_key()
+def fetch(team, after, key, timeout):
     payload = json.dumps({"query": QUERY, "variables": {"team": team, "after": after}})
     request = urllib.request.Request("https://api.linear.app/graphql", data=payload.encode(),
                                      headers={"Authorization": key, "Content-Type": "application/json"})
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=10) as response:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=timeout) as response:
             data = response.read(2**20 + 1)
         if len(data) > 2**20:
             raise IntakeError("Linear response exceeds the preview limit")
@@ -87,6 +83,8 @@ def parse_ticket(node, team):
     if not isinstance(labels, list):
         raise IntakeError("Invalid Linear labels")
     if not any(label["name"] == "saarang" for label in labels):
+        if node["labels"]["pageInfo"]["hasNextPage"] is not False:
+            raise IntakeError("Incomplete Linear label list")
         return None
     for key in ("id", "identifier", "title", "updatedAt", "url"):
         if not isinstance(node[key], str) or not node[key].strip():
@@ -101,16 +99,35 @@ def parse_ticket(node, team):
                   description or "", node["url"], node["updatedAt"])
 
 
+preview_lock = threading.Lock()
+
+
 def preview(team):
     """Return a complete preview or fail without exposing partial results."""
     if not team or not team.strip():
         raise IntakeError("Specify a Linear team ID")
+    if not preview_lock.acquire(blocking=False):
+        raise IntakeError("A Linear preview is already running")
+    try:
+        return read_issues(team)
+    finally:
+        preview_lock.release()
+
+
+def read_issues(team):
+    deadline = time.monotonic() + 25
+    key = api_key()
     tickets = {}
     cursors = set()
     cursor = None
     try:
         for _ in range(20):
-            result = fetch(team, cursor)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise IntakeError("Linear preview timed out")
+            result = fetch(team, cursor, key, min(10, remaining))
+            if time.monotonic() >= deadline:
+                raise IntakeError("Linear preview timed out")
             if result.get("errors"):
                 raise IntakeError("Linear rejected the preview query")
             selected = result["data"]["team"]

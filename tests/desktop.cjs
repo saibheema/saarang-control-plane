@@ -19,7 +19,7 @@ issue = {"id": "alpha", "team": {"id": "test-team"}, "identifier": "TEST-1", "ti
          "labels": {"nodes": [{"name": "saarang"}]}}
 response = {"data": {"team": {"id": "test-team", "issues": {
     "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
-with patch.object(linear, "fetch", return_value=response):
+with patch.object(linear, "fetch", return_value=response), patch.object(linear, "api_key", return_value="test-key"):
     server.serve(Path(sys.argv[1]))
 `;
   const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],

@@ -28,7 +28,7 @@ The desktop uses a private loopback API and a per-launch session. For browser de
 
 ## Linear preview
 
-Set `LINEAR_TEAM_ID` to the team UUID. Store a read-only Linear API key in `~/.saarang/linear.key` with permissions `0600`. Run `mac/.build/Saarang.app/Contents/MacOS/Saarang` from that environment or use `python3 -m saarang serve`. Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. Only the Python backend reads the key file.
+Set `LINEAR_TEAM_ID` to the team UUID. In macOS Keychain Access, create a password item named `Saarang Linear` with account `api` and a read-only Linear API key as the password. Run `mac/.build/Saarang.app/Contents/MacOS/Saarang` from that environment or use `python3 -m saarang serve`. Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. The backend reads the key from Keychain on demand.
 
 ## GitHub-hosted fixture
 

@@ -254,7 +254,7 @@ function linearPreview() {
   panel.dataset.linear = data.linear_team;
   view.replaceChildren(panel);
   if (!data.linear_team) {
-    panel.append(element("p", "Set LINEAR_TEAM_ID and save a read-only API key in ~/.saarang/linear.key."));
+    panel.append(element("p", "Set LINEAR_TEAM_ID and save a read-only API key in macOS Keychain as Saarang Linear, account api."));
     return;
   }
   const results = group("timeline");
