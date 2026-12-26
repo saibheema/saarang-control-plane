@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -89,7 +90,12 @@ def sync(store, active, guard):
     tickets = {ticket.id: ticket for ticket in linear.run_preview(team, active=active)}
     synced = skipped = unconfirmed = 0
     acknowledged = []
-    for issue in dict.fromkeys([*previous, *receipts, *tickets]):
+    incomplete = False
+    for issue in dict.fromkeys([*tickets, *receipts, *previous]):
+        # Leave enough time to acknowledge committed work before the request deadline.
+        if acknowledged and guard[1] - time.monotonic() < 15:
+            incomplete = True
+            break
         project.require_active(active)
         ticket = tickets.get(issue)
         try:
@@ -113,6 +119,8 @@ def sync(store, active, guard):
             unconfirmed += 1
     if unconfirmed:
         raise Conflict(f"{unconfirmed} inbox acknowledgements need a retry.")
+    if incomplete:
+        raise Conflict("The inbox was partially synced. Retry to process the remaining issues.")
     if skipped:
         raise Conflict(f"{skipped} Linear issues need review. Check their repository or pending publication.")
     return synced

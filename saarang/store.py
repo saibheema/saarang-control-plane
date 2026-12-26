@@ -487,7 +487,8 @@ class Store:
             epoch, deadline, automatic = guard
             machine = self._machine(db)
             if (epoch != self.sync_epoch or time.monotonic() >= deadline
-                    or (automatic and (self.stop_requested.is_set() or machine["mode"] != "on"))):
+                    or (self.stop_requested.is_set() and machine["mode"] != "off")
+                    or (automatic and machine["mode"] != "on")):
                 raise Conflict("Inbox sync stopped. Retry when ready.")
 
     def linear_queue(self, team, repository):
@@ -499,14 +500,17 @@ class Store:
                               (repository, f"linear:{team}:%"))
             return [row["ticket"].split(":", 2)[2] for row in rows]
 
-    def hold_ineligible(self, team, repository, issue, sync_guard=None, claim=None):
+    def hold_ineligible(self, team, repository, issue, sync_guard=None, worker=None):
         """Revoke active work when an issue leaves the eligible Linear queue."""
         with self.dispatch_lock, self.transaction() as db:
             self.check_sync(db, sync_guard)
             row = db.execute("SELECT * FROM jobs WHERE ticket=?", (f"linear:{team}:{issue}",)).fetchone()
             if not row or row["state"] not in ("queued", "planning", "approved", "building", "design", "review", "blocked"):
                 return
-            if claim is not None and row["claim"] != claim:
+            if worker and (row["claim"], row["revision"], row["state"]) != worker:
+                if row["claim"] == worker[0] and row["revision"] != worker[1]:
+                    db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
+                    event(db, row["id"], "superseded", worker[1])
                 return
             source = self.linear_input(db, row)
             if not source or source["repository"] != repository:
@@ -599,6 +603,7 @@ class Store:
         return machine
 
     def _stop(self, db, reason):
+        self.sync_epoch += 1
         db.execute("UPDATE machine SET mode='off',generation=generation+1,expires=0")
         db.execute("""UPDATE jobs SET previous='design' WHERE ticket LIKE 'linear:%'
                       AND state IN ('held','interrupted') AND previous='approved'""")
@@ -623,6 +628,7 @@ class Store:
 
     def power(self, mode, expected=None):
         if mode == "off":
+            self.sync_epoch += 1
             self.stop_requested.set()
         with self.dispatch_lock:
             return self._power(mode, expected)
@@ -1159,7 +1165,8 @@ class Store:
                 if not reconcile:
                     current = linear.read_current(ticket.id, active)
                     if current is None and row["state"] in ("planning", "building") and os.environ.get("SAARANG_INTAKE_URL"):
-                        self.hold_ineligible(ticket.team, imported["repository"], ticket.id, claim=token)
+                        self.hold_ineligible(ticket.team, imported["repository"], ticket.id,
+                                             worker=(token, row["revision"], row["state"]))
                         return False
                     if current != ticket:
                         raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")

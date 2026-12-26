@@ -436,6 +436,41 @@ class Desktop(unittest.TestCase):
                 self.request("/linear/sync", {})
             self.assertEqual(exchange.call_count, 1)
 
+    def test_superseded_worker_cannot_hold_newer_revision(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        ticket = linear.Ticket(team, "22222222-2222-4222-8222-222222222222", "TEST-1", "Fix labels",
+                               "Trim whitespace", "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        store = type(self.server.runner.store)(self.server.runner.store.path.with_name("superseded.sqlite"))
+        def supersede(*args):
+            newer = replace(ticket, updated_at="2026-12-01T13:00:00Z", description="New requirement")
+            store.import_linear(newer, "owner/project")
+            return None
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(linear, "read_current", side_effect=supersede):
+            store.import_linear(ticket, "owner/project")
+            generation = store.power("on")
+            self.assertFalse(store.run_claim(store.claim(generation, "repository")))
+            current = store.snapshot()["jobs"][0]
+            self.assertEqual((current["revision"], current["state"]), (2, "queued"))
+            self.assertTrue(store.claim(generation, "repository"))
+
+    def test_inbox_reserves_time_for_receipts_after_slow_lookup(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        items = [{"issue": f"22222222-2222-4222-8222-22222222222{i}", "receipt": team} for i in (1, 2)]
+        batch = {"team": team, "repository": "owner/project", "items": items}
+        store = self.server.runner.store
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(inbox, "request", return_value=batch) as exchange, \
+                patch.object(linear, "run_preview", return_value=[]), \
+                patch.object(linear, "read_current", return_value=None), \
+                patch.object(inbox.time, "monotonic", side_effect=[0, 36]):
+            with self.assertRaisesRegex(ValueError, "partially synced"):
+                inbox.sync(store, lambda: True, (store.sync_epoch, 50, False))
+            self.assertEqual(exchange.call_count, 2)
+            exchange.assert_called_with(ANY, items[0])
+
     def test_power_change_invalidates_delayed_inbox_sync(self):
         team = "11111111-1111-4111-8111-111111111111"
         ticket = linear.Ticket(team, "22222222-2222-4222-8222-222222222222", "TEST-1", "Fix labels",
