@@ -34,10 +34,18 @@ class Runner:
                 fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.desktop = desktop
                 self.saved_settings = self.store.workspace()
+                self.restart_required = False
+                self.settings_fault = None
                 if desktop and self.saved_settings:
-                    workspace.activate(self.saved_settings)
-                    self.store.cloud_enabled = cloud_enabled or self.saved_settings["cloud"]
+                    try:
+                        workspace.activate(self.saved_settings)
+                        self.store.cloud_enabled = cloud_enabled or self.saved_settings["cloud"]
+                    except ValueError:
+                        self.saved_settings = {}
+                        self.settings_fault = "Review and save the workspace settings before starting."
+                        self.restart_required = True
                 self.store.power("off")
+                self.off_generation = self.store.snapshot()["generation"]
                 # An attached Docker CLI can hold the lock until its container is removed.
                 for name in self.store.pending_workers():
                     target = self.store.worker_target(name)
@@ -106,6 +114,8 @@ class Runner:
 
     def power(self, mode, expected=None):
         with self.lock:
+            if self.restart_required and mode != "off":
+                raise Conflict("Reopen Saarang to activate the saved workspace")
             if self.closed.is_set() and mode != "off":
                 raise ValueError("Runner is shutting down")
             if mode == "off":
@@ -123,6 +133,7 @@ class Runner:
             self.wait_worker()
             self.cleanup_workers()
             self.stopping = False
+            self.off_generation = self.store.snapshot()["generation"]
         self.wake.set()
 
     def cleanup_workers(self):
@@ -240,8 +251,13 @@ class Runner:
             with self.linear_lock, self.lock:
                 if self.closed.is_set() or self.stopping or not self.idle.is_set():
                     raise Conflict("Wait until the runner is idle")
+                if self.off_generation != payload["generation"]:
+                    raise Conflict("Select Off before saving the workspace")
                 self.store.save_workspace(values, payload["generation"])
                 self.saved_settings = values
+                self.off_generation = self.store.snapshot()["generation"]
+                self.restart_required = True
+                self.settings_fault = None
         elif route == "/act":
             if self.stopping:
                 raise ValueError("Stop is pending")
@@ -262,7 +278,8 @@ class Runner:
         data["repository"] = linear.configured_repository()
         data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
-        data["fault"] = self.fault
+        data["fault"] = self.settings_fault or self.fault
+        data["restart_required"] = self.restart_required
         data["desktop"] = self.desktop
         data["settings"] = self.saved_settings
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
@@ -362,6 +379,8 @@ class Handler(BaseHTTPRequestHandler):
                 with runner.linear_lock:
                     if runner.closed.is_set():
                         raise Conflict("Runner is shutting down")
+                    if runner.restart_required:
+                        raise Conflict("Reopen Saarang to activate the saved workspace")
                     if self.path == "/linear/acknowledge":
                         runner.store.acknowledge_creation(payload["id"])
                         return self.reply({"snapshot": runner.snapshot()})
@@ -383,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
                     runner = self.server.runner
                     if runner.closed.is_set():
                         raise Conflict("Runner is shutting down")
+                    if runner.restart_required:
+                        raise Conflict("Reopen Saarang to activate the saved workspace")
                     job_id = runner.store.import_linear(ticket, repository)
                     runner.wake.set()
                     return self.reply({"job": job_id, "snapshot": runner.snapshot()})

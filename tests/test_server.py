@@ -53,14 +53,19 @@ class Desktop(unittest.TestCase):
                 request = {"settings": settings, "generation": runner.snapshot()["generation"]}
                 with self.assertRaises(ValueError):
                     runner.request("/settings", {**request, "settings": {**settings, "token": "private"}})
+                for command in ("python3 verify.py --token=sample", "python3 verify.py \ud800"):
+                    with self.assertRaises(ValueError):
+                        runner.request("/settings", {**request, "settings": {**settings, "command": command}})
                 result = runner.request("/settings", request)
                 self.assertIsNone(result["repository"])
                 self.assertFalse(result["cloud_enabled"])
                 with self.assertRaises(ValueError):
                     runner.request("/settings", request)
-                runner.power("on")
                 with self.assertRaises(ValueError):
-                    runner.request("/settings", {**request, "generation": runner.snapshot()["generation"]})
+                    runner.power("on")
+                with self.assertRaises(ValueError):
+                    runner.request("/settings", {**request, "settings": {**settings, "files": ",,"},
+                                                 "generation": runner.snapshot()["generation"]})
             finally:
                 runner.close()
             runner = Runner(path, desktop=True)
@@ -74,6 +79,22 @@ class Desktop(unittest.TestCase):
                 self.assertEqual(result["settings"]["files"], "client.ts")
             finally:
                 runner.close()
+
+    def test_invalid_stored_settings_are_repairable_while_off(self):
+        path = self.server.runner.store.path.with_name("invalid.sqlite")
+        store = type(self.server.runner.store)(path)
+        with store.transaction() as db:
+            db.execute("INSERT INTO workspace VALUES (1,?)", (json.dumps({"command": "\ud800"}),))
+        runner = Runner(path, desktop=True)
+        try:
+            data = runner.snapshot()
+            self.assertTrue(data["restart_required"])
+            self.assertEqual(data["mode"], "off")
+            self.assertEqual(data["settings"], {})
+            with self.assertRaises(ValueError):
+                runner.power("on")
+        finally:
+            runner.close()
 
     def test_repository_probe_is_authenticated_and_read_only(self):
         with patch("saarang.project.github", return_value={"full_name": "owner/project", "archived": False,

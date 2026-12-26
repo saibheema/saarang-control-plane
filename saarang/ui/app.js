@@ -457,13 +457,15 @@ function linearPreview() {
 function repositories() {
   const existing = view.querySelector(".settings");
   if (existing) {
-    existing.querySelector("[type=submit]").disabled = data.mode !== "off" || stopping;
+    const submit = existing.querySelector("[type=submit]");
+    if (submit) submit.disabled = data.mode !== "off" || stopping;
     return;
   }
   const panel = group("panel", element("h2", "Repository connection"));
   const form = element("form", undefined, "settings");
   const values = data.settings || {};
   const fields = {};
+  let generation = data.generation;
   function field(key, title, example) {
     const input = element("input");
     input.placeholder = example;
@@ -476,11 +478,15 @@ function repositories() {
   }
   field("repository", "GitHub repository", "owner/repository");
   const feedback = element("p");
+  fields.repository.oninput = () => { feedback.textContent = ""; };
   const check = button("Check GitHub access", async () => {
+    const repository = fields.repository.value;
     check.disabled = true;
     feedback.textContent = "Checking GitHub CLI access…";
-    const result = await request("/repository/check", {repository: fields.repository.value});
-    feedback.textContent = result ? result.repository + " · " + result.branch : "";
+    const result = await request("/repository/check", {repository});
+    if (repository === fields.repository.value) {
+      feedback.textContent = result ? result.repository + " · " + result.branch : "";
+    }
     check.disabled = false;
   });
   check.type = "button";
@@ -501,14 +507,17 @@ function repositories() {
     const save = element("button", "Save settings", "primary");
     save.type = "submit";
     save.disabled = data.mode !== "off" || stopping;
-    const notice = element("p", "Save with the runner Off. Reopen Saarang to apply the settings.");
+    const notice = element("p", data.fault || "Save with the runner Off. Reopen Saarang to apply the settings.");
     form.onsubmit = async event => {
       event.preventDefault();
       const settings = {cloud: cloud.checked};
       for (const [key, input] of Object.entries(fields)) settings[key] = input.value;
       save.disabled = true;
-      const result = await request("/settings", {settings, generation: data.generation});
-      if (result) notice.textContent = "Saved. Quit and reopen Saarang to apply these settings.";
+      const result = await request("/settings", {settings, generation});
+      if (result) {
+        generation = result.generation;
+        notice.textContent = "Saved. Quit and reopen Saarang to apply these settings.";
+      }
       save.disabled = data.mode !== "off" || stopping;
     };
     form.append(group("row", save, notice));
@@ -527,7 +536,7 @@ function render() {
       (data.repository ? "Runner · " : "Demo · ") + (data.mode === "pause" ? "Paused" : data.mode);
   for (const control of document.querySelectorAll("[data-power]")) {
     control.setAttribute("aria-pressed", connected && control.dataset.power === data.mode);
-    control.disabled = stopping || (!connected && control.dataset.power !== "off") ||
+    control.disabled = stopping || ((!connected || data.restart_required) && control.dataset.power !== "off") ||
       (control.dataset.power === "pause" && data.mode === "off");
   }
   for (const control of document.querySelectorAll("nav button")) {
