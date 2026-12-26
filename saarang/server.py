@@ -49,6 +49,11 @@ class Runner:
             self.wake.wait(1)
             self.wake.clear()
             try:
+                with self.lock:
+                    if self.stopping:
+                        self.store.power("off")
+                        self.wait_worker()
+                        self.stopping = False
                 record = self.store.pending_cloud()
                 if record and self.store.cloud_enabled:
                     conclusion = cloud.cancel(record, self.store)
@@ -59,10 +64,6 @@ class Runner:
                     continue
                 with self.lock:
                     generation = self.generation
-                    if self.stopping:
-                        self.store.power("off")
-                        self.wait_worker()
-                        self.stopping = False
                     if generation is None or not self.store.heartbeat(generation):
                         continue
                     self.idle.clear()

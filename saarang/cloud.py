@@ -151,9 +151,13 @@ def cancel(record, store=None):
         return "not dispatched"
     if not record["run"] and record.get("ref") != "legacy":
         matches = matching_runs(record)
-        if len(matches) > 1:
+        known = store.duplicate_ids(record["request"]) if store else []
+        if len(matches) > 1 or known:
             if store:
                 store.record_duplicates(record["request"], matches)
+            reported = {item["id"] for item in matches}
+            for run_id in set(known)-reported:
+                matches.append(find_run({**record, "run": run_id}))
             for match in matches:
                 if match["status"] != "completed":
                     request_cancellation(match["id"], store)
@@ -219,6 +223,9 @@ def dispatch(store, token, active, lock_fd):
                 raise CloudError("Rerun evidence is unsupported")
             if not active():
                 raise CloudError("Claim revoked")
-            return download(record)
+            evidence = download(record)
+            if not active() or find_run(record).get("run_attempt") != 1:
+                raise CloudError("Run changed during evidence retrieval")
+            return evidence
         time.sleep(3)
     raise CloudError("Cloud worker timed out")

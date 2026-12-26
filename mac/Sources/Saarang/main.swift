@@ -4,6 +4,7 @@ import WebKit
 final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     let runner = Process()
     let output = Pipe()
+    let lifetime = Pipe()
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
@@ -54,7 +55,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
             runner.arguments?.append("--cloud")
         }
         runner.standardOutput = output
-        runner.standardInput = Pipe()
+        runner.standardInput = lifetime
         runner.terminationHandler = { [weak self] process in
             let code = process.terminationStatus
             DispatchQueue.main.async {
@@ -153,7 +154,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard runner.isRunning else { return .terminateNow }
         quitting = true
-        runner.terminate()
+        lifetime.fileHandleForWriting.closeFile()
         return .terminateLater
     }
 }

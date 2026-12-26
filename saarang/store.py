@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS dispatch_inputs (
 CREATE TABLE IF NOT EXISTS dispatch_refs (
     request TEXT PRIMARY KEY REFERENCES dispatches(request), ref TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS duplicate_runs (
+    request TEXT REFERENCES dispatches(request), run INTEGER NOT NULL, PRIMARY KEY(request,run)
+);
 """
 
 class Conflict(ValueError):
@@ -135,6 +138,10 @@ class Store:
             db.close()
 
     def file(self, task, ticket=None, revision=1, delivery=None, source="demo", executor="local"):
+        with self.dispatch_lock:
+            return self._file(task, ticket, revision, delivery, source, executor)
+
+    def _file(self, task, ticket, revision, delivery, source, executor):
         task = task.strip()
         if ticket is not None and (not isinstance(ticket, str) or not ticket.strip()):
             raise ValueError("Invalid ticket identifier")
@@ -374,7 +381,14 @@ class Store:
     def record_duplicates(self, request, matches):
         with self.transaction() as db:
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
+            db.executemany("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)",
+                           [(request, r["id"]) for r in matches])
             event(db, row["job"], "duplicate runs", [{"run": r["id"], "status": r["status"]} for r in matches])
+
+    def duplicate_ids(self, request):
+        with self.transaction() as db:
+            return [row["run"] for row in db.execute(
+                "SELECT run FROM duplicate_runs WHERE request=?", (request,))]
 
     def pending_cloud(self):
         with self.transaction() as db:
@@ -465,6 +479,10 @@ class Store:
             return True
 
     def act(self, job_id, action, expected, task=None):
+        with self.dispatch_lock:
+            return self._act(job_id, action, expected, task)
+
+    def _act(self, job_id, action, expected, task):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)

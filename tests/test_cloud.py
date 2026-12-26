@@ -275,6 +275,9 @@ class HostedFixture(unittest.TestCase):
                 patch.object(cloud, "api", return_value={}) as api:
             self.assertIsNone(cloud.cancel(record, self.store))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
+        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])), \
+                patch.object(cloud, "api", side_effect=[active, {}]):
+            self.assertIsNone(cloud.cancel(record, self.store))
         active.update(status="completed", conclusion="cancelled")
         with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info, active]}])):
             self.assertEqual(cloud.cancel(record, self.store), "duplicate runs terminated")
@@ -285,6 +288,46 @@ class HostedFixture(unittest.TestCase):
             fixture.advance(self.store, self.generation)
             gh.assert_not_called()
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+
+    def test_takeover_serialized_with_dispatch(self):
+        submitted, release, taken = threading.Event(), threading.Event(), threading.Event()
+        def delay(path, payload=None, lock_fd=None):
+            result = self.api(path, payload, lock_fd)
+            if payload:
+                submitted.set()
+                release.wait(3)
+            return result
+        def take():
+            job = self.store.snapshot()["jobs"][0]
+            self.store.act(job["id"], "takeover", job["approval"])
+            taken.set()
+        with patch.object(cloud, "api", delay):
+            worker = threading.Thread(target=fixture.advance, args=(self.store, self.generation))
+            worker.start()
+            self.assertTrue(submitted.wait(2))
+            operator = threading.Thread(target=take)
+            operator.start()
+            self.assertFalse(taken.wait(0.1))
+            release.set()
+            operator.join(3)
+            worker.join(3)
+        self.assertTrue(taken.is_set())
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "held")
+
+    def test_off_retry_precedes_provider_recovery(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        with patch.object(cloud, "cancel", side_effect=cloud.CloudError("outage")):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.stopping = True
+            runner.wake.set()
+            deadline = time.monotonic() + 3
+            while runner.stopping and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(runner.stopping)
+        with patch.object(cloud, "cancel", return_value="cancelled"):
+            runner.close()
 
     def test_unbound_legacy_requires_operator_run_selection(self):
         token = self.store.claim(self.generation)
