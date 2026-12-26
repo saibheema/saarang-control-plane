@@ -64,11 +64,15 @@ def checked_run(record, run, verify_head=True):
             or not isinstance(run.get("status"), str)
             or (run["status"] == "completed" and not isinstance(run.get("conclusion"), str))):
         raise CloudError("Invalid workflow response")
-    refs = (REF,) if verify_head else (REF, "main")
-    if (run["event"] != "workflow_dispatch" or run["head_branch"] not in refs
+    if run["status"] == "completed" and run["conclusion"] not in (
+            "success", "cancelled", "failure", "timed_out", "skipped",
+            "neutral", "action_required", "stale", "startup_failure"):
+        raise CloudError("Unknown workflow conclusion")
+    ref = record.get("ref", REF)
+    if (run["event"] != "workflow_dispatch" or run["head_branch"] != ref
             or run["path"].split("@")[0] != ".github/workflows/fixture.yml"
             or run["display_title"] != "Saarang " + record["request"]
-            or (verify_head and run["head_sha"] != record["head"])):
+            or run["head_sha"] != record["head"]):
         raise CloudError("GitHub run identity mismatch")
     check_run_id(run["id"])
     if record["run"] and run["id"] != record["run"]:
@@ -95,7 +99,7 @@ def download(record):
 def find_run(record, verify_head=True):
     if record["run"]:
         return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
-    branch = f"&branch={REF}" if verify_head else ""
+    branch = "&branch=" + record.get("ref", REF)
     pages = json.loads(gh("api", "--paginate", "--slurp",
                           f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100"))
     if not isinstance(pages, list) or not pages or any(

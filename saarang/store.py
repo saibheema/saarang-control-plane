@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS sent_dispatches (
 CREATE TABLE IF NOT EXISTS dispatch_inputs (
     request TEXT PRIMARY KEY REFERENCES dispatches(request), revision INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dispatch_refs (
+    request TEXT PRIMARY KEY REFERENCES dispatches(request), ref TEXT NOT NULL
+);
 """
 
 class Conflict(ValueError):
@@ -111,6 +114,12 @@ class Store:
             if not db.execute("PRAGMA user_version").fetchone()[0]:
                 db.execute("INSERT OR IGNORE INTO sent_dispatches SELECT request FROM dispatches")
                 db.execute("PRAGMA user_version=1")
+                db.commit()
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                db.execute("""INSERT OR IGNORE INTO dispatch_refs
+                              SELECT request,CASE WHEN head=? THEN ? ELSE 'main' END
+                              FROM dispatches""", (cloud.WORKER_SHA, cloud.REF))
+                db.execute("PRAGMA user_version=2")
                 db.commit()
 
     @contextmanager
@@ -323,6 +332,7 @@ class Store:
             db.execute("INSERT INTO dispatches(request,job,head) VALUES (?,?,?)",
                        (request, row["id"], head))
             db.execute("INSERT INTO dispatch_inputs VALUES (?,?)", (request, row["revision"]))
+            db.execute("INSERT INTO dispatch_refs VALUES (?,?)", (request, cloud.REF))
             event(db, row["id"], "dispatch", {"request": request, "head": head})
             return {"request": request, "head": head, "run": None}
 
@@ -353,8 +363,9 @@ class Store:
 
     def pending_cloud(self):
         with self.transaction() as db:
-            row = db.execute("""SELECT *,request IN (SELECT request FROM sent_dispatches) AS sent
-                                FROM dispatches WHERE conclusion IS NULL""").fetchone()
+            row = db.execute("""SELECT d.*,r.ref,d.request IN (SELECT request FROM sent_dispatches) AS sent
+                                FROM dispatches d JOIN dispatch_refs r ON d.request=r.request
+                                WHERE conclusion IS NULL""").fetchone()
             return dict(row) if row else None
 
     def recoverable_cloud(self, job):

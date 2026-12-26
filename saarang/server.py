@@ -138,7 +138,13 @@ class Runner:
                 if self.store.cloud_enabled:
                     self.reconcile_shutdown(deadline)
         finally:
-            self.owner.close()
+            if self.thread.is_alive():
+                def release():
+                    self.thread.join()
+                    self.owner.close()
+                threading.Thread(target=release, daemon=True).start()
+            else:
+                self.owner.close()
 
     def reconcile_shutdown(self, deadline):
         while time.monotonic() < deadline:

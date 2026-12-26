@@ -3,6 +3,7 @@ import fcntl
 import sys
 import sqlite3
 import subprocess
+import threading
 import time
 import tempfile
 import unittest
@@ -150,13 +151,14 @@ class HostedFixture(unittest.TestCase):
             self.assertEqual(cloud.cancel(record), "success")
             self.assertIn("--paginate", gh.call_args.args)
 
-    def test_cancel_wrong_head_and_preserve_conclusion(self):
+    def test_cancel_wrong_head_rejected(self):
         record = {"run": 123, "head": "b"*40, "request": "abc", "sent": 1}
         self.run_info.update(display_title="Saarang abc", conclusion="cancelled")
         with patch.object(cloud, "api", self.api):
             with self.assertRaises(cloud.CloudError):
                 cloud.find_run(record)
-            self.assertEqual(cloud.cancel(record), "cancelled")
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record)
 
     def test_offline_local_work_after_cloud_job(self):
         self.store.power("off")
@@ -275,14 +277,35 @@ class HostedFixture(unittest.TestCase):
 
     def test_legacy_main_run_reconciles(self):
         token = self.store.claim(self.generation)
+        self.head = "b"*40
         self.store.reserve_cloud(token, "old", self.head)
         self.store.mark_sent(token, "old")
         self.store.link_cloud("old", 123)
-        self.run_info.update(display_title="Saarang old", head_branch="main", conclusion="cancelled")
+        with self.store.transaction() as db:
+            db.execute("DROP TABLE dispatch_refs")
+            db.execute("PRAGMA user_version=1")
+        self.run_info.update(display_title="Saarang old", head_branch="main",
+                             head_sha=self.head, conclusion="cancelled")
         with patch.object(cloud, "api", self.api):
             runner = Runner(self.store.path, cloud_enabled=True)
             runner.close()
         self.assertIsNone(self.store.pending_cloud())
+
+    def test_invalid_terminal_conclusion_stays_pending(self):
+        self.run_info["conclusion"] = ""
+        with patch.object(cloud, "api", self.api):
+            fixture.advance(self.store, self.generation)
+        self.assertIsNotNone(self.store.pending_cloud())
+
+    def test_unrelated_main_run_cannot_clear_tagged_dispatch(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(self.store.pending_cloud(), self.store)
+        self.assertIsNotNone(self.store.pending_cloud())
 
     def test_orphaned_dispatch_cli_retains_worker_lock(self):
         root = self.store.path.parent
@@ -350,3 +373,30 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
             recovery = Runner(self.store.path, cloud_enabled=True)
             recovery.close()
         self.assertIsNone(reopened.pending_cloud())
+
+    def test_shutdown_retains_ownership_while_worker_is_active(self):
+        started, release = threading.Event(), threading.Event()
+        def delay(*args):
+            started.set()
+            release.wait(3)
+            return None
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        with patch.object(cloud, "cancel", side_effect=delay):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.shutdown_timeout = 0.15
+            self.assertTrue(started.wait(2))
+            try:
+                with self.assertRaises(RuntimeError):
+                    runner.close()
+                with self.assertRaises(RuntimeError):
+                    Runner(self.store.path, cloud_enabled=True)
+            finally:
+                release.set()
+                runner.thread.join(3)
+            deadline = time.monotonic() + 1
+            while not runner.owner.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(runner.owner.closed)
+        self.assertIsNotNone(self.store.pending_cloud())
