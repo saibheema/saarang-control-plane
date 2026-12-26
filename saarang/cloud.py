@@ -36,9 +36,10 @@ class IncompletePages(CloudError):
 
 
 class PartialListing(CloudError):
-    def __init__(self, matches):
+    def __init__(self, matches, unresolved=None):
         super().__init__("Incomplete or inconsistent workflow enumeration")
         self.matches = matches
+        self.unresolved = unresolved or []
 
 
 def gh(*args, payload=None, lock_fd=None):
@@ -189,6 +190,7 @@ def matching_runs(record, absence_check=False):
         for page in valid)
     ids = set()
     matches = []
+    unresolved = []
     for entry in entries:
         try:
             identifier = check_run_id(entry["id"])
@@ -202,8 +204,11 @@ def matching_runs(record, absence_check=False):
                 matches.append(checked_run(record, entry))
         except (CloudError, KeyError, TypeError):
             incomplete = True
+            if (isinstance(entry, dict) and entry.get("display_title") == "Saarang " + record["request"]
+                    and type(entry.get("id")) is int and 1 <= entry["id"] < 2**63):
+                unresolved.append(entry["id"])
     if incomplete:
-        raise PartialListing(matches)
+        raise PartialListing(matches, unresolved)
     return matches
 
 
@@ -213,6 +218,8 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
     try:
         matches = matching_runs(record, absence_check)
     except PartialListing as error:
+        if store:
+            store.record_unverified(record["request"], error.unresolved)
         if store and error.matches:
             store.record_duplicates(record["request"], error.matches)
         raise
@@ -300,7 +307,8 @@ def cancel(record, store=None):
                     continue
             return None
         store.observe_attempt(identified)
-        store.bind_legacy_ref(record["request"], identified["head_branch"])
+        if not candidate_error:
+            store.bind_legacy_ref(record["request"], identified["head_branch"])
         record = {**record, "ref": identified["head_branch"]}
     if record["run"] and not store:
         run = find_run(record)
@@ -321,6 +329,9 @@ def cancel(record, store=None):
         try:
             batch = matching_runs({**record, "ref": ref, "run": None})
         except PartialListing as error:
+            if store:
+                store.record_unverified(record["request"], error.unresolved)
+                known.update(error.unresolved)
             if not known and not candidate and not error.matches and not matches:
                 raise
             pending = True
@@ -419,6 +430,7 @@ def confirm_completion(store, record, active):
     try:
         matches = matching_runs({**record, "run": None})
     except PartialListing as error:
+        store.record_unverified(record["request"], error.unresolved)
         if error.matches:
             store.record_duplicates(record["request"], error.matches)
         raise

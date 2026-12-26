@@ -286,10 +286,10 @@ class HostedFixture(unittest.TestCase):
         self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
         invalid = dict(self.run_info, id=456, head_sha="a"*40)
         pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info, invalid]}])
-        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api") as api:
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", side_effect=[{}, invalid]) as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
-            self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
-        self.assertEqual(self.store.pending_cloud()["run"], 123)
+            self.assertTrue(api.call_args_list[0].args[0].endswith("/123/cancel"))
+        self.assertEqual(set(Store(self.store.path).duplicate_ids("abc")), {123, 456})
 
     def test_invalid_attempt_type(self):
         self.run_info.update(display_title="Saarang abc")
@@ -1017,8 +1017,7 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.run_info.update(display_title="Saarang abc", head_branch="main")
         with patch.object(cloud, "gh", return_value=json.dumps([{"total_count": 1, "workflow_runs": [self.run_info]}])):
-            with self.assertRaises(cloud.CloudError):
-                cloud.cancel(self.store.pending_cloud(), self.store)
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
         self.assertIsNotNone(self.store.pending_cloud())
 
     def test_orphaned_dispatch_cli_retains_worker_lock(self):
@@ -1181,6 +1180,7 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         with patch.object(cloud, "api", side_effect=[TimeoutError(), self.run_info, TimeoutError(), {}]) as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
+        self.assertEqual(Store(self.store.path).pending_cloud()["ref"], "legacy")
 
     def test_link_legacy_preserves_candidate_on_other_ref(self):
         token = self.store.claim(self.generation)

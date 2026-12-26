@@ -458,6 +458,12 @@ class Store:
             return [row["run"] for row in db.execute(
                 "SELECT run FROM duplicate_runs WHERE request=?", (request,))]
 
+    def record_unverified(self, request, ids):
+        if ids:
+            with self.transaction() as db:
+                db.executemany("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)",
+                               [(request, run_id) for run_id in ids])
+
     def pending_cloud(self):
         with self.transaction() as db:
             row = db.execute("""SELECT d.*,r.ref,d.request IN (SELECT request FROM sent_dispatches) AS sent
