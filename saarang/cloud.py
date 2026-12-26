@@ -207,6 +207,13 @@ def matching_runs(record, absence_check=False):
             if (isinstance(entry, dict) and entry.get("display_title") == "Saarang " + record["request"]
                     and type(entry.get("id")) is int and 1 <= entry["id"] < 2**63):
                 unresolved.append(entry["id"])
+                # A malformed conclusion does not invalidate an independently verified attempt.
+                if entry.get("status") == "completed":
+                    try:
+                        identity = checked_run(record, {**entry, "status": "unknown", "conclusion": None})
+                    except (CloudError, KeyError, TypeError):
+                        continue
+                    matches.append(identity)
     if incomplete:
         raise PartialListing(matches, unresolved)
     return matches
@@ -285,6 +292,8 @@ def cancel(record, store=None):
     if not record["sent"]:
         return "not dispatched"
     if record.get("ref") == "legacy" and not record["run"]:
+        if store:
+            cancel_verified_legacy_runs(record, store)
         raise CloudError("Use link-legacy to identify the historical run")
     candidate_error = False
     if store and record.get("ref") == "legacy":
@@ -412,6 +421,20 @@ def cancel(record, store=None):
     if pending:
         return None
     return results[0] if len(ids) == 1 else "duplicate runs terminated"
+
+
+def cancel_verified_legacy_runs(record, store):
+    for run_id in store.duplicate_ids(record["request"]):
+        ref = store.observed_ref(run_id)
+        if not ref:
+            continue
+        try:
+            run = find_run({**record, "run": run_id, "ref": ref})
+            store.observe_matches(record["request"], [run])
+            if run["status"] != "completed":
+                request_cancellation(run_id, store)
+        except (CloudError, OSError, KeyError, ValueError, TypeError):
+            continue
 
 
 def same_status(first, second):
