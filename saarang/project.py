@@ -133,7 +133,8 @@ class NotLaunched(PlanningError):
     """The command was never started."""
 
 
-def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=None, include_errors=False):
+def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=None, include_errors=False,
+        observe=None):
     deadline = time.monotonic() + timeout
     try:
         require_active(active)
@@ -167,6 +168,8 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
                             if not chunk:
                                 selector.unregister(item.fileobj)
                             output.extend(chunk)
+                            if observe:
+                                observe(output)
                             if len(output) > 1024 * 1024:
                                 raise PlanningError("Repository operation exceeded the output limit")
             return subprocess.CompletedProcess(command, process.returncode, output.decode("utf-8"), "")
@@ -305,8 +308,11 @@ def plan(ticket, repository, active, lock_fd):
         raise PlanningError("Unable to read repository or validate the model response") from error
 
 
-def create_worker(command, active, lock_fd):
-    created = run(command, active, 10, lock_fd=lock_fd, env=docker_env())
+def create_worker(command, active, lock_fd, record=None):
+    def observe(output):
+        if record and re.fullmatch(rb"[0-9a-f]{64}\s*", output):
+            record(output.strip().decode("ascii"))
+    created = run(command, active, 10, lock_fd=lock_fd, env=docker_env(), observe=observe)
     identifier = created.stdout.strip()
     if created.returncode or not re.fullmatch(r"[0-9a-f]{64}", identifier):
         raise PlanningError("Docker creation unconfirmed")
@@ -345,15 +351,18 @@ def verify(files, plan, active, lock_fd, track=None):
                        "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
                        "--mount", f"type=bind,src={root},dst=/work,readonly", "--workdir", "/work",
                        "--env", "PYTHONDONTWRITEBYTECODE=1", plan["image"], *shlex.split(plan["test_command"])]
+            def record(identifier):
+                if track:
+                    track(name, True, {**reservation, "observed": identifier})
             try:
-                identifier = create_worker(command, active, lock_fd)
+                identifier = create_worker(command, active, lock_fd, record)
             except NotLaunched:
                 if track:
                     track(name, False)
                 raise
             if track:
                 # Preserve a returned ID even if the socket changes before ownership verification.
-                track(name, True, {**reservation, "observed": identifier})
+                record(identifier)
                 if owned_worker(docker, name, reservation) != identifier:
                     raise PlanningError("Cannot confirm Docker creation on the selected daemon")
                 worker = {**reservation, "container": identifier}
@@ -467,7 +476,7 @@ def cleanup(name, target, track=None, confirm_absent=False):
     if not target.get("container"):
         check_daemon(docker, target)
         track(name, True, {**target, "container": identifier})
-    elif target.get("owner"):
+    else:
         current = owned_worker(docker, name, target)
         if current != identifier:
             if current or not worker_absent(prefix, identifier, identity, docker):

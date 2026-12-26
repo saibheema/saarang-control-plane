@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlencode, quote
 
-from .project import suite_digest
+from .project import read_json, suite_digest
 
 
 class PublicationError(RuntimeError):
@@ -44,8 +44,8 @@ def api(token, path, body=None):
     try:
         result = subprocess.run(command, input=json.dumps([token, path, body]).encode(), pass_fds=(reader,),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True)
-        return json.loads(result.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return read_json(result.stdout)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise PublicationError("GitHub request unconfirmed. Reconcile before retrying.") from error
     finally:
         os.close(reader)
@@ -240,6 +240,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             if not re.fullmatch("[0-9a-f]{40}", head):
                 raise PublicationError("Invalid commit response")
             verify_commit(request, base, head, plan["commit"], changes)
+            if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
+                raise PublicationError("Base branch changed before branch creation")
             checkpoint(head, False)
             ref = request(f"{base}/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
             if ref["object"]["sha"] != head:

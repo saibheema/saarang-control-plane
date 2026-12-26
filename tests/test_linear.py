@@ -33,7 +33,9 @@ class Intake(unittest.TestCase):
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
                         SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
                 patch.object(linear, "graphql", side_effect=[mapping, created]) as call:
-            ticket = linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
+            def authorize():
+                return uid, node["title"], node["description"]
+            ticket = linear.create_issue(team, authorize)
             self.assertEqual(ticket.id, uid)
             self.assertIn("Saarang Linear Writer", self.keychain.call_args.args[0])
             self.assertEqual(call.call_args.args[0], linear.CREATE_QUERY)
@@ -44,18 +46,18 @@ class Intake(unittest.TestCase):
             state["type"] = "started"
             call.side_effect = [mapping]
             with self.assertRaises(linear.IntakeError):
-                linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
+                linear.create_issue(team, authorize)
             self.assertEqual(call.call_count, 1)
             state["type"] = "unstarted"
             label["team"] = False
             call.side_effect = [mapping]
             with self.assertRaises(linear.PreflightError):
-                linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
+                linear.create_issue(team, authorize)
             label["team"] = None
             node["state"] = {"type": "unstarted", "id": uid}
             call.side_effect = [mapping, created]
             with self.assertRaises(linear.IntakeError) as failure:
-                linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
+                linear.create_issue(team, authorize)
             self.assertNotIsInstance(failure.exception, linear.PreflightError)
 
     def setUp(self):

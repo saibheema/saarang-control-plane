@@ -190,7 +190,7 @@ class Store:
 
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=project.docker_timeout(5))
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
@@ -992,7 +992,12 @@ class Store:
                 branch, sha, _ = project.context(source["repository"], [], active)
                 plan = json.loads(row["plan"])
                 if branch == plan["branch"] and sha == plan["commit"]:
-                    raise Conflict("The issue or base branch must have changed before retiring this attempt")
+                    try:
+                        project.check_settings(plan)
+                    except project.PlanningError:
+                        pass
+                    else:
+                        raise Conflict("The issue, base or verification settings must change before retirement")
         with self.dispatch_lock, self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)

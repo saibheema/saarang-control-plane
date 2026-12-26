@@ -283,6 +283,13 @@ class RepositoryWorkflow(unittest.TestCase):
             self.assertNotIn("container", records[-1][2])
             cleanup.assert_called_once()
 
+    def test_cancel_after_stdout_preserves_observed_container_id(self):
+        observed = []
+        command = [sys.executable, "-c", "import time;print('c'*64,flush=True);time.sleep(5)"]
+        with self.assertRaisesRegex(project.PlanningError, "revoked"):
+            self.create_worker(command, lambda: not observed, None, observed.append)
+        self.assertEqual(observed, ["c"*64])
+
     def test_returned_id_cannot_be_cleared_when_daemon_changes(self):
         plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
                 "expected_checks": ["labels"], "case_digest": self.case_digest}

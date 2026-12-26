@@ -282,6 +282,23 @@ class Draft(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["pass_fds"], (int(run.call_args.args[0][-1]),))
             self.assertNotIn("test-key", str(run.call_args.args))
 
+    def test_base_moves_during_commit_prevents_branch_creation(self):
+        def moving_base(token, path, body=None):
+            if path.endswith("/commits/main") and self.writes:
+                return {"sha": "9"*40}
+            return self.provider(token, path, body)
+        with patch.object(publish, "api", moving_base):
+            result = self.run_draft()
+        self.assertEqual(result["state"], "publication_pending")
+        self.assertFalse(result["branch_sent"])
+        self.assertIsNone(self.ref)
+
+    def test_duplicate_provider_fields_are_rejected(self):
+        data = subprocess.CompletedProcess([], 0, b'{"id":1,"id":2}')
+        with patch("subprocess.run", return_value=data):
+            with self.assertRaises(publish.PublicationError):
+                github_api("test-key", "app")
+
     def test_wrong_tree_blocks_branch_creation(self):
         def wrong_tree(token, path, body=None):
             result = self.provider(token, path, body)
