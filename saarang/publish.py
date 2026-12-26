@@ -39,13 +39,17 @@ def installation_token():
 
 def api(token, path, body=None):
     # A socket timeout cannot bound a slow stream. The parent owns the full deadline.
-    command = [sys.executable, "-I", str(Path(__file__).with_name("github_http.py"))]
+    reader, writer = os.pipe()
+    command = [sys.executable, "-I", str(Path(__file__).with_name("github_http.py")), str(reader)]
     try:
-        result = subprocess.run(command, input=json.dumps([token, path, body]).encode(),
+        result = subprocess.run(command, input=json.dumps([token, path, body]).encode(), pass_fds=(reader,),
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True)
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise PublicationError("GitHub request unconfirmed. Reconcile before retrying.") from error
+    finally:
+        os.close(reader)
+        os.close(writer)
 
 
 def verify_installation(request, repository):
@@ -64,9 +68,13 @@ def lookup(request, repository, branch):
     query = urlencode({"state": "all", "head": owner + ":" + branch})
     pulls = request(f"{base}/pulls?{query}")
     refs = request(f"{base}/git/matching-refs/heads/{branch}")
+    if not isinstance(pulls, list) or not isinstance(refs, list):
+        raise PublicationError("Incomplete GitHub lookup")
     matches = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
     if len(pulls) > 1 or len(matches) > 1:
         raise PublicationError("Multiple matching GitHub objects. Check GitHub.")
+    if pulls and not matches:
+        raise PublicationError("A draft exists without a matching branch")
     return (pulls[0] if pulls else None, matches[0]["object"]["sha"] if matches else None)
 
 
@@ -219,7 +227,7 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             or pull["base"]["sha"] != plan["commit"]
             or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
             or pull["state"] != "open" or pull["draft"] is not True
-            or not re.fullmatch(r"https://github.com/" + re.escape(repository) + r"/pull/[1-9][0-9]*",
+            or not re.fullmatch(r"https://github\.com/" + re.escape(repository) + r"/pull/[1-9][0-9]*",
                                 pull["html_url"], re.IGNORECASE)):
         raise PublicationError("GitHub returned an unexpected draft or branch head")
     return pull["html_url"]

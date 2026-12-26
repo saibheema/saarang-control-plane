@@ -22,6 +22,31 @@ def page(nodes, cursor=None):
 
 
 class Intake(unittest.TestCase):
+    def test_create_checks_mapping_and_uses_separate_writer_key(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        state = {"id": team, "type": "unstarted", "team": {"id": team}}
+        label = {"id": uid, "name": "saarang", "team": None}
+        mapping = {"data": {"workflowState": state, "issueLabel": label}}
+        node = issue(team={"id": team}, id=uid, description="Check names")
+        created = {"data": {"issueCreate": {"success": True, "issue": node}}}
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
+                patch.object(linear, "graphql", side_effect=[mapping, created]) as call:
+            ticket = linear.create_issue(team, uid, node["title"], node["description"])
+            self.assertEqual(ticket.id, uid)
+            self.assertIn("Saarang Linear Writer", self.keychain.call_args.args[0])
+            self.assertEqual(call.call_args.args[0], linear.CREATE_QUERY)
+            self.assertEqual(call.call_args.args[1]["input"], {
+                "id": uid, "teamId": team, "title": node["title"], "description": node["description"],
+                "stateId": team, "labelIds": [uid]})
+            call.reset_mock()
+            state["type"] = "started"
+            call.side_effect = [mapping]
+            with self.assertRaises(linear.IntakeError):
+                linear.create_issue(team, uid, node["title"], node["description"])
+            self.assertEqual(call.call_count, 1)
+
     def setUp(self):
         keychain = patch("subprocess.check_output", return_value="test-key\n")
         self.keychain = keychain.start()

@@ -322,14 +322,14 @@ def verify(files, plan, active, lock_fd, track=None):
                 track(name, True, target)
             identifier = create_worker(command, active, lock_fd)
             if track:
-                target = {**target, "container": identifier}
-                track(name, True, target)
+                worker = {**target, "container": identifier}
+                track(name, True, worker)
             try:
                 result = run([*prefix, "start", "--attach", "--interactive", identifier],
                              active, 30, lock_fd=lock_fd, payload=json.dumps(case["input"]), env=docker_env())
             finally:
                 if track:
-                    cleanup(name, target)
+                    cleanup(name, worker)
                     track(name, False)
                 else:
                     subprocess.run([*prefix, "rm", "-f", identifier], capture_output=True, timeout=5)
@@ -340,10 +340,21 @@ def verify(files, plan, active, lock_fd, track=None):
             except (ValueError, RecursionError) as error:
                 raise PlanningError(f"Case {label} must return one JSON value") from error
             expected = observation(json.dumps(case["expected"]))
-            checks[label] = type(actual) is type(expected) and actual == expected
+            checks[label] = same_value(actual, expected)
     if case_digest(cases()) != plan["case_digest"]:
         raise PlanningError("Acceptance cases changed during verification")
     return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
+
+
+def same_value(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(actual, dict):
+        return actual.keys() == expected.keys() and all(same_value(value, expected[key])
+                                                        for key, value in actual.items())
+    if isinstance(actual, list):
+        return len(actual) == len(expected) and all(same_value(a, b) for a, b in zip(actual, expected))
+    return actual == expected
 
 
 def docker_env():
@@ -382,6 +393,11 @@ def cleanup(name, target):
     if not re.fullmatch(r"[0-9a-f]{64}", identifier):
         raise PlanningError("Docker creation unconfirmed")
     removed = subprocess.run([*prefix, "rm", "-f", identifier], capture_output=True, timeout=5, env=docker_env())
+    if removed.returncode and target.get("container"):
+        listing = subprocess.run([*prefix, "ps", "-a", "--no-trunc", "--filter", f"id={identifier}",
+                                  "--format", "{{.ID}}"], capture_output=True, timeout=5, env=docker_env())
+        if not listing.returncode and not listing.stdout.strip() and docker_target(docker, target["host"]) == identity:
+            return
     if removed.returncode or docker_target(docker, target["host"]) != identity:
         raise PlanningError("Docker worker stop unconfirmed")
 

@@ -60,6 +60,42 @@ class Desktop(unittest.TestCase):
                 self.request(path, None if path == "/snapshot" else {}, Authorization="Bearer bad")
             self.assertEqual(failure.exception.code, 403)
 
+    def test_create_issue_recovers_lost_response_once_after_restart(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        data = {"id": uid, "title": "Fix names", "description": "Trim whitespace"}
+        ticket = linear.Ticket(team, uid, "TEST-2", data["title"], data["description"],
+                               "https://linear.app/test/issue/TEST-2", "2026-12-01T12:00:00Z")
+        store = self.server.runner.store
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="0"), \
+                patch.object(linear, "write_issue", side_effect=linear.IntakeError("Response lost")) as write, \
+                patch.object(linear, "read_current", return_value=replace(ticket, title="Other")) as read:
+            with self.assertRaises(HTTPError):
+                self.request("/linear/create", data)
+            write.assert_not_called()
+            with patch.dict("os.environ", SAARANG_LINEAR_WRITE="1"):
+                with self.assertRaises(HTTPError):
+                    self.request("/linear/create", data, Authorization="Bearer bad")
+                with self.assertRaises(HTTPError) as lost:
+                    self.request("/linear/create", data)
+                self.assertEqual(lost.exception.code, 502)
+                self.assertEqual(store.snapshot()["pending_creations"], [uid])
+                with self.assertRaises(HTTPError):
+                    self.request("/linear/create", {**data, "title": "Other"})
+                with self.assertRaises(HTTPError):
+                    self.request("/linear/recover", {"id": uid})
+                self.assertFalse(store.snapshot()["jobs"])
+                read.return_value = ticket
+                reopened = type(store)(store.path)
+                job = reopened.recover_creation(uid)
+                self.assertEqual(self.request("/linear/create", data)["job"], job)
+                result = self.request("/linear/recover", {"id": uid})["snapshot"]
+                self.assertEqual(result["mode"], "off")
+                self.assertEqual(result["pending_creations"], [])
+                self.assertEqual([item["state"] for item in result["jobs"]], ["queued"])
+                write.assert_called_once_with(team, uid, data["title"], data["description"])
+
     def test_linear_preview_is_private_and_does_not_enqueue(self):
         ticket = linear.Ticket("11111111-1111-4111-8111-111111111111", "id", "TEST-1", "Fix labels", "Description",
                                "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")

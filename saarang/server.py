@@ -224,6 +224,7 @@ class Runner:
         data = self.store.snapshot()
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
+        data["linear_writer"] = bool(linear.writer_mapping())
         data["repository"] = linear.configured_repository()
         data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
@@ -314,6 +315,16 @@ class Handler(BaseHTTPRequestHandler):
                 tickets = linear.preview(team)
                 return self.reply({"tickets": [{**vars(ticket), "fingerprint": ticket.fingerprint()}
                                                for ticket in tickets]})
+            if self.path in ("/linear/create", "/linear/recover"):
+                runner = self.server.runner
+                if runner.closed.is_set():
+                    raise Conflict("Runner is shutting down")
+                if self.path == "/linear/create":
+                    job_id = runner.store.create_linear(payload["id"], payload["title"], payload["description"])
+                else:
+                    job_id = runner.store.recover_creation(payload["id"])
+                runner.wake.set()
+                return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/linear/import":
                 repository = linear.configured_repository()
                 if not repository or payload.get("repository") != repository:

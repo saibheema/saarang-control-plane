@@ -21,12 +21,19 @@ response = {"data": {"team": {"id": "11111111-1111-4111-8111-111111111111", "iss
     "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
 def fetch(team, after, key, timeout, issue_id):
     return {"data": {"issue": issue}} if issue_id else response
-with patch.object(linear, "fetch", fetch), patch.object(linear, "api_key", return_value="test-key"), \
+def create(team, uid, title, description):
+    return linear.parse_ticket(dict(issue, id=uid, identifier="TEST-2", title=title, description=description,
+                                    url="https://linear.app/test/issue/TEST-2"), team)
+with patch.object(linear, "write_issue", create), patch.object(linear, "fetch", fetch), \
+        patch.object(linear, "api_key", return_value="test-key"), \
         patch.object(linear, "run_preview", linear.read_issues):
     server.serve(Path(sys.argv[1]))
 `;
   const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],
                        {env: {...process.env, SAARANG_REPOSITORY: "owner/project",
+                              SAARANG_LINEAR_WRITE: "1",
+                              LINEAR_STATE_ID: "22222222-2222-4222-8222-222222222222",
+                              LINEAR_LABEL_ID: "33333333-3333-4333-8333-333333333333",
                               LINEAR_TEAM_ID: "11111111-1111-4111-8111-111111111111"}});
   let browser;
   try {
@@ -111,6 +118,13 @@ with patch.object(linear, "fetch", fetch), patch.object(linear, "api_key", retur
     await page.reload();
     await click("Jobs");
     await page.getByText("TEST-1", {exact: true}).waitFor();
+    await click("Linear");
+    await page.getByText("New Linear issue").click();
+    await page.getByLabel("Issue title").fill("Fix names");
+    await page.getByLabel("Acceptance criteria").fill("Trim whitespace");
+    await click("Create Linear issue");
+    await page.getByText("TEST-2 · owner/project").waitFor();
+    await page.getByText("Runner · off").waitFor();
     assert.deepEqual(errors, []);
     console.log("Desktop workflow passed");
   } finally {

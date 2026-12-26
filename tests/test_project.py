@@ -255,6 +255,25 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaises(project.PlanningError):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0)
 
+    def test_nested_json_types_and_worker_identity_per_case(self):
+        self.assertFalse(project.same_value({"a": [True]}, {"a": [1]}))
+        self.assertFalse(project.same_value([1], [1.0]))
+        self.assertTrue(project.same_value({"a": [True]}, {"a": [True]}))
+        examples = {**self.cases, "second": self.cases["labels"]}
+        self.case_file.write_text(json.dumps(examples))
+        plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
+                "expected_checks": list(examples), "case_digest": project.case_digest(examples)}
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "create_worker", side_effect=["b"*64, project.PlanningError("Lost")]), \
+                patch.object(project, "cleanup") as cleanup, \
+                patch.object(project, "run", return_value=subprocess.CompletedProcess([], 0, '"qa"', "")):
+            records = []
+            with self.assertRaisesRegex(project.PlanningError, "Lost"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0, lambda *args: records.append(args))
+            self.assertEqual(records[1][2]["container"], "b"*64)
+            self.assertEqual(records[-1][2], self.target)
+            cleanup.assert_called_once()
+
     def test_reject_symlink_target_before_reading_contents(self):
         self.responses[2]["tree"][0]["mode"] = "120000"
         with patch.object(project, "github", side_effect=self.responses) as github:

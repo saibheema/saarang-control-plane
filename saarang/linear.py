@@ -1,4 +1,4 @@
-"""Read-only intake for a single configured Linear team."""
+"""Linear intake and opt-in issue creation for a single configured team."""
 import http.client
 import json
 import os
@@ -40,6 +40,17 @@ query SaarangIssue($id: String!) {
   issue(id: $id) { """ + FIELDS + """ }
 }
 """
+MAPPING_QUERY = """
+query SaarangMapping($state: String!, $label: String!) {
+  workflowState(id: $state) { id type team { id } }
+  issueLabel(id: $label) { id name team { id } }
+}
+"""
+CREATE_QUERY = """
+mutation SaarangCreate($input: IssueCreateInput!) {
+  issueCreate(input: $input) { success issue { """ + FIELDS + """ } }
+}
+"""
 
 
 class IntakeError(RuntimeError):
@@ -65,13 +76,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise IntakeError("Unexpected redirect from Linear")
 
 
-def api_key():
+def api_key(writer=False):
+    service = "Saarang Linear Writer" if writer else "Saarang Linear"
     try:
         key = subprocess.check_output(
-            ["/usr/bin/security", "find-generic-password", "-s", "Saarang Linear", "-a", "api", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", service, "-a", "api", "-w"],
             timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
     except (OSError, UnicodeError, subprocess.SubprocessError) as error:
-        raise IntakeError("Add a read-only Linear key to macOS Keychain as Saarang Linear") from error
+        raise IntakeError("Add the Linear API key to macOS Keychain as " + service) from error
     if not key or len(key) > 1024 or not key.isascii() or not key.isprintable():
         raise IntakeError("Invalid Linear API key")
     return key
@@ -79,7 +91,11 @@ def api_key():
 
 def fetch(team, after, key, timeout, issue_id=None):
     variables = {"id": issue_id} if issue_id else {"team": team, "after": after}
-    payload = json.dumps({"query": ISSUE_QUERY if issue_id else QUERY, "variables": variables})
+    return graphql(ISSUE_QUERY if issue_id else QUERY, variables, key, timeout)
+
+
+def graphql(query, variables, key, timeout):
+    payload = json.dumps({"query": query, "variables": variables})
     request = urllib.request.Request("https://api.linear.app/graphql", data=payload.encode(),
                                      headers={"Authorization": key, "Content-Type": "application/json"})
     try:
@@ -242,6 +258,62 @@ def configured_repository():
     return None
 
 
+def writer_mapping():
+    if os.environ.get("SAARANG_LINEAR_WRITE") != "1" or not configured_team() or not configured_repository():
+        return None
+    try:
+        return {"state": str(UUID(os.environ.get("LINEAR_STATE_ID", ""))),
+                "label": str(UUID(os.environ.get("LINEAR_LABEL_ID", "")))}
+    except ValueError:
+        return None
+
+
+def create_issue(team, issue_id, title, description):
+    mapping = writer_mapping()
+    if not mapping or team != configured_team():
+        raise IntakeError("Configure the Linear team, label and unstarted state")
+    key = api_key(writer=True)
+    try:
+        result = graphql(MAPPING_QUERY, mapping, key, 5)
+        state, label = result["data"]["workflowState"], result["data"]["issueLabel"]
+        if (result.get("errors") or state["id"] != mapping["state"] or state["team"]["id"] != team
+                or state["type"] != "unstarted" or label["id"] != mapping["label"]
+                or label["name"] != "saarang" or (label["team"] and label["team"]["id"] != team)):
+            raise IntakeError("Check the configured Linear label and unstarted state")
+        fields = {"teamId": team, "id": issue_id, "title": title, "description": description,
+                  "stateId": mapping["state"], "labelIds": [mapping["label"]]}
+        result = graphql(CREATE_QUERY, {"input": fields}, key, 8)
+        created = result["data"]["issueCreate"]
+        if result.get("errors") or created["success"] is not True:
+            raise IntakeError("Issue creation unconfirmed")
+        ticket = parse_ticket(created["issue"], team)
+        if not ticket or ticket.id != issue_id or ticket.title != title or ticket.description != description:
+            raise IntakeError("Check the newly created issue in Linear")
+        if any(value and key in value for value in vars(ticket).values()):
+            raise IntakeError("Linear returned sensitive credential data")
+        return ticket
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        raise IntakeError("Issue creation unconfirmed") from error
+
+
+def write_issue(team, issue_id, title, description):
+    """Use the same isolated process and host lifetime pipe as issue reads."""
+    reader, writer = os.pipe()
+    try:
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), "--create"]
+        result = subprocess.run(command, input=json.dumps([issue_id, title, description]).encode(),
+                                pass_fds=(reader,), capture_output=True, timeout=19, check=True)
+        payload = json.loads(result.stdout)
+        if "error" in payload:
+            raise IntakeError(payload["error"])
+        return Ticket(**payload["ticket"])
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        raise IntakeError("Creation unconfirmed. Check the issue before retrying.") from error
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
 def read_current(issue_id, active=None):
     team = configured_team()
     if not team or not isinstance(issue_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", issue_id):
@@ -259,6 +331,9 @@ def watch_host(descriptor):
 if __name__ == "__main__":
     threading.Thread(target=watch_host, args=(int(sys.argv[2]),), daemon=True).start()
     try:
-        print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1], *sys.argv[3:])]}))
+        if sys.argv[3:] == ["--create"]:
+            print(json.dumps({"ticket": vars(create_issue(sys.argv[1], *json.load(sys.stdin)))}))
+        else:
+            print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1], *sys.argv[3:])]}))
     except IntakeError as error:
         print(json.dumps({"error": str(error)}))

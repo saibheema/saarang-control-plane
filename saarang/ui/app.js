@@ -287,7 +287,12 @@ function detail() {
 }
 
 function linearPreview() {
-  if (view.firstElementChild?.dataset.linear === String(data.linear_configured)) return;
+  const pendingIds = JSON.stringify(data.pending_creations || []);
+  if (view.firstElementChild?.dataset.linear === String(data.linear_configured)) {
+    const pending = view.querySelector("[data-pending]");
+    if (pending && pending.dataset.pending !== pendingIds) pending.replaceWith(pendingIssues());
+    return;
+  }
   const panel = group("panel", element("h2", "Linear issues"));
   panel.dataset.linear = String(data.linear_configured);
   view.replaceChildren(panel);
@@ -353,6 +358,65 @@ function linearPreview() {
   panel.append(element("p", "Unstarted issues labeled saarang"),
                element("p", repository || "Set SAARANG_REPOSITORY to owner/repository to enable import."),
                refresh, results);
+  function pendingIssues() {
+    const list = group("timeline");
+    list.dataset.pending = pendingIds;
+    list.hidden = !data.pending_creations?.length;
+    for (const id of data.pending_creations || []) {
+      const notice = element("p");
+      const retry = button("Check issue " + id, async () => {
+        const epoch = stopEpoch;
+        retry.disabled = true;
+        try {
+          const result = await linearRequest("/linear/recover", {id});
+          if (epoch === stopEpoch && view.contains(retry)) {
+            data = result.snapshot;
+            openJob(result.job);
+          }
+        } catch (failure) {
+          notice.textContent = failure.message;
+        } finally {
+          retry.disabled = false;
+        }
+      });
+      list.append(retry, notice);
+    }
+    return list;
+  }
+  panel.prepend(pendingIssues());
+  if (data.linear_writer) {
+    const form = element("details");
+    const title = element("input");
+    title.setAttribute("aria-label", "Issue title");
+    title.placeholder = "Issue title";
+    title.maxLength = 250;
+    const description = element("textarea");
+    description.setAttribute("aria-label", "Acceptance criteria");
+    description.placeholder = "Describe the change and acceptance criteria";
+    const id = crypto.randomUUID();
+    const status = element("p");
+    const create = button("Create Linear issue", async () => {
+      if (!title.value.trim() || !description.value.trim()) {
+        status.textContent = "Enter a title and acceptance criteria.";
+        return;
+      }
+      create.disabled = true;
+      const epoch = stopEpoch;
+      try {
+        const result = await linearRequest("/linear/create", {id, title: title.value, description: description.value});
+        if (epoch === stopEpoch && view.contains(form)) {
+          data = result.snapshot;
+          openJob(result.job);
+        }
+      } catch (failure) {
+        status.textContent = failure.message;
+      } finally {
+        create.disabled = false;
+      }
+    }, "primary");
+    form.append(element("summary", "New Linear issue"), title, description, create, status);
+    panel.prepend(form);
+  }
 }
 
 function render() {

@@ -1,6 +1,8 @@
 """Single bounded GitHub API exchange. Credentials arrive only on stdin."""
 import json
+import os
 import sys
+import threading
 import urllib.request
 
 
@@ -22,7 +24,13 @@ def exchange(token, path, body):
     return data
 
 
+def watch_host(descriptor):
+    os.read(descriptor, 1)
+    os._exit(1)
+
+
 if __name__ == "__main__":
+    threading.Thread(target=watch_host, args=(int(sys.argv[1]),), daemon=True).start()
     try:
         sys.stdout.buffer.write(exchange(*json.load(sys.stdin)))
     except (OSError, ValueError):

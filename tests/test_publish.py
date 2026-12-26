@@ -152,6 +152,22 @@ class Draft(unittest.TestCase):
                     self.assertEqual(self.run_draft("continue_draft")["state"], "draft")
                 self.assertEqual(self.writes.count("repos/owner/project/pulls"), 1)
 
+    def test_incomplete_lookup_is_not_evidence_of_absence(self):
+        for responses in (({}, []), ([], {}), ([{"id": 1}], [])):
+            items = iter(responses)
+            with self.assertRaises(publish.PublicationError):
+                publish.lookup(lambda path: next(items), self.repository, "saarang/branch")
+
+    def test_recovery_rejects_changed_branch(self):
+        self.response_lost = True
+        result = self.run_draft()
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET branch='saarang/other'")
+        with patch.object(publish, "confirm_absence") as check:
+            with self.assertRaisesRegex(Conflict, "branch"):
+                self.store.act(self.job, "confirm_missing", result["approval"])
+            check.assert_not_called()
+
     def test_cannot_confirm_absence_when_draft_exists(self):
         self.response_lost = True
         result = self.run_draft()
@@ -171,6 +187,7 @@ class Draft(unittest.TestCase):
             with self.assertRaises(publish.PublicationError):
                 github_api("test-key", "repos/owner/project/pulls", {"draft": True})
             self.assertEqual(run.call_args.kwargs["timeout"], 6)
+            self.assertEqual(run.call_args.kwargs["pass_fds"], (int(run.call_args.args[0][-1]),))
             self.assertNotIn("test-key", str(run.call_args.args))
 
     def test_wrong_tree_blocks_branch_creation(self):

@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS linear_inputs (
     repository TEXT NOT NULL, ticket TEXT NOT NULL,
     PRIMARY KEY(job, revision)
 );
+CREATE TABLE IF NOT EXISTS linear_creations (
+    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, repository TEXT NOT NULL, job INTEGER REFERENCES jobs(id)
+);
 CREATE TABLE IF NOT EXISTS dispatches (
     request TEXT PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
     head TEXT NOT NULL, run INTEGER UNIQUE, conclusion TEXT
@@ -188,6 +191,49 @@ class Store:
     def file(self, task, ticket=None, revision=1, delivery=None, source="demo", executor="local"):
         with self.dispatch_lock:
             return self._file(task, ticket, revision, delivery, source, executor)
+
+    def create_linear(self, issue_id, title, description):
+        """A stable UUID survives a lost create response, even across a desktop restart."""
+        team, repository = linear.configured_team(), linear.configured_repository()
+        if not linear.writer_mapping():
+            raise Conflict("Enable Linear issue creation for the configured team")
+        if not isinstance(issue_id, str) or str(uuid.UUID(issue_id, version=4)) != issue_id:
+            raise ValueError("Use a valid issue creation ID")
+        if not isinstance(title, str) or not isinstance(description, str):
+            raise ValueError("Enter a title and acceptance criteria")
+        title, description = title.strip(), description.strip()
+        if not title or len(title) > 250 or not description or len(title) + len(description) + 2 > 4000:
+            raise ValueError("Enter a title and acceptance criteria within 4,000 characters")
+        fingerprint = digest([team, repository, title, description])
+        with self.transaction() as db:
+            existing = db.execute("SELECT * FROM linear_creations WHERE id=?", (issue_id,)).fetchone()
+            if existing:
+                if existing["fingerprint"] != fingerprint:
+                    raise Conflict("This issue creation ID refers to a different request")
+                if existing["job"]:
+                    return existing["job"]
+            else:
+                db.execute("INSERT INTO linear_creations VALUES (?,?,?,NULL)", (issue_id, fingerprint, repository))
+        ticket = linear.read_current(issue_id) if existing else linear.write_issue(team, issue_id, title, description)
+        return self.finish_creation(issue_id, ticket, repository, fingerprint)
+
+    def recover_creation(self, issue_id):
+        with self.transaction() as db:
+            item = db.execute("SELECT * FROM linear_creations WHERE id=?", (issue_id,)).fetchone()
+            if not item or item["repository"] != linear.configured_repository():
+                raise Conflict("Check the original repository mapping")
+            if item["job"]:
+                return item["job"]
+        return self.finish_creation(issue_id, linear.read_current(issue_id), item["repository"], item["fingerprint"])
+
+    def finish_creation(self, issue_id, ticket, repository, fingerprint):
+        if (not ticket or ticket.id != issue_id or
+                digest([ticket.team, repository, ticket.title, ticket.description]) != fingerprint):
+            raise Conflict("Creation is unconfirmed. Check the issue in Linear.")
+        job = self.import_linear(ticket, repository)
+        with self.transaction() as db:
+            db.execute("UPDATE linear_creations SET job=? WHERE id=?", (job, issue_id))
+        return job
 
     def import_linear(self, ticket, repository):
         """Bind a provider revision and queue transition in the same transaction."""
@@ -675,6 +721,17 @@ class Store:
                        (request,))
             event(db, row["job"], "operator confirmed absent", {"request": request})
 
+    def draft_intent(self, db, row, plan, evidence):
+        record = db.execute("SELECT * FROM draft_intents WHERE job=?", (row["id"],)).fetchone()
+        if not record:
+            raise Conflict("Missing publication intent")
+        intent = dict(record)
+        if intent["revision"] != row["revision"] or intent["digest"] != digest([plan, evidence]):
+            raise Conflict("The publication no longer matches the approved candidate")
+        if intent["branch"] != "saarang/" + digest([row["ticket"], row["revision"], intent["digest"]])[:24]:
+            raise Conflict("The publication branch differs from the approved intent")
+        return intent
+
     def _publish(self, row, ticket, repository, active):
         if not publish.enabled():
             raise Conflict("Enable GitHub App publication before reconciling")
@@ -682,9 +739,7 @@ class Store:
         evidence = json.loads(row["evidence"])
         publish.validate(plan, evidence, repository)
         with self.transaction() as db:
-            intent = dict(db.execute("SELECT * FROM draft_intents WHERE job=?", (row["id"],)).fetchone())
-        if intent["revision"] != row["revision"] or intent["digest"] != digest([plan, evidence]):
-            raise Conflict("The publication no longer matches the approved candidate")
+            intent = self.draft_intent(db, row, plan, evidence)
 
         def checkpoint(head, pr_sent):
             if not active():
@@ -858,7 +913,7 @@ class Store:
             if row["state"] != "publication_pending" or approval(row, machine["generation"]) != expected:
                 raise Conflict("Refresh the pending publication")
             source = self.linear_input(db, row)
-            intent = dict(db.execute("SELECT * FROM draft_intents WHERE job=?", (job_id,)).fetchone())
+            intent = self.draft_intent(db, row, json.loads(row["plan"]), json.loads(row["evidence"]))
             if not source or source["repository"] != linear.configured_repository() or not publish.enabled():
                 raise Conflict("Restore the original publication configuration")
             if not intent["head"]:
@@ -998,6 +1053,8 @@ class Store:
     def snapshot(self):
         with self.transaction() as db:
             machine = self._machine(db)
+            pending_creations = [row["id"] for row in db.execute(
+                "SELECT id FROM linear_creations WHERE job IS NULL")]
             jobs = []
             for row in db.execute("SELECT * FROM jobs ORDER BY id DESC"):
                 job = {key: row[key] for key in ("id", "ticket", "task", "state",
@@ -1029,4 +1086,5 @@ class Store:
             for item in events:
                 item["detail"] = json.loads(item["detail"])
             return {"mode": machine["mode"], "generation": machine["generation"],
-                    "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events}
+                    "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events,
+                    "pending_creations": pending_creations}
