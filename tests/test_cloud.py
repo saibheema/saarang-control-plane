@@ -180,6 +180,27 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", return_value={}):
             self.assertIsNone(cloud.cancel(record, self.store))
 
+    def test_identical_repeated_entries_do_not_confirm_stop(self):
+        self.run_info.update(display_title="Saarang abc")
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info]}]*2)
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(record, self.store))
+            with self.assertRaises(cloud.PartialListing):
+                cloud.matching_runs({**record, "run": None})
+
+    def test_invalid_match_does_not_hide_active_run(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        invalid = dict(self.run_info, id=456, head_sha="a"*40)
+        pages = json.dumps([{"workflow_runs": [self.run_info, invalid]}])
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api") as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
+        self.assertEqual(self.store.pending_cloud()["run"], 123)
+
     def test_invalid_attempt_type(self):
         self.run_info.update(display_title="Saarang abc")
         record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}

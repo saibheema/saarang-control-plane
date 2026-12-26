@@ -29,6 +29,12 @@ class IdentityMismatch(CloudError):
     pass
 
 
+class PartialListing(CloudError):
+    def __init__(self, matches):
+        super().__init__("Incomplete or inconsistent workflow enumeration")
+        self.matches = matches
+
+
 def gh(*args, payload=None, lock_fd=None):
     binary = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
     if not binary:
@@ -115,11 +121,23 @@ def matching_runs(record, absence_check=False):
             not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list)
             for page in pages):
         raise CloudError("Invalid workflow list")
-    if any("total_count" in page and page["total_count"] != sum(len(p["workflow_runs"]) for p in pages)
-           for page in pages):
-        raise CloudError("Incomplete workflow enumeration")
-    return [checked_run(record, run) for page in pages for run in page["workflow_runs"]
-            if run["display_title"] == "Saarang " + record["request"]]
+    entries = [run for page in pages for run in page["workflow_runs"]]
+    incomplete = any("total_count" in page and page["total_count"] != len(entries) for page in pages)
+    ids = set()
+    matches = []
+    for entry in entries:
+        try:
+            identifier = check_run_id(entry["id"])
+            if identifier in ids:
+                incomplete = True
+            ids.add(identifier)
+            if entry["display_title"] == "Saarang " + record["request"]:
+                matches.append(checked_run(record, entry))
+        except (CloudError, KeyError, TypeError):
+            incomplete = True
+    if incomplete:
+        raise PartialListing(matches)
+    return matches
 
 
 def find_run(record, verify_head=True, absence_check=False, store=None):
@@ -183,6 +201,11 @@ def cancel(record, store=None):
     pending = False
     try:
         matches = matching_runs({**record, "run": None})
+    except PartialListing as error:
+        if not known and not error.matches:
+            raise
+        pending = True
+        matches = error.matches
     except (CloudError, OSError, ValueError, TypeError, KeyError):
         if not known:
             raise
