@@ -12,6 +12,7 @@ import shlex
 import sqlite3
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -238,6 +239,12 @@ def context(repository, files, active):
 def model(prompt, active, lock_fd):
     """One bounded, read-only model call with no checkout or inherited tracker key."""
     binary = shutil.which("codex")
+    if not binary and sys.platform == "darwin":
+        # Finder launches normally omit Homebrew and the ChatGPT CLI from PATH.
+        binary = shutil.which("codex", path=os.pathsep.join((
+            "/opt/homebrew/bin", "/usr/local/bin",
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS",
+        )))
     if not binary:
         raise PlanningError("Install and sign in to Codex CLI to plan repository jobs")
     command = [binary, "exec", "--ephemeral", "--no-subagents", "--no-read-memories",

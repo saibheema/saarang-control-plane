@@ -190,6 +190,17 @@ class RepositoryWorkflow(unittest.TestCase):
             self.assertIn("shell_tool", execute.call_args.args[0])
             self.assertIn("unified_exec", execute.call_args.args[0])
 
+    def test_finder_launch_can_find_bundled_codex(self):
+        with patch.object(project.sys, "platform", "darwin"), \
+                patch.object(project.shutil, "which", side_effect=[None, "/Applications/ChatGPT.app/codex"]) as which, \
+                patch.object(project, "run") as execute:
+            execute.return_value.returncode = 0
+            execute.return_value.stdout = '{"type":"item.completed","item":{"type":"command_execution"}}'
+            with self.assertRaisesRegex(project.PlanningError, "tool call"):
+                project.model("task", lambda: True, 0)
+            self.assertIn("ChatGPT.app", which.call_args.kwargs["path"])
+            self.assertEqual(execute.call_args.args[0][0], "/Applications/ChatGPT.app/codex")
+
     def test_output_limit_stops_flooding_process(self):
         with self.assertRaisesRegex(project.PlanningError, "output limit"):
             project.run([sys.executable, "-c", "print('x'*2000000)"], lambda: True, 4)
