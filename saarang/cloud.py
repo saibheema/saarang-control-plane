@@ -29,6 +29,12 @@ class IdentityMismatch(CloudError):
     pass
 
 
+class IncompletePages(CloudError):
+    def __init__(self, output):
+        super().__init__("Incomplete workflow pages")
+        self.output = output
+
+
 class PartialListing(CloudError):
     def __init__(self, matches):
         super().__init__("Incomplete or inconsistent workflow enumeration")
@@ -54,6 +60,8 @@ def gh(*args, payload=None, lock_fd=None):
     except subprocess.TimeoutExpired as error:
         raise CloudError("GitHub CLI timed out") from error
     if result.returncode:
+        if "--slurp" in args and result.stdout:
+            raise IncompletePages(result.stdout)
         raise CloudError("GitHub request failed. Check CLI sign-in and repository access.")
     return result.stdout
 
@@ -115,13 +123,19 @@ def matching_runs(record, absence_check=False):
     if ref == "legacy" and not absence_check:
         raise CloudError("Unbound historical dispatch. Identify the run before recovery.")
     branch = "" if ref == "legacy" else "&branch=" + ref
-    pages = json.loads(gh("api", "--paginate", "--slurp",
-                          f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100"))
+    failed = False
+    try:
+        output = gh("api", "--paginate", "--slurp",
+                    f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100")
+    except IncompletePages as error:
+        output = error.output
+        failed = True
+    pages = json.loads(output)
     if not isinstance(pages, list) or not pages:
         raise CloudError("Invalid workflow list")
     valid = [page for page in pages if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list)]
     entries = [run for page in valid for run in page["workflow_runs"]]
-    incomplete = len(valid) != len(pages) or any(
+    incomplete = failed or len(valid) != len(pages) or any(
         "total_count" in page and page["total_count"] != len(entries) for page in valid)
     ids = set()
     matches = []
@@ -198,6 +212,8 @@ def cancel(record, store=None):
     """Cancel reachable runs independently and fail closed on incomplete observations."""
     if not record["sent"]:
         return "not dispatched"
+    if record.get("ref") == "legacy" and not record["run"]:
+        raise CloudError("Use link-legacy to identify the historical run")
     if record.get("ref") == "legacy" and record["run"] and store:
         identified = find_run(record)
         store.observe_attempt(identified)

@@ -212,6 +212,31 @@ class HostedFixture(unittest.TestCase):
             self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
         self.assertEqual(self.store.pending_cloud()["run"], 123)
 
+    def test_failed_page_fetch_preserves_partial_output(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        pages = json.dumps([{"workflow_runs": [self.run_info]}])
+        with patch.object(cloud, "gh", side_effect=cloud.IncompletePages(pages)), \
+                patch.object(cloud, "api") as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
+        self.assertEqual(self.store.pending_cloud()["run"], 123)
+
+    def test_legacy_discovery_requires_operator_selection(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        self.store.observe_matches("abc", [self.run_info])
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        with patch.object(cloud, "api") as api:
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(self.store.pending_cloud(), self.store)
+            api.assert_not_called()
+
     def test_conflicting_listing_entries_do_not_confirm_stop(self):
         self.run_info.update(display_title="Saarang abc")
         token = self.store.claim(self.generation)
