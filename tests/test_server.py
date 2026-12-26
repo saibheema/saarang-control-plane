@@ -40,6 +40,12 @@ class Desktop(unittest.TestCase):
         with urlopen(request, timeout=4) as response:
             return json.load(response)
 
+    def test_loopback_binding_does_not_require_dns(self):
+        path = self.server.runner.store.path.with_name("independent.sqlite")
+        with patch("socket.getfqdn", side_effect=AssertionError("Unexpected DNS lookup")):
+            with create_server(path) as server:
+                server.runner.close()
+
     def test_private_controls(self):
         for headers in ({"Authorization": ""}, {"Origin": "https://other.example"},
                         {"Host": "other.example"}):

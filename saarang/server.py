@@ -5,6 +5,7 @@ import os
 import secrets
 import signal
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -311,8 +312,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(data)
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer normally performs a reverse DNS lookup, unnecessary for loopback.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 def create_server(path, cloud_enabled=False):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server = LoopbackServer(("127.0.0.1", 0), Handler)
     server.controls = threading.Lock()
     server.host = f"127.0.0.1:{server.server_port}"
     server.origin = "http://" + server.host

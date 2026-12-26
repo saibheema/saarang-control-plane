@@ -1340,10 +1340,8 @@ else:
         print(json.dumps(run))
 """)
         host = """
-import faulthandler, sys, subprocess
+import sys, subprocess
 from pathlib import Path
-diagnostics = Path(sys.argv[1]).with_suffix(".trace").open("w")
-faulthandler.dump_traceback_later(10, file=diagnostics)
 from unittest.mock import patch
 from saarang import server
 run = subprocess.run
@@ -1379,8 +1377,7 @@ with patch.object(server, "create_server", create), patch("shutil.which", return
                         self.fail(process.stderr.read().decode())
                     time.sleep(0.02)
                 if not (root / "requests").exists():
-                    trace = journal.with_suffix(".trace")
-                    self.fail(trace.read_text() if trace.exists() else "Desktop process did not start")
+                    self.fail("Desktop process did not dispatch the fixture")
                 process.stdin.close()
                 self.assertNotEqual(process.wait(4), 0)
                 self.assertIn(b"unconfirmed", process.stderr.read())
