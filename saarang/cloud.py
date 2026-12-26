@@ -143,6 +143,9 @@ def recover(record, active=None, store=None):
     if store:
         store.reopen_cloud(record["request"])
     run = find_run(record)
+    if store and record.get("ref") == "legacy":
+        store.bind_legacy_ref(record["request"], run["head_branch"])
+        record = {**record, "ref": run["head_branch"]}
     if run["status"] != "completed" or run["conclusion"] != "success" or run.get("run_attempt") != 1:
         raise CloudError("Previous run is no longer a successful first attempt")
     if active and not active():
@@ -159,58 +162,58 @@ def recover(record, active=None, store=None):
 
 
 def cancel(record, store=None):
-    """An ambiguous or unfinished dispatch stays pending until confirmed terminal."""
+    """Cancel reachable runs independently and fail closed on incomplete observations."""
     if not record["sent"]:
         return "not dispatched"
     if record.get("ref") == "legacy" and record["run"] and store:
         identified = find_run(record)
         store.bind_legacy_ref(record["request"], identified["head_branch"])
         record = {**record, "ref": identified["head_branch"]}
-    if record.get("ref") != "legacy" and (not record["run"] or store):
-        matches = matching_runs({**record, "run": None})
-        if record["run"] and not any(item["id"] == record["run"] for item in matches):
-            matches.append(find_run(record))
-        known = store.duplicate_ids(record["request"]) if store else []
-        if len(matches) > 1 or known:
-            if store:
-                store.record_duplicates(record["request"], matches)
-            reported = {item["id"] for item in matches}
-            for run_id in set(known)-reported:
-                matches.append(find_run({**record, "run": run_id}))
-            pending = False
-            for match in matches:
-                try:
-                    if match["status"] == "completed":
-                        current = find_run({**record, "run": match["id"]})
-                        if not same_status(match, current):
-                            pending = True
-                        match = current
-                    if match["status"] != "completed":
-                        pending = True
-                        request_cancellation(match["id"], store)
-                except (CloudError, OSError, ValueError, KeyError, TypeError):
-                    pending = True
-            return None if pending else "duplicate runs terminated"
-        run = matches[0] if matches else None
-    else:
-        run = find_run(record, verify_head=False)
-    if not run:
+    if record["run"] and not store:
+        run = find_run(record)
+        if run["status"] == "completed":
+            return run["conclusion"]
+        request_cancellation(run["id"], store)
         return None
-    if store and record.get("ref") == "legacy":
-        store.bind_legacy_ref(record["request"], run["head_branch"])
-    if not record["run"] and store:
-        store.link_cloud(record["request"], run["id"])
-    if run["status"] == "completed" and store:
-        current = find_run({**record, "run": run["id"]})
-        if not same_status(run, current):
-            if current["status"] != "completed":
-                request_cancellation(current["id"], store)
-            return None
-        run = current
-    if run["status"] == "completed":
-        return run["conclusion"]
-    request_cancellation(run["id"], store)
-    return None
+    known = set(store.duplicate_ids(record["request"])) if store else set()
+    if record["run"]:
+        known.add(record["run"])
+    pending = False
+    try:
+        matches = matching_runs({**record, "run": None})
+    except (CloudError, OSError, ValueError, TypeError, KeyError):
+        if not known:
+            raise
+        pending = True
+        matches = []
+    listed = {item["id"]: item for item in matches}
+    ids = known | listed.keys()
+    if not ids:
+        return None
+    if len(ids) > 1 and store:
+        store.record_duplicates(record["request"], matches)
+    results = []
+    for run_id in sorted(ids):
+        observed = listed.get(run_id)
+        try:
+            if observed and observed["status"] != "completed":
+                run = observed
+            else:
+                run = find_run({**record, "run": run_id})
+                if observed and not same_status(observed, run):
+                    pending = True
+            if store and not record["run"] and len(ids) == 1:
+                store.link_cloud(record["request"], run_id)
+            if run["status"] != "completed":
+                pending = True
+                request_cancellation(run_id, store)
+            else:
+                results.append(run["conclusion"])
+        except (CloudError, OSError, ValueError, KeyError, TypeError):
+            pending = True
+    if pending:
+        return None
+    return results[0] if len(ids) == 1 else "duplicate runs terminated"
 
 
 def same_status(first, second):
@@ -236,11 +239,11 @@ def confirm_completion(store, record, active):
     if not active():
         raise CloudError("Claim revoked")
     matches = matching_runs({**record, "run": None})
-    if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
-        raise CloudError("Inconsistent workflow status")
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
+    if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
+        raise CloudError("Inconsistent workflow status")
     store.finish_cloud(record["request"], final["conclusion"])
     if final["conclusion"] != "success" or final.get("run_attempt") != 1:
         raise CloudError("Run changed during evidence retrieval")

@@ -172,6 +172,25 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(record))
             self.assertEqual(api.call_count, 2)
 
+    def test_listing_outage_cancels_known_run_but_does_not_confirm(self):
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        with patch.object(cloud, "gh", side_effect=cloud.CloudError("listing failed")), \
+                patch.object(cloud, "api", side_effect=[self.run_info, {}]) as api:
+            self.assertIsNone(cloud.cancel(record, self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
+
+    def test_missing_duplicate_does_not_block_other_cancellations(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        self.store.record_duplicates("abc", [self.run_info, dict(self.run_info, id=456)])
+        with patch.object(cloud, "api", side_effect=[{}, cloud.CloudError("unavailable")]) as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args_list[0].args[0].endswith("/123/cancel"))
+            self.assertTrue(api.call_args_list[1].args[0].endswith("/456"))
+
     def test_recovery_persists_uncertainty_before_lookup(self):
         with patch.object(cloud, "api", self.api), patch.object(cloud, "download", side_effect=TimeoutError):
             fixture.advance(self.store, self.generation)
@@ -216,7 +235,7 @@ class HostedFixture(unittest.TestCase):
         record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
         self.run_info["display_title"] = "Saarang abc"
         pages = [{"workflow_runs": []}, {"workflow_runs": [self.run_info]}]
-        with patch.object(cloud, "gh", return_value=json.dumps(pages)) as gh:
+        with patch.object(cloud, "gh", return_value=json.dumps(pages)) as gh, patch.object(cloud, "api", self.api):
             self.assertEqual(cloud.cancel(record), "success")
             self.assertIn("--paginate", gh.call_args.args)
 
@@ -312,7 +331,7 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(record, self.store))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
         with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])), \
-                patch.object(cloud, "api", side_effect=[active, self.run_info, {}]):
+                patch.object(cloud, "api", side_effect=[self.run_info, active, {}]):
             self.assertIsNone(cloud.cancel(record, self.store))
         active.update(status="completed", conclusion="cancelled")
         self.store.power("off")
@@ -680,7 +699,7 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
         terminal = dict(self.run_info, status="completed", conclusion="cancelled")
         with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
-                patch.object(cloud, "api", side_effect=[self.run_info, {}, terminal, terminal]) as api:
+                patch.object(cloud, "api", side_effect=[self.run_info, {}, terminal]) as api:
             runner = Runner(self.store.path, cloud_enabled=True)
             runner.close()
         self.assertTrue(api.call_args_list[1].args[0].endswith("/cancel"))
