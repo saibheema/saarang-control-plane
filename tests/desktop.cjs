@@ -38,7 +38,7 @@ with patch.object(linear, "fetch", fetch), patch.object(linear, "api_key", retur
     page.on("pageerror", error => errors.push(error.message));
     const click = name => page.getByRole("button", {name, exact: true}).click();
     await page.goto(line.toString().trim());
-    await page.getByText("Demo · off").waitFor();
+    await page.getByText("Runner · off").waitFor();
     await click("Linear");
     await click("Preview issues");
     await page.getByText("TEST-1 · Fix labels").click();
@@ -62,12 +62,12 @@ with patch.object(linear, "fetch", fetch), patch.object(linear, "api_key", retur
     await page.getByLabel("Revised task").fill("Preserve this revision while polling");
     await page.getByLabel("Revised task").evaluate(input => input.setSelectionRange(4, 6));
     await click("Pause");
-    await page.getByText("Demo · Paused").waitFor();
+    await page.getByText("Runner · Paused").waitFor();
     assert.equal(await page.getByLabel("Revised task").inputValue(), "Preserve this revision while polling");
     await click("Submit revision");
     await page.getByText(/Revision 2/).waitFor();
     await click("On");
-    await page.getByText("Demo · on").waitFor();
+    await page.getByText("Runner · on").waitFor();
     await page.getByText("Needs clarification", {exact: true}).first().waitFor();
     if (!(await page.locator("details").evaluate(item => item.open))) {
       await page.getByText("Revise task and replan").click();
@@ -87,12 +87,12 @@ with patch.object(linear, "fetch", fetch), patch.object(linear, "api_key", retur
     const response = page.waitForResponse(res => res.url().endsWith("/power"));
     await click("Off");
     const first = await (await response).json();
-    await page.getByText("Demo · off").waitFor();
+    await page.getByText("Runner · off").waitFor();
     const secondResponse = page.waitForResponse(res => res.url().endsWith("/power"));
     await click("Off");
     const second = await (await secondResponse).json();
     assert.equal(second.generation, first.generation + 1);
-    await page.getByText("Demo · off").waitFor();
+    await page.getByText("Runner · off").waitFor();
     await click("Jobs");
     await click("List");
     await page.getByRole("searchbox").fill("normalize");

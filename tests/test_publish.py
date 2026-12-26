@@ -130,6 +130,17 @@ class Draft(unittest.TestCase):
         self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "publication_pending")
         self.assertFalse(self.writes)
 
+    def test_interrupted_publication_can_resume_without_breaking_snapshots(self):
+        approval = self.store.snapshot()["jobs"][0]["approval"]
+        self.store.act(self.job, "publish", approval)
+        self.assertTrue(self.store.claim(self.generation, "repository"))
+        self.store.power("off")
+        reopened = Store(self.path)
+        job = reopened.snapshot()["jobs"][0]
+        reopened.act(self.job, "resume", job["approval"])
+        self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "publication_pending")
+        self.assertFalse(self.writes)
+
     def test_off_on_invalidates_previous_approval(self):
         approval = self.store.snapshot()["jobs"][0]["approval"]
         self.store.power("off")

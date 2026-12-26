@@ -65,7 +65,7 @@ function card(job) {
   const node = button("", () => openJob(job.id), "card");
   node.append(element("small", job.linear?.identifier || "Job " + job.id),
               element("strong", job.task),
-              group("row", element("span", states[job.state]),
+              group("row", element("span", job.linear && job.state === "draft" ? "Draft PR" : states[job.state]),
                     element("small", "Rev " + job.revision, "push")));
   return node;
 }
@@ -352,7 +352,8 @@ function render() {
   document.querySelector("#title").textContent = page === "Job" ? "Job " + selected : page;
   document.querySelector("#count").textContent = data.jobs.filter(inbox).length || "";
   document.querySelector("#status").textContent =
-    stopping ? "Stopping…" : !connected ? "Disconnected" : "Demo · " + (data.mode === "pause" ? "Paused" : data.mode);
+    stopping ? "Stopping…" : !connected ? "Disconnected" :
+      (data.repository ? "Runner · " : "Demo · ") + (data.mode === "pause" ? "Paused" : data.mode);
   for (const control of document.querySelectorAll("[data-power]")) {
     control.setAttribute("aria-pressed", connected && control.dataset.power === data.mode);
     control.disabled = stopping || (!connected && control.dataset.power !== "off") ||

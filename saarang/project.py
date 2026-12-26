@@ -32,12 +32,19 @@ def settings():
     image = os.environ.get("SAARANG_TEST_IMAGE", "").strip()
     if len(set(name.casefold() for name in paths)) != len(paths) or not all(name.isascii() for name in paths):
         raise PlanningError("Project paths must be distinct on case-insensitive disks")
+    prefixes = {}
+    for path in paths:
+        for prefix in Path(path).parents:
+            name = str(prefix)
+            if prefixes.setdefault(name.casefold(), name) != name:
+                raise PlanningError("Project directory casing is inconsistent")
     if image and not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise PlanningError("Use a pinned Docker image ID for verification")
     protected = [name for name in paths if any(
         item.lower() in ("test", "tests", "__tests__") or item.lower().startswith("test_")
         or ".test." in item.lower() or ".spec." in item.lower() for item in name.split("/"))]
     explicit = [name.strip() for name in os.environ.get("SAARANG_TEST_FILES", "").split(",") if name.strip()]
+    explicit.extend(path for path in shlex.split(command) if path in paths)
     checks = [name.strip() for name in os.environ.get("SAARANG_EXPECTED_CHECKS", "").split(",") if name.strip()]
     if not set(explicit) <= set(paths) or len(set(checks)) != len(checks):
         raise PlanningError("Check the immutable verification files and expected checks")

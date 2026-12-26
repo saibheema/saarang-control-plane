@@ -81,6 +81,20 @@ class RepositoryWorkflow(unittest.TestCase):
         with self.store.transaction() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM linear_inputs").fetchone()[0], 2)
 
+    def test_interrupted_repository_build_requires_fresh_approval(self):
+        generation = self.store.power("on")
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET state='approved',plan=? WHERE id=?",
+                       ('{"image":"sha256:example"}', self.job))
+        self.assertTrue(self.store.claim(generation, "repository"))
+        self.store.power("off")
+        reopened = Store(self.store.path)
+        job = reopened.snapshot()["jobs"][0]
+        self.assertEqual(job["state"], "interrupted")
+        reopened.act(self.job, "resume", job["approval"])
+        self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "design")
+        self.assertIsNone(reopened.claim(reopened.power("on"), "repository"))
+
     def test_missing_source_never_executes_demo(self):
         with self.store.transaction() as db:
             db.execute("DELETE FROM linear_inputs")
