@@ -69,8 +69,16 @@ def main():
                 return
             if cloud.find_run(record, verify_head=False, absence_check=True):
                 parser.error("Run found. Restart in cloud mode to reconcile.")
+            candidate = store.cloud_candidate(args.request)
+            if candidate:
+                try:
+                    cloud.find_run({**record, "run": candidate})
+                except cloud.IdentityMismatch:
+                    pass
+                else:
+                    parser.error("Candidate found. Restart in cloud mode to reconcile.")
             store.power("off")
-            store.acknowledge_missing(args.request)
+            store.acknowledge_missing(args.request, candidate)
     else:
         from .server import serve
         serve(args.db, args.desktop, args.cloud)

@@ -555,6 +555,34 @@ class HostedFixture(unittest.TestCase):
                 patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
 
+    def test_candidate_observation_retained_across_restart(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
+                patch.object(cloud, "api", side_effect=[dict(self.run_info, run_attempt=2), self.run_info]):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        reopened = Store(self.store.path)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
+    def test_recovery_observes_active_attempt_before_rejecting(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.store.finish_cloud("abc", "success")
+        self.run_info.update(display_title="Saarang abc")
+        record = self.store.recoverable_cloud(self.store.snapshot()["jobs"][0])
+        with patch.object(cloud, "api", return_value=dict(self.run_info, run_attempt=2, status="queued", conclusion=None)):
+            with self.assertRaises(cloud.CloudError):
+                cloud.recover(record, store=self.store)
+        reopened = Store(self.store.path)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
     def test_earlier_attempt_after_initial_probe_is_rejected(self):
         def api(path, payload=None, lock_fd=None):
             result = self.api(path, payload)

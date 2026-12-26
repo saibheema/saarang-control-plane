@@ -454,7 +454,7 @@ class Store:
             db.execute("UPDATE dispatch_refs SET ref=? WHERE request=? AND ref='legacy'",
                        (ref, request))
 
-    def acknowledge_missing(self, request):
+    def acknowledge_missing(self, request, disproven_candidate=None):
         """Only for an operator who independently checked the project's Actions history."""
         with self.transaction() as db:
             machine = self._machine(db)
@@ -463,8 +463,11 @@ class Store:
                 raise Conflict("Only unresolved dispatches without a run ID can be acknowledged")
             if db.execute("SELECT 1 FROM duplicate_runs WHERE request=?", (request,)).fetchone():
                 raise Conflict("Previously discovered runs require terminal confirmation")
-            if db.execute("SELECT 1 FROM dispatch_candidates WHERE request=?", (request,)).fetchone():
-                raise Conflict("The provider returned a run ID. Verify it before reconciliation.")
+            candidate = db.execute("SELECT run FROM dispatch_candidates WHERE request=?", (request,)).fetchone()
+            if candidate:
+                if candidate["run"] != disproven_candidate:
+                    raise Conflict("The provider returned a run ID. Verify it before reconciliation.")
+                event(db, row["job"], "unrelated candidate", {"run": disproven_candidate})
             db.execute("UPDATE dispatches SET conclusion='operator confirmed absent' WHERE request=?",
                        (request,))
             event(db, row["job"], "operator confirmed absent", {"request": request})

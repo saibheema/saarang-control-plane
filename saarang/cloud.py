@@ -171,6 +171,8 @@ def recover(record, active=None, store=None):
     if store:
         store.reopen_cloud(record["request"])
     run = find_run(record)
+    if store:
+        store.observe_attempt(run)
     if store and record.get("ref") == "legacy":
         store.bind_legacy_ref(record["request"], run["head_branch"])
         record = {**record, "ref": run["head_branch"]}
@@ -242,6 +244,7 @@ def cancel(record, store=None):
             pending = True
         else:
             pending = True
+            store.observe_attempt(observed)
             listed[candidate] = observed
             ids.add(candidate)
     if not ids:
@@ -307,6 +310,8 @@ def confirm_completion(store, record, active):
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
+    if set(store.duplicate_ids(record["request"])) - {final["id"]}:
+        raise CloudError("Previously observed duplicate requires reconciliation")
     for run in matches:
         store.observe_attempt(run)
     if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
