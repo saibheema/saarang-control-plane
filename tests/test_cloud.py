@@ -17,6 +17,9 @@ from saarang.store import Conflict, Store, lease_time
 
 class HostedFixture(unittest.TestCase):
     def setUp(self):
+        provider = patch.object(cloud, "gh", side_effect=self.list_runs)
+        provider.start()
+        self.addCleanup(provider.stop)
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.store = Store(Path(root.name) / "test.sqlite", cloud_enabled=True)
@@ -28,6 +31,10 @@ class HostedFixture(unittest.TestCase):
         self.run_info = {"id": 123, "run_attempt": 1, "head_sha": self.head, "event": "workflow_dispatch",
                          "head_branch": cloud.REF, "path": ".github/workflows/fixture.yml",
                          "status": "completed", "conclusion": "success"}
+
+    def list_runs(self, *args, **kwargs):
+        self.assertIn("--paginate", args)
+        return json.dumps([{"workflow_runs": [self.run_info]}])
 
     def api(self, path, payload=None, lock_fd=None):
         if path.endswith("/commits/" + cloud.REF):
@@ -45,6 +52,8 @@ class HostedFixture(unittest.TestCase):
         raise AssertionError(path)
 
     def artifact(self, *args):
+        if "--paginate" in args:
+            return self.list_runs(*args)
         payload = {"request": self.request, "head": self.head, "run": 123,
                    "evidence": fixture.build()}
         (Path(args[-1]) / "evidence.json").write_text(json.dumps(payload))
@@ -89,7 +98,7 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
 
     def test_retry_recovers_artifact_without_redispatch(self):
-        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", side_effect=TimeoutError):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "download", side_effect=TimeoutError):
             fixture.advance(self.store, self.generation)
         job = self.store.snapshot()["jobs"][0]
         self.assertEqual(job["state"], "failed")
@@ -104,7 +113,7 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
 
     def test_expired_artifact_requires_explicit_fresh_run(self):
-        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", side_effect=FileNotFoundError):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "download", side_effect=FileNotFoundError):
             fixture.advance(self.store, self.generation)
         job = self.store.snapshot()["jobs"][0]
         self.assertEqual(job["state"], "failed")
@@ -116,7 +125,7 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "design")
 
     def test_slow_recovery_renews_claim(self):
-        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", side_effect=TimeoutError):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "download", side_effect=TimeoutError):
             fixture.advance(self.store, self.generation)
         job = self.store.snapshot()["jobs"][0]
         self.store.act(job["id"], "retry", job["approval"])
@@ -289,7 +298,7 @@ class HostedFixture(unittest.TestCase):
         self.run_info["run_attempt"] = 2
         with patch.object(cloud, "api", self.api), patch.object(cloud, "gh") as gh:
             fixture.advance(self.store, self.generation)
-            gh.assert_not_called()
+            self.assertFalse(any("download" in call.args for call in gh.call_args_list))
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
 
     def test_recovery_rejects_new_attempt_during_download(self):
@@ -321,6 +330,8 @@ class HostedFixture(unittest.TestCase):
             if payload:
                 submitted.set()
                 release.wait(3)
+            elif path.endswith("/runs/123"):
+                taken.wait(2)
             return result
         def take():
             job = self.store.snapshot()["jobs"][0]
@@ -353,6 +364,26 @@ class HostedFixture(unittest.TestCase):
             self.assertFalse(runner.stopping)
         with patch.object(cloud, "cancel", return_value="cancelled"):
             runner.close()
+
+    def test_active_duplicate_during_completion_keeps_pending(self):
+        def listing(*args):
+            if "--paginate" in args:
+                duplicate = dict(self.run_info, id=456, status="queued", conclusion=None)
+                return json.dumps([{"workflow_runs": [self.run_info, duplicate]}])
+            return self.artifact(*args)
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", listing):
+            fixture.advance(self.store, self.generation)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+        self.assertIsNotNone(self.store.pending_cloud())
+
+    def test_rerun_during_download_keeps_pending(self):
+        def download(*args):
+            self.artifact(*args)
+            self.run_info.update(status="in_progress", conclusion=None, run_attempt=2)
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", download):
+            fixture.advance(self.store, self.generation)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+        self.assertIsNotNone(self.store.pending_cloud())
 
     def test_unbound_legacy_requires_operator_run_selection(self):
         token = self.store.claim(self.generation)

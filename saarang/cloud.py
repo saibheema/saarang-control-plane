@@ -195,6 +195,23 @@ def request_cancellation(run_id, store):
         api(f"{RUNS}/{run_id}/cancel", {})
 
 
+def confirm_completion(store, record, active):
+    if not active():
+        raise CloudError("Claim revoked")
+    final = find_run(record)
+    if final["status"] != "completed":
+        raise CloudError("Run is still active")
+    if not active():
+        raise CloudError("Claim revoked")
+    matches = matching_runs({**record, "run": None})
+    if any(run["id"] != final["id"] for run in matches):
+        store.record_duplicates(record["request"], [final, *matches])
+        raise CloudError("Multiple matching runs require reconciliation")
+    store.finish_cloud(record["request"], final["conclusion"])
+    if final["conclusion"] != "success" or final.get("run_attempt") != 1:
+        raise CloudError("Run changed during evidence retrieval")
+
+
 def dispatch(store, token, active, lock_fd):
     head = api(f"{BASE}/commits/{REF}")["sha"]
     if head != WORKER_SHA:
@@ -224,19 +241,14 @@ def dispatch(store, token, active, lock_fd):
             record["run"] = run["id"]
             store.link_cloud(request_id, record["run"])
         if run and run["status"] == "completed":
-            store.finish_cloud(request_id, run["conclusion"])
-            if run["conclusion"] != "success":
-                raise CloudError("Cloud worker ended without success")
-            if run.get("run_attempt") != 1:
-                raise CloudError("Rerun evidence is unsupported")
-            if not active():
-                raise CloudError("Claim revoked")
-            evidence = download(record)
-            if not active():
-                raise CloudError("Claim revoked")
-            final = find_run(record)
-            if final["status"] != "completed" or final["conclusion"] != "success" or final.get("run_attempt") != 1:
-                raise CloudError("Run changed during evidence retrieval")
+            try:
+                if run["conclusion"] != "success" or run.get("run_attempt") != 1:
+                    raise CloudError("Cloud worker ended without first-attempt success")
+                if not active():
+                    raise CloudError("Claim revoked")
+                evidence = download(record)
+            finally:
+                confirm_completion(store, record, active)
             return evidence
         time.sleep(3)
     raise CloudError("Cloud worker timed out")
