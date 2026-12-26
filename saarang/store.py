@@ -364,11 +364,24 @@ class Store:
 
     def observe_attempt(self, run):
         with self.transaction() as db:
-            result = db.execute("""INSERT INTO observed_attempts VALUES (?,?)
-                                   ON CONFLICT(run) DO UPDATE SET attempt=excluded.attempt
-                                   WHERE excluded.attempt>=observed_attempts.attempt""",
-                                (run["id"], run["run_attempt"]))
-            return result.rowcount == 1
+            return self._observe(db, run)
+
+    def _observe(self, db, run):
+        result = db.execute("""INSERT INTO observed_attempts VALUES (?,?)
+                               ON CONFLICT(run) DO UPDATE SET attempt=excluded.attempt
+                               WHERE excluded.attempt>=observed_attempts.attempt""",
+                            (run["id"], run["run_attempt"]))
+        return result.rowcount == 1
+
+    def observe_matches(self, request, matches):
+        """Persist all verified identities and attempts in one transaction before any further I/O."""
+        with self.transaction() as db:
+            accepted = True
+            for run in matches:
+                db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, run["id"]))
+                if not self._observe(db, run):
+                    accepted = False
+            return accepted
 
     def cloud_candidate(self, request):
         with self.transaction() as db:
@@ -393,9 +406,11 @@ class Store:
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
             event(db, row["job"], "cloud ended", {"conclusion": conclusion})
 
-    def repair_cloud_link(self, record, run):
+    def repair_cloud_link(self, record, verified):
+        run = verified["id"]
         cloud.check_run_id(run)
         with self.transaction() as db:
+            self._observe(db, verified)
             changed = db.execute("""UPDATE dispatches SET run=? WHERE request=? AND run=?
                                     AND conclusion IS NULL""",
                                  (run, record["request"], record["run"])).rowcount

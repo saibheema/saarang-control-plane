@@ -152,6 +152,8 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
         if store and error.matches:
             store.record_duplicates(record["request"], error.matches)
         raise
+    if store and matches and not store.observe_matches(record["request"], matches):
+        raise CloudError("Workflow attempt regressed")
     if len(matches) > 1:
         if store:
             store.record_duplicates(record["request"], matches)
@@ -225,14 +227,14 @@ def cancel(record, store=None):
         pending = True
         matches = []
     listed = {}
+    if store and matches and not store.observe_matches(record["request"], matches):
+        pending = True
     discovered = {item["id"] for item in matches} | known
     if candidate:
         discovered.add(candidate)
     if store and len(discovered) > 1:
         store.record_duplicates(record["request"], matches)
     for item in matches:
-        if store and not store.observe_attempt(item):
-            pending = True
         prior = listed.get(item["id"])
         if prior and not same_status(prior, item):
             pending = True
@@ -251,7 +253,7 @@ def cancel(record, store=None):
             pending = True
             if ids:
                 store.record_duplicates(record["request"], [observed])
-            store.observe_attempt(observed)
+            store.observe_matches(record["request"], [observed])
             listed[candidate] = observed
             ids.add(candidate)
     if not ids:
@@ -350,7 +352,7 @@ def dispatch(store, token, active, lock_fd):
         if not active():
             raise CloudError("Claim revoked")
         initial = find_run(record)
-        store.observe_attempt(initial)
+        store.observe_matches(record["request"], [initial])
         store.link_cloud(request_id, record["run"])
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:

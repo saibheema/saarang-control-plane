@@ -57,7 +57,7 @@ def main():
                     parser.error("The existing run matches. Reopen in cloud mode to reconcile.")
                 corrected = cloud.find_run({**record, "run": cloud.check_run_id(args.run)})
                 store.power("off")
-                store.repair_cloud_link(record, corrected["id"])
+                store.repair_cloud_link(record, corrected)
                 return
             if record["run"]:
                 parser.error("A run ID is already recorded")
@@ -67,12 +67,13 @@ def main():
                 store.power("off")
                 cloud.resolve_legacy(store, record, args.run)
                 return
-            if cloud.find_run(record, verify_head=False, absence_check=True):
+            if cloud.find_run(record, verify_head=False, absence_check=True, store=store):
                 parser.error("Run found. Restart in cloud mode to reconcile.")
             candidate = store.cloud_candidate(args.request)
             if candidate:
                 try:
-                    cloud.find_run({**record, "run": candidate})
+                    verified = cloud.find_run({**record, "run": candidate})
+                    store.observe_matches(record["request"], [verified])
                 except cloud.IdentityMismatch:
                     pass
                 else:

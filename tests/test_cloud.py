@@ -145,7 +145,11 @@ class HostedFixture(unittest.TestCase):
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
 
     def test_malformed_response(self):
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         with patch.object(cloud, "api", return_value={"path": None}):
             with self.assertRaises(cloud.CloudError):
                 cloud.cancel(record)
@@ -158,13 +162,21 @@ class HostedFixture(unittest.TestCase):
                 cloud.cancel(record)
 
     def test_conflicting_cancellation_observations_keep_pending(self):
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         self.run_info.update(display_title="Saarang abc", run_attempt=2)
         with patch.object(cloud, "api", return_value=dict(self.run_info, run_attempt=1)):
             self.assertIsNone(cloud.cancel(record, self.store))
 
     def test_cancel_rejects_older_attempt_after_restart(self):
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         self.run_info.update(display_title="Saarang abc", run_attempt=2, status="queued", conclusion=None)
         with patch.object(cloud, "api", return_value={}):
             self.assertIsNone(cloud.cancel(record, self.store))
@@ -202,7 +214,11 @@ class HostedFixture(unittest.TestCase):
 
     def test_conflicting_listing_entries_do_not_confirm_stop(self):
         self.run_info.update(display_title="Saarang abc")
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         active = dict(self.run_info, status="in_progress", run_attempt=2, conclusion=None)
         pages = json.dumps([{"workflow_runs":[active, self.run_info]}])
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", return_value={}):
@@ -210,7 +226,11 @@ class HostedFixture(unittest.TestCase):
 
     def test_identical_repeated_entries_do_not_confirm_stop(self):
         self.run_info.update(display_title="Saarang abc")
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         pages = json.dumps([{"total_count": 2, "workflow_runs": [self.run_info]}]*2)
         with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(record, self.store))
@@ -231,7 +251,11 @@ class HostedFixture(unittest.TestCase):
 
     def test_invalid_attempt_type(self):
         self.run_info.update(display_title="Saarang abc")
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         for attempt in (True, 1.0, 0):
             with self.assertRaises(cloud.CloudError):
                 cloud.checked_run(record, dict(self.run_info, run_attempt=attempt))
@@ -246,7 +270,11 @@ class HostedFixture(unittest.TestCase):
             self.assertEqual(api.call_count, 2)
 
     def test_listing_outage_cancels_known_run_but_does_not_confirm(self):
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
         with patch.object(cloud, "gh", side_effect=cloud.CloudError("listing failed")), \
                 patch.object(cloud, "api", side_effect=[self.run_info, {}]) as api:
@@ -540,7 +568,11 @@ class HostedFixture(unittest.TestCase):
 
     def test_missing_linked_run_is_not_terminal(self):
         self.run_info.update(display_title="Saarang abc")
-        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        record = self.store.pending_cloud()
         with patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'), \
                 patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(record, self.store))
@@ -659,6 +691,21 @@ class HostedFixture(unittest.TestCase):
             main()
         self.assertIsNone(self.store.pending_cloud())
         self.assertEqual(self.store.snapshot()["mode"], "off")
+
+    def test_operator_discovery_is_durable_before_rejection(self):
+        from saarang.__main__ import main
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        args = ["saarang", "acknowledge-missing", "--db", str(self.store.path), "--request", "abc"]
+        with patch.object(sys, "argv", args), patch.object(cloud, "gh", self.list_runs):
+            with self.assertRaises(SystemExit):
+                main()
+        reopened = Store(self.store.path)
+        self.assertEqual(reopened.duplicate_ids("abc"), [123])
+        with self.assertRaises(Conflict):
+            reopened.acknowledge_missing("abc")
 
     def test_offline_exit_reports_pending_cloud_job(self):
         token = self.store.claim(self.generation)
