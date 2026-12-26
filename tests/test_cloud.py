@@ -1,10 +1,16 @@
 import json
+import fcntl
+import sys
+import sqlite3
+import subprocess
+import time
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from saarang import cloud, fixture
+from saarang.server import Runner
 from saarang.store import Conflict, Store
 
 
@@ -17,15 +23,19 @@ class HostedFixture(unittest.TestCase):
         self.generation = self.store.power("on")
         fixture.advance(self.store, self.generation)
         self.store.act(job, "approve", self.store.snapshot()["jobs"][0]["approval"])
-        self.head = "a" * 40
+        self.head = cloud.WORKER_SHA
         self.run_info = {"id": 123, "head_sha": self.head, "event": "workflow_dispatch",
-                         "head_branch": "main", "path": ".github/workflows/fixture.yml",
+                         "head_branch": cloud.REF, "path": ".github/workflows/fixture.yml",
                          "status": "completed", "conclusion": "success"}
 
-    def api(self, path, payload=None):
-        if path.endswith("/commits/main"):
+    def api(self, path, payload=None, lock_fd=None):
+        if path.endswith("/commits/" + cloud.REF):
             return {"sha": self.head}
         if path.endswith("/dispatches"):
+            self.assertEqual(set(payload), {"ref", "inputs"})
+            self.assertEqual(payload["ref"], cloud.REF)
+            self.assertEqual(set(payload["inputs"]), {"request"})
+            self.assertRegex(payload["inputs"]["request"], "^[0-9a-f]{32}$")
             self.request = payload["inputs"]["request"]
             self.run_info["display_title"] = "Saarang " + self.request
             return {"workflow_run_id": 123}
@@ -47,7 +57,7 @@ class HostedFixture(unittest.TestCase):
         self.assertIsNone(self.store.pending_cloud())
 
     def test_ambiguous_dispatch_does_not_retry(self):
-        def lose_response(path, payload=None):
+        def lose_response(path, payload=None, lock_fd=None):
             if payload:
                 raise TimeoutError("Lost response")
             return self.api(path)
@@ -77,8 +87,33 @@ class HostedFixture(unittest.TestCase):
             fixture.advance(self.store, self.generation)
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
 
+    def test_retry_recovers_artifact_without_redispatch(self):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", side_effect=TimeoutError):
+            fixture.advance(self.store, self.generation)
+        job = self.store.snapshot()["jobs"][0]
+        self.assertEqual(job["state"], "failed")
+        self.store = Store(self.store.path, cloud_enabled=True)
+        self.store.act(job["id"], "retry", job["approval"])
+        fixture.advance(self.store, self.generation)
+        self.store.act(job["id"], "approve", self.store.snapshot()["jobs"][0]["approval"])
+        with patch.object(cloud, "api", side_effect=self.api) as api, patch.object(cloud, "gh", self.artifact):
+            fixture.advance(self.store, self.generation)
+            self.assertEqual(api.call_count, 1)
+            self.assertTrue(api.call_args.args[0].endswith("runs/123"))
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+
+    def test_malformed_response(self):
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        with patch.object(cloud, "api", return_value={"path": None}):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record)
+        record["run"] = None
+        with patch.object(cloud, "gh", return_value='[{"workflow_runs":null}]'):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record)
+
     def test_stop_during_dispatch(self):
-        def stop(path, payload=None):
+        def stop(path, payload=None, lock_fd=None):
             result = self.api(path, payload)
             if payload:
                 self.store.power("off")
@@ -94,3 +129,224 @@ class HostedFixture(unittest.TestCase):
         self.run_info["status"] = "completed"
         with patch.object(cloud, "api", self.api):
             self.assertTrue(cloud.cancel(record))
+
+    def test_stop_between_reservation_and_send(self):
+        original = self.store.reserve_cloud
+        def stop(*args):
+            record = original(*args)
+            self.store.power("off")
+            return record
+        with patch.object(self.store, "reserve_cloud", stop), patch.object(cloud, "api", self.api):
+            self.assertFalse(fixture.advance(self.store, self.generation))
+        self.assertFalse(hasattr(self, "request"))
+        record = Store(self.store.path, cloud_enabled=True).pending_cloud()
+        self.assertEqual(cloud.cancel(record), "not dispatched")
+
+    def test_recovery_finds_second_page(self):
+        record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
+        self.run_info["display_title"] = "Saarang abc"
+        pages = [{"workflow_runs": []}, {"workflow_runs": [self.run_info]}]
+        with patch.object(cloud, "gh", return_value=json.dumps(pages)) as gh:
+            self.assertEqual(cloud.cancel(record), "success")
+            self.assertIn("--paginate", gh.call_args.args)
+
+    def test_cancel_wrong_head_and_preserve_conclusion(self):
+        record = {"run": 123, "head": "b"*40, "request": "abc", "sent": 1}
+        self.run_info.update(display_title="Saarang abc", conclusion="cancelled")
+        with patch.object(cloud, "api", self.api):
+            with self.assertRaises(cloud.CloudError):
+                cloud.find_run(record)
+            self.assertEqual(cloud.cancel(record), "cancelled")
+
+    def test_offline_local_work_after_cloud_job(self):
+        self.store.power("off")
+        local = Store(self.store.path)
+        local.file(fixture.TASK)
+        fixture.advance(local, local.power("on"))
+        self.assertEqual(local.snapshot()["jobs"][0]["state"], "design")
+
+    def test_quit_reconciles_pending_job(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc", conclusion="cancelled")
+        with patch.object(cloud, "api", self.api):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.close()
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["jobs"][0]["cloud"]["conclusion"], "cancelled")
+
+    def test_replaced_worker_tag_rejected_before_dispatch(self):
+        self.head = "a" * 40
+        with patch.object(cloud, "api", self.api):
+            fixture.advance(self.store, self.generation)
+        self.assertFalse(hasattr(self, "request"))
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "failed")
+
+    def test_crash_after_send_marker_can_be_acknowledged(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.power("off")
+        reopened = Store(self.store.path, cloud_enabled=True)
+        with self.assertRaises(Conflict):
+            reopened.power("on")
+        reopened.acknowledge_missing("abc")
+        self.assertIsNone(reopened.pending_cloud())
+        self.assertEqual(reopened.snapshot()["events"][0]["kind"], "operator confirmed absent")
+
+    def test_shutdown_retries_after_database_and_provider_errors(self):
+        runner = Runner(self.store.path, cloud_enabled=True)
+        runner.closed.set()
+        runner.wake.set()
+        runner.thread.join()
+        token = self.store.claim(self.store.power("on"))
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        errors = [subprocess.TimeoutExpired("gh", 15), cloud.CloudError("temporary"), "cancelled"]
+        with patch.object(runner.store, "power", side_effect=sqlite3.OperationalError("busy")), \
+                patch.object(cloud, "cancel", side_effect=errors), patch("saarang.server.time.sleep"):
+            with self.assertRaises(sqlite3.OperationalError):
+                runner.close()
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertTrue(runner.owner.closed)
+
+    def test_timeout_does_not_kill_recovery_thread(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", conclusion="cancelled")
+        with patch.object(cloud, "gh", side_effect=[subprocess.TimeoutExpired("gh", 15),
+                          json.dumps([{"workflow_runs": [self.run_info]}])]):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            try:
+                deadline = time.monotonic() + 4
+                while self.store.pending_cloud() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(runner.thread.is_alive())
+                self.assertIsNone(self.store.pending_cloud())
+                self.assertEqual(self.store.snapshot()["jobs"][0]["cloud"]["run"], 123)
+            finally:
+                runner.close()
+
+    def test_migration_preserves_pending_dispatch(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "old", self.head)
+        with self.store.transaction() as db:
+            db.execute("DROP TABLE sent_dispatches")
+            db.execute("DROP TABLE dispatch_inputs")
+            db.execute("PRAGMA user_version=0")
+        for _ in range(2):
+            reopened = Store(self.store.path, cloud_enabled=True)
+            self.assertEqual(reopened.pending_cloud()["sent"], 1)
+        reopened.finish_cloud("old", "success")
+        with self.assertRaises(Conflict):
+            reopened.recoverable_cloud(reopened.snapshot()["jobs"][0])
+
+    def test_invalid_dispatch_id_retains_correlation_recovery(self):
+        for identifier in (2**63, "invalid", True, -1):
+            with self.assertRaises(cloud.CloudError):
+                cloud.check_run_id(identifier)
+        def invalid(path, payload=None, lock_fd=None):
+            if payload:
+                return {"workflow_run_id": "invalid"}
+            return self.api(path)
+        with patch.object(cloud, "api", invalid):
+            fixture.advance(self.store, self.generation)
+        self.assertIsNone(self.store.pending_cloud()["run"])
+
+    def test_wrong_run_id_recovers_by_correlation(self):
+        def misroute(path, payload=None, lock_fd=None):
+            if payload:
+                self.api(path, payload)
+                return {"workflow_run_id": 456}
+            if path.endswith("/runs/456"):
+                return dict(self.run_info, id=456, display_title="other")
+            return self.api(path)
+        with patch.object(cloud, "api", misroute):
+            fixture.advance(self.store, self.generation)
+        record = self.store.pending_cloud()
+        self.assertIsNone(record["run"])
+        with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])):
+            self.assertEqual(cloud.cancel(record, self.store), "success")
+        self.assertEqual(self.store.pending_cloud()["run"], 123)
+
+    def test_legacy_main_run_reconciles(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "old", self.head)
+        self.store.mark_sent(token, "old")
+        self.store.link_cloud("old", 123)
+        self.run_info.update(display_title="Saarang old", head_branch="main", conclusion="cancelled")
+        with patch.object(cloud, "api", self.api):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.close()
+        self.assertIsNone(self.store.pending_cloud())
+
+    def test_orphaned_dispatch_cli_retains_worker_lock(self):
+        root = self.store.path.parent
+        script = root / "fake-gh"
+        script.write_text("#!" + sys.executable + "\nimport time\nfrom pathlib import Path\n"
+                          "Path(__file__).with_name('ready').touch()\ntime.sleep(1)\n")
+        script.chmod(0o700)
+        lock = self.store.path.with_name(self.store.path.name + ".worker.lock")
+        host = """
+import fcntl, sys
+from saarang import cloud
+from unittest.mock import patch
+with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", return_value=sys.argv[2]):
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    cloud.api("test", {}, lock_fd=handle.fileno())
+"""
+        process = subprocess.Popen([sys.executable, "-c", host, str(lock), str(script)])
+        try:
+            deadline = time.monotonic() + 4
+            while not (root / "ready").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((root / "ready").exists())
+        finally:
+            process.kill()
+            process.wait()
+        with lock.open("a") as handle:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_EX)
+
+    def test_shutdown_cancels_until_confirmed(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        terminal = dict(self.run_info, status="completed", conclusion="cancelled")
+        with patch.object(cloud, "api", side_effect=[self.run_info, {}, terminal]) as api:
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.close()
+        self.assertTrue(api.call_args_list[1].args[0].endswith("/cancel"))
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["jobs"][0]["cloud"]["conclusion"], "cancelled")
+
+    def test_shutdown_deadline_retains_pending_dispatch(self):
+        runner = Runner(self.store.path, cloud_enabled=True)
+        runner.closed.set()
+        runner.wake.set()
+        runner.thread.join()
+        token = self.store.claim(self.store.power("on"))
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        runner.shutdown_timeout = 0.2
+        with patch.object(cloud, "cancel", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                runner.close()
+        deadline = time.monotonic() + 1
+        while not runner.owner.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(runner.owner.closed)
+        reopened = Store(self.store.path, cloud_enabled=True)
+        with self.assertRaises(Conflict):
+            reopened.power("on")
+        with patch.object(cloud, "cancel", return_value="cancelled"):
+            recovery = Runner(self.store.path, cloud_enabled=True)
+            recovery.close()
+        self.assertIsNone(reopened.pending_cloud())

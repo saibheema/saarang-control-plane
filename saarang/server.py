@@ -5,6 +5,7 @@ import secrets
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -20,6 +21,8 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
 
 
 class Runner:
+    shutdown_timeout = 45
+
     def __init__(self, path, cloud_enabled=False):
         self.store = Store(path, cloud_enabled)
         self.owner = self.store.path.with_suffix(".runner.lock").open("a")
@@ -38,7 +41,7 @@ class Runner:
         self.idle = threading.Event()
         self.idle.set()
         self.lock = threading.Lock()
-        self.thread = threading.Thread(target=self.work)
+        self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
 
     def work(self):
@@ -48,8 +51,9 @@ class Runner:
             try:
                 record = self.store.pending_cloud()
                 if record and self.store.cloud_enabled:
-                    if cloud.cancel(record):
-                        self.store.finish_cloud(record["request"], "confirmed stopped")
+                    conclusion = cloud.cancel(record, self.store)
+                    if conclusion:
+                        self.store.finish_cloud(record["request"], conclusion)
                     else:
                         self.closed.wait(2)
                     continue
@@ -65,7 +69,8 @@ class Runner:
                 self.fault = None
                 if fixture.advance(self.store, generation):
                     self.wake.set()
-            except (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError) as error:
+            except (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError,
+                    AttributeError, subprocess.SubprocessError) as error:
                 self.fault = str(error)
             finally:
                 self.idle.set()
@@ -87,7 +92,7 @@ class Runner:
 
     def wait_worker(self):
         path = self.store.path.with_name(self.store.path.name + ".worker.lock")
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 20
         with path.open("a") as lock:
             while True:
                 try:
@@ -99,13 +104,59 @@ class Runner:
                     time.sleep(0.05)
 
     def close(self):
+        # The full shutdown has a single deadline, including any outstanding CLI calls.
+        error = []
+        deadline = time.monotonic() + self.shutdown_timeout
+        def shutdown():
+            budget = cloud.shutdown_deadline.set(deadline)
+            try:
+                self._shutdown(deadline)
+            except Exception as failure:
+                error.append(failure)
+            finally:
+                cloud.shutdown_deadline.reset(budget)
+
+        self.store.stop_requested.set()
+        task = threading.Thread(target=shutdown, daemon=True)
+        task.start()
+        task.join(max(0, deadline-time.monotonic()) + 0.1)
+        if task.is_alive():
+            raise RuntimeError("Stop unconfirmed. Restart in cloud mode to reconcile pending work.")
+        if error:
+            raise error[0]
+
+    def _shutdown(self, deadline):
         try:
-            self.power("off")
+            try:
+                self.power("off")
+            finally:
+                self.closed.set()
+                self.wake.set()
+                self.thread.join(max(0, deadline-time.monotonic()))
+                if self.thread.is_alive():
+                    raise RuntimeError("Worker stop unconfirmed")
+                if self.store.cloud_enabled:
+                    self.reconcile_shutdown(deadline)
         finally:
-            self.closed.set()
-            self.wake.set()
-            self.thread.join()
             self.owner.close()
+
+    def reconcile_shutdown(self, deadline):
+        while time.monotonic() < deadline:
+            try:
+                record = self.store.pending_cloud()
+                if not record:
+                    return
+                conclusion = cloud.cancel(record, self.store)
+                if time.monotonic() >= deadline:
+                    break
+                if conclusion:
+                    self.store.finish_cloud(record["request"], conclusion)
+                    return
+            except (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError,
+                    AttributeError, subprocess.SubprocessError) as error:
+                self.fault = str(error)
+            time.sleep(max(0, min(2, deadline-time.monotonic())))
+        raise RuntimeError("Cloud stop unconfirmed. Restart in cloud mode to reconcile.")
 
     def request(self, route, payload):
         if route == "/power":

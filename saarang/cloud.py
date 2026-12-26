@@ -7,21 +7,25 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 
 from . import fixture
 
 REPO = "saibheema/saarang-control-plane"
+REF = "saarang-worker-v1"
+WORKER_SHA = "e59ee886a0a0586557e5933a53f4715dac450b40"
 BASE = f"repos/{REPO}"
 WORKFLOW = f"{BASE}/actions/workflows/fixture.yml"
 RUNS = f"{BASE}/actions/runs"
+shutdown_deadline = ContextVar("shutdown_deadline", default=None)
 
 
 class CloudError(RuntimeError):
     pass
 
 
-def gh(*args, payload=None):
+def gh(*args, payload=None, lock_fd=None):
     binary = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
     if not binary:
         raise CloudError("Install and sign in to GitHub CLI")
@@ -29,26 +33,44 @@ def gh(*args, payload=None):
     command = [binary, *args]
     if payload is not None:
         command.extend(["--input", "-"])
-    result = subprocess.run(command, input=json.dumps(payload) if payload is not None else "",
-                            text=True, capture_output=True, timeout=15, env=env)
+    deadline = shutdown_deadline.get()
+    timeout = min(15, deadline-time.monotonic()) if deadline is not None else 15
+    if timeout <= 0:
+        raise CloudError("Shutdown deadline reached")
+    try:
+        result = subprocess.run(command, input=json.dumps(payload) if payload is not None else "",
+                                text=True, capture_output=True, timeout=timeout, env=env,
+                                pass_fds=() if lock_fd is None else (lock_fd,))
+    except subprocess.TimeoutExpired as error:
+        raise CloudError("GitHub CLI timed out") from error
     if result.returncode:
         raise CloudError("GitHub request failed. Check CLI sign-in and repository access.")
     return result.stdout
 
 
-def api(path, payload=None):
-    output = gh("api", path, payload=payload)
+def api(path, payload=None, lock_fd=None):
+    output = gh("api", path, payload=payload, lock_fd=lock_fd)
     return json.loads(output) if output.strip() else {}
 
 
-def checked_run(record, run):
-    if (run["event"] != "workflow_dispatch" or run["head_branch"] != "main"
+def check_run_id(identifier):
+    if type(identifier) is not int or not 1 <= identifier < 2**63:
+        raise CloudError("Invalid run identifier")
+    return identifier
+
+
+def checked_run(record, run, verify_head=True):
+    if (not isinstance(run, dict) or not isinstance(run.get("path"), str)
+            or not isinstance(run.get("status"), str)
+            or (run["status"] == "completed" and not isinstance(run.get("conclusion"), str))):
+        raise CloudError("Invalid workflow response")
+    refs = (REF,) if verify_head else (REF, "main")
+    if (run["event"] != "workflow_dispatch" or run["head_branch"] not in refs
             or run["path"].split("@")[0] != ".github/workflows/fixture.yml"
             or run["display_title"] != "Saarang " + record["request"]
-            or run["head_sha"] != record["head"]):
+            or (verify_head and run["head_sha"] != record["head"])):
         raise CloudError("GitHub run identity mismatch")
-    if type(run["id"]) is not int or run["id"] < 1:
-        raise CloudError("Invalid run identifier")
+    check_run_id(run["id"])
     if record["run"] and run["id"] != record["run"]:
         raise CloudError("Unexpected run identifier")
     return run
@@ -70,39 +92,62 @@ def download(record):
     return {**evidence, "cloud": {k: record[k] for k in ("request", "run", "head")}}
 
 
-def find_run(record):
+def find_run(record, verify_head=True):
     if record["run"]:
-        return checked_run(record, api(f"{RUNS}/{record['run']}"))
-    runs = api(f"{WORKFLOW}/runs?event=workflow_dispatch&branch=main&per_page=100")
-    matches = [run for run in runs["workflow_runs"]
+        return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
+    branch = f"&branch={REF}" if verify_head else ""
+    pages = json.loads(gh("api", "--paginate", "--slurp",
+                          f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100"))
+    if not isinstance(pages, list) or not pages or any(
+            not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list)
+            for page in pages):
+        raise CloudError("Invalid workflow list")
+    matches = [run for page in pages for run in page["workflow_runs"]
                if run["display_title"] == "Saarang " + record["request"]]
     if len(matches) > 1:
         raise CloudError("Ambiguous dispatch, inspect GitHub Actions")
-    return checked_run(record, matches[0]) if matches else None
+    return checked_run(record, matches[0], verify_head) if matches else None
 
 
-def cancel(record):
-    """An ambiguous or unfinished dispatch stays pending until confirmed terminal."""
+def recover(record):
     run = find_run(record)
+    if run["status"] != "completed" or run["conclusion"] != "success":
+        raise CloudError("Previous run is no longer successful")
+    return download(record)
+
+
+def cancel(record, store=None):
+    """An ambiguous or unfinished dispatch stays pending until confirmed terminal."""
+    if not record["sent"]:
+        return "not dispatched"
+    run = find_run(record, verify_head=False)
     if not run:
-        return False
+        return None
+    if not record["run"] and store:
+        store.link_cloud(record["request"], run["id"])
     if run["status"] == "completed":
-        return True
+        return run["conclusion"]
     api(f"{RUNS}/{run['id']}/cancel", {})
-    return False
+    return None
 
 
-def dispatch(store, token, active):
-    head = api(f"{BASE}/commits/main")["sha"]
-    if not re.fullmatch("[0-9a-f]{40}", head):
-        raise CloudError("Invalid source commit")
+def dispatch(store, token, active, lock_fd):
+    head = api(f"{BASE}/commits/{REF}")["sha"]
+    if head != WORKER_SHA:
+        raise CloudError("Worker tag does not match the approved commit")
     request_id = uuid.uuid4().hex
     if not active():
         raise CloudError("Claim revoked before dispatch")
     record = store.reserve_cloud(token, request_id, head)
-    result = api(f"{WORKFLOW}/dispatches", {"ref": "main", "inputs": {"request": request_id}})
-    if result.get("workflow_run_id"):
-        record["run"] = result["workflow_run_id"]
+    with store.dispatch_lock:
+        if not active():
+            raise CloudError("Claim revoked before dispatch")
+        store.mark_sent(token, request_id)
+        result = api(f"{WORKFLOW}/dispatches", {"ref": REF, "inputs": {"request": request_id}},
+                     lock_fd=lock_fd)
+    if "workflow_run_id" in result:
+        record["run"] = check_run_id(result["workflow_run_id"])
+        find_run(record)
         store.link_cloud(request_id, record["run"])
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:

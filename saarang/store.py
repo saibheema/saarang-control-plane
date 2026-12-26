@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS dispatches (
     request TEXT PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
     head TEXT NOT NULL, run INTEGER UNIQUE, conclusion TEXT
 );
+CREATE TABLE IF NOT EXISTS sent_dispatches (
+    request TEXT PRIMARY KEY REFERENCES dispatches(request)
+);
+CREATE TABLE IF NOT EXISTS dispatch_inputs (
+    request TEXT PRIMARY KEY REFERENCES dispatches(request), revision INTEGER NOT NULL
+);
 """
 
 class Conflict(ValueError):
@@ -94,12 +100,18 @@ class Store:
     def __init__(self, path, cloud_enabled=False):
         self.cloud_enabled = cloud_enabled
         self.stop_requested = threading.Event()
+        self.dispatch_lock = threading.RLock()
         self.boot = boot_id()
         self.path = Path(path).resolve()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            # Existing journals predate the send marker. Treat them as possibly sent.
+            if not db.execute("PRAGMA user_version").fetchone()[0]:
+                db.execute("INSERT OR IGNORE INTO sent_dispatches SELECT request FROM dispatches")
+                db.execute("PRAGMA user_version=1")
+                db.commit()
 
     @contextmanager
     def transaction(self):
@@ -196,6 +208,10 @@ class Store:
     def power(self, mode, expected=None):
         if mode == "off":
             self.stop_requested.set()
+        with self.dispatch_lock:
+            return self._power(mode, expected)
+
+    def _power(self, mode, expected):
         with self.transaction() as db:
             now = lease_time()
             machine = self._machine(db, now)
@@ -240,10 +256,9 @@ class Store:
                 return None
             if db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
                 return None
-            if not self.cloud_enabled and db.execute("SELECT 1 FROM cloud_jobs LIMIT 1").fetchone():
-                raise Conflict("Start the cloud-enabled app to use this database")
             row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued')
-                                ORDER BY state,id LIMIT 1""").fetchone()
+                                AND (? OR id NOT IN (SELECT job FROM cloud_jobs))
+                                ORDER BY state,id LIMIT 1""", (self.cloud_enabled,)).fetchone()
             if not row:
                 return None
             state = "planning" if row["state"] == "queued" else "building"
@@ -302,30 +317,68 @@ class Store:
     def reserve_cloud(self, token, request, head):
         with self.transaction() as db:
             self._machine(db)
-            row = db.execute("SELECT id FROM jobs WHERE claim=? AND state='building'", (token,)).fetchone()
+            row = db.execute("SELECT id,revision FROM jobs WHERE claim=? AND state='building'", (token,)).fetchone()
             if not row:
                 raise Conflict("Cloud claim revoked")
             db.execute("INSERT INTO dispatches(request,job,head) VALUES (?,?,?)",
                        (request, row["id"], head))
+            db.execute("INSERT INTO dispatch_inputs VALUES (?,?)", (request, row["revision"]))
             event(db, row["id"], "dispatch", {"request": request, "head": head})
             return {"request": request, "head": head, "run": None}
 
     def link_cloud(self, request, run):
+        cloud.check_run_id(run)
         with self.transaction() as db:
             db.execute("UPDATE dispatches SET run=? WHERE request=?", (run, request))
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
             event(db, row["job"], "cloud started", {"run": run})
 
+    def mark_sent(self, token, request):
+        with self.transaction() as db:
+            self._machine(db)
+            if self.stop_requested.is_set() or not db.execute(
+                    """SELECT 1 FROM dispatches JOIN jobs ON jobs.id=dispatches.job
+                       WHERE request=? AND claim=? AND state='building'""", (request, token)).fetchone():
+                raise Conflict("Cloud claim revoked")
+            db.execute("INSERT INTO sent_dispatches VALUES (?)", (request,))
+
     def finish_cloud(self, request, conclusion):
         with self.transaction() as db:
-            db.execute("UPDATE dispatches SET conclusion=? WHERE request=?", (conclusion, request))
+            updated = db.execute("""UPDATE dispatches SET conclusion=?
+                                  WHERE request=? AND conclusion IS NULL""", (conclusion, request))
+            if not updated.rowcount:
+                return
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
             event(db, row["job"], "cloud ended", {"conclusion": conclusion})
 
     def pending_cloud(self):
         with self.transaction() as db:
-            row = db.execute("SELECT * FROM dispatches WHERE conclusion IS NULL").fetchone()
+            row = db.execute("""SELECT *,request IN (SELECT request FROM sent_dispatches) AS sent
+                                FROM dispatches WHERE conclusion IS NULL""").fetchone()
             return dict(row) if row else None
+
+    def recoverable_cloud(self, job):
+        with self.transaction() as db:
+            record = db.execute("""SELECT d.*,i.revision FROM dispatches d LEFT JOIN dispatch_inputs i
+                                   ON d.request=i.request WHERE d.job=?
+                                   ORDER BY d.rowid DESC LIMIT 1""",
+                                (job["id"],)).fetchone()
+            if record and record["revision"] is None and record["conclusion"] == "success":
+                raise Conflict("Legacy run lacks a verified revision. Review its history before a new job.")
+            if record and record["revision"] == job["revision"] and record["conclusion"] == "success":
+                return dict(record)
+            return None
+
+    def acknowledge_missing(self, request):
+        """Only for an operator who independently checked the project's Actions history."""
+        with self.transaction() as db:
+            machine = self._machine(db)
+            row = db.execute("SELECT * FROM dispatches WHERE request=?", (request,)).fetchone()
+            if machine["mode"] != "off" or not row or row["run"] or row["conclusion"]:
+                raise Conflict("Only unresolved dispatches without a run ID can be acknowledged")
+            db.execute("UPDATE dispatches SET conclusion='operator confirmed absent' WHERE request=?",
+                       (request,))
+            event(db, row["job"], "operator confirmed absent", {"request": request})
 
     def _execute(self, token, lock_fd):
         with self.transaction() as db:
@@ -345,7 +398,11 @@ class Store:
                 if remote and not self.cloud_enabled:
                     raise Conflict("Cloud execution is disabled")
                 if remote:
-                    result = cloud.dispatch(self, token, lambda: self._cloud_active(token))
+                    previous = self.recoverable_cloud(row)
+                    if previous:
+                        result = cloud.recover(previous)
+                    else:
+                        result = cloud.dispatch(self, token, lambda: self._cloud_active(token), lock_fd)
                 else:
                     result = fixture.build(lock_fd, lambda: self._active(token))
                 passed = result.get("passed") is True and fixture.valid(result)

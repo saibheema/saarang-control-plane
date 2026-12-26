@@ -46,7 +46,7 @@ def _run(runner, cancel):
         data = runner.snapshot()
         if data["mode"] == "off":
             job = data["jobs"][0]
-            if cancel and job["state"] != "interrupted":
+            if cancel and (job["state"] != "interrupted" or job["cloud"]["conclusion"] != "cancelled"):
                 raise RuntimeError("Cancellation did not interrupt the job")
             print(json.dumps({"state": job["state"], "mode": data["mode"],
                               "cloud": job["cloud"]}))

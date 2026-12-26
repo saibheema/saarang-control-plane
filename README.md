@@ -22,9 +22,23 @@ sh mac/build.sh
 open mac/.build/Saarang.app
 ```
 
-The app starts Off. Choose **Use sample task**, **Create job**, then **On**. Approve the plan, inspect the diff and evidence, and create a demo draft. Use **Off** to stop processing. The app keeps the local queue in `~/.saarang/demo.sqlite`. The build is signed for local use. Cloud execution and real tracker connections are future milestones.
+The app starts Off. Choose **Use sample task**, **Create job**, then **On**. Approve the plan, inspect the diff and evidence, and create a demo draft. Use **Off** to stop processing. The app keeps the local queue in `~/.saarang/demo.sqlite`. The build is signed for local use.
 
 The desktop uses a private loopback API and a per-launch session. For browser development, use `python3 -m saarang serve` and open the printed local URL. Treat the URL as a credential. To run the UI test, install Playwright in a separate development environment and make its Node package available to `tests/desktop.cjs`.
+
+## GitHub-hosted fixture
+
+The optional GitHub Actions worker runs the same built-in fixture in the public Saarang repository. It sends a random correlation ID to the `saarang-worker-v1` tag, checks the workflow and commit and retrieves a matching evidence artifact. The draft is still simulated. This mode requires GitHub CLI access to dispatch the workflow in `saibheema/saarang-control-plane`.
+
+```sh
+open mac/.build/Saarang.app --args --cloud
+```
+
+Choose **GitHub Actions** as the execution target when filing the sample. Use **Off** to stop processing. A pending dispatch remains recorded until the provider confirms termination. If connectivity fails, restart in cloud mode to reconcile the outstanding run. A missing dispatch response is never retried automatically.
+
+The [successful pilot](https://github.com/saibheema/saarang-control-plane/actions/runs/51997319347) returned five passing candidate checks. A [second pilot](https://github.com/saibheema/saarang-control-plane/actions/runs/51997386635) confirmed cancellation. The GCP deployment, live tracker integration and real PR publishing are future milestones.
+
+If a crash leaves an ambiguous dispatch with no run ID, check the job history for the correlation ID and inspect GitHub Actions for that exact ID. After confirming that no run exists, quit the app and run `python3 -m saarang acknowledge-missing --request ID` against the affected database. Use `--db PATH` for a pilot journal. This checks GitHub again and records the operator's decision. It never resubmits the job.
 
 ## Development reviews
 
