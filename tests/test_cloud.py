@@ -153,6 +153,33 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "gh", return_value='[{"workflow_runs":null}]'):
             with self.assertRaises(cloud.CloudError):
                 cloud.cancel(record)
+        with patch.object(cloud, "gh", return_value='[{"total_count":1,"workflow_runs":[]}]'):
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(record)
+
+    def test_conflicting_cancellation_observations_keep_pending(self):
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        self.run_info.update(display_title="Saarang abc", run_attempt=2)
+        with patch.object(cloud, "api", return_value=dict(self.run_info, run_attempt=1)):
+            self.assertIsNone(cloud.cancel(record, self.store))
+
+    def test_cancellation_attempted_for_all_matches(self):
+        record = {"run": None, "head": self.head, "request": "abc", "sent": 1}
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        pages = json.dumps([{"workflow_runs":[self.run_info, dict(self.run_info, id=456)]}])
+        with patch.object(cloud, "gh", return_value=pages), \
+                patch.object(cloud, "api", side_effect=[cloud.CloudError("failed"), {}]) as api:
+            self.assertIsNone(cloud.cancel(record))
+            self.assertEqual(api.call_count, 2)
+
+    def test_recovery_persists_uncertainty_before_lookup(self):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "download", side_effect=TimeoutError):
+            fixture.advance(self.store, self.generation)
+        record = self.store.recoverable_cloud(self.store.snapshot()["jobs"][0])
+        with patch.object(cloud, "api", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                cloud.recover(record, store=self.store)
+        self.assertIsNotNone(Store(self.store.path).pending_cloud())
 
     def test_stop_during_dispatch(self):
         def stop(path, payload=None, lock_fd=None):
