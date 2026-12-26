@@ -58,6 +58,8 @@ def gh(*args, payload=None, lock_fd=None):
                                 text=True, capture_output=True, timeout=timeout, env=env,
                                 pass_fds=() if lock_fd is None else (lock_fd,))
     except subprocess.TimeoutExpired as error:
+        if "--slurp" in args and error.stdout:
+            raise IncompletePages(error.stdout) from error
         raise CloudError("GitHub CLI timed out") from error
     if result.returncode:
         if "--slurp" in args and result.stdout:
@@ -89,15 +91,15 @@ def checked_run(record, run, verify_head=True):
             "neutral", "action_required", "stale", "startup_failure"):
         raise CloudError("Unknown workflow conclusion")
     ref = record.get("ref", REF)
+    check_run_id(run["id"])
+    if record["run"] and run["id"] != record["run"]:
+        raise CloudError("Unexpected run identifier")
     refs = ("main", REF) if ref == "legacy" else (ref,)
     if (run["event"] != "workflow_dispatch" or run["head_branch"] not in refs
             or run["path"].split("@")[0] != ".github/workflows/fixture.yml"
             or run["display_title"] != "Saarang " + record["request"]
             or run["head_sha"] != record["head"]):
         raise IdentityMismatch("GitHub run identity mismatch")
-    check_run_id(run["id"])
-    if record["run"] and run["id"] != record["run"]:
-        raise CloudError("Unexpected run identifier")
     return run
 
 
@@ -118,6 +120,29 @@ def download(record):
     return {**evidence, "cloud": {k: record[k] for k in ("request", "run", "head")}}
 
 
+def partial_pages(output):
+    """Read complete JSON objects from a truncated paginated CLI response."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", errors="replace")
+    raw = output.lstrip()
+    if not raw.startswith("["):
+        raise CloudError("Invalid workflow list")
+    decoder = json.JSONDecoder()
+    pages = []
+    raw = raw[1:].lstrip()
+    while raw:
+        try:
+            page, end = decoder.raw_decode(raw)
+        except ValueError:
+            break
+        pages.append(page)
+        raw = raw[end:].lstrip()
+        if not raw.startswith(","):
+            break
+        raw = raw[1:].lstrip()
+    return pages
+
+
 def matching_runs(record, absence_check=False):
     ref = record.get("ref", REF)
     if ref == "legacy" and not absence_check:
@@ -130,7 +155,11 @@ def matching_runs(record, absence_check=False):
     except IncompletePages as error:
         output = error.output
         failed = True
-    pages = json.loads(output)
+    try:
+        pages = json.loads(output)
+    except ValueError:
+        pages = partial_pages(output)
+        failed = True
     if not isinstance(pages, list) or not pages:
         raise CloudError("Invalid workflow list")
     valid = [page for page in pages if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list)]

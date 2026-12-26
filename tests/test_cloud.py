@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from saarang import cloud, fixture
+from saarang.cloud import gh as cli
 from saarang.server import Runner
 from saarang.store import Conflict, Store, lease_time
 
@@ -223,6 +224,18 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
         self.assertEqual(self.store.pending_cloud()["run"], 123)
+
+    def test_timeout_preserves_complete_first_page(self):
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        raw = "[" + json.dumps({"workflow_runs":[self.run_info]}) + ',{"workflow'
+        timeout = subprocess.TimeoutExpired("gh", 15, output=raw.encode())
+        with patch.object(subprocess, "run", side_effect=timeout), \
+                patch.object(cloud.shutil, "which", return_value="gh"), \
+                patch.object(cloud, "gh", cli):
+            # The fixture's default provider is replaced by the real CLI adapter below.
+            with self.assertRaises(cloud.PartialListing) as error:
+                cloud.matching_runs({"request":"abc","run":None,"head":self.head})
+        self.assertEqual(error.exception.matches[0]["id"], 123)
 
     def test_legacy_discovery_requires_operator_selection(self):
         token = self.store.claim(self.generation)
