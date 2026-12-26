@@ -1,6 +1,5 @@
 import json
 import fcntl
-import shlex
 import sys
 import sqlite3
 import subprocess
@@ -677,6 +676,23 @@ class HostedFixture(unittest.TestCase):
             self.assertEqual(cloud.cancel(record, self.store), "success")
         self.assertEqual(self.store.snapshot()["events"][0]["kind"], "cloud link corrected")
 
+    def test_repair_preserves_attempt_without_ref(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 456)
+        self.store.observe_matches("abc", [], [456])
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO observed_attempts VALUES (456,2)")
+        self.run_info.update(display_title="Saarang abc")
+        self.store.repair_cloud_link(self.store.pending_cloud(), self.run_info)
+        reopened = Store(self.store.path)
+        self.assertIn(456, reopened.duplicate_ids("abc"))
+        with self.assertRaises(Conflict):
+            reopened.retire_unverified("abc", 456)
+        with patch.object(cloud, "api", side_effect=[self.run_info, cloud.CloudError("Unavailable")]):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
     def test_repair_rejects_active_run(self):
         from saarang.__main__ import main
         token = self.store.claim(self.generation)
@@ -1158,6 +1174,21 @@ class HostedFixture(unittest.TestCase):
             fixture.advance(self.store, self.generation)
         self.assertIsNotNone(self.store.pending_cloud())
 
+    def test_tagged_dispatch_cannot_cancel_unverified_main_run(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.observe_matches("abc", [], [456])
+        reopened = Store(self.store.path)
+        other = dict(self.run_info, display_title="Saarang abc", id=456, head_branch="main",
+                     status="queued", conclusion=None)
+        with patch.object(cloud, "gh", return_value='[{"total_count":0,"workflow_runs":[]}]'), \
+                patch.object(cloud, "api", return_value=other), \
+                patch.object(cloud, "request_cancellation") as cancel:
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+            cancel.assert_not_called()
+        self.assertIsNone(reopened.pending_cloud()["run"])
+
     def test_unrelated_main_run_cannot_clear_tagged_dispatch(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
@@ -1265,9 +1296,7 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
 
     def test_desktop_pipe_closes_during_dispatch(self):
         root = self.store.path.parent
-        script = root / "gh"
         fixture_cli = root / "fake_cli.py"
-        script.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fixture_cli))} "$@"\n')
         fixture_cli.write_text(f"""import json, sys, time
 from pathlib import Path
 root = Path({str(root)!r})
@@ -1287,12 +1316,16 @@ else:
     else:
         print(json.dumps(run))
 """)
-        script.chmod(0o700)
         host = """
 from pathlib import Path
 from unittest.mock import patch
 from saarang import server
-import sys
+import sys, subprocess
+run = subprocess.run
+def launch(command, **kwargs):
+    if command[0] == "fixture-gh":
+        command = [sys.executable, sys.argv[2], *command[1:]]
+    return run(command, **kwargs)
 server.Runner.shutdown_timeout = 0.5
 start = server.create_server
 def create(*args):
@@ -1300,10 +1333,11 @@ def create(*args):
     if sys.argv[3] == "on":
         instance.runner.power("on")
     return instance
-with patch.object(server, "create_server", create), patch("shutil.which", return_value=sys.argv[2]):
+with patch.object(server, "create_server", create), patch("shutil.which", return_value="fixture-gh"), \
+        patch("subprocess.run", launch):
     server.serve(Path(sys.argv[1]), desktop=True, cloud_enabled=True)
 """
-        command = [sys.executable, "-c", host, str(self.store.path), str(script)]
+        command = [sys.executable, "-c", host, str(self.store.path), str(fixture_cli)]
         with subprocess.Popen([*command, "on"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as process:
             try:
@@ -1312,11 +1346,17 @@ with patch.object(server, "create_server", create), patch("shutil.which", return
                     if process.poll() is not None:
                         self.fail(process.stderr.read().decode())
                     time.sleep(0.02)
-                self.assertTrue((root / "requests").exists())
+                if not (root / "requests").exists():
+                    job = self.store.snapshot()["jobs"][0]
+                    self.fail(f"Dispatch did not start. State {job['state']}, evidence {job['evidence']}")
                 process.stdin.close()
                 self.assertNotEqual(process.wait(4), 0)
                 self.assertIn(b"unconfirmed", process.stderr.read())
                 self.assertIsNotNone(self.store.pending_cloud())
+                lock_path = self.store.path.with_name(self.store.path.name + ".worker.lock")
+                with lock_path.open("a") as lock:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
                 (root / "release").touch()
                 if process.poll() is None:

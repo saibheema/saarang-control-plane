@@ -50,7 +50,8 @@ def main():
                 if not args.run or args.run not in store.duplicate_ids(args.request):
                     parser.error("Specify the recorded unverified run ID with --run")
                 try:
-                    cloud.find_run({**record, "ref": "legacy", "run": cloud.check_run_id(args.run)}, store=store)
+                    ref = "legacy" if record["historical"] else record["ref"]
+                    cloud.find_run({**record, "ref": ref, "run": cloud.check_run_id(args.run)}, store=store)
                 except cloud.IdentityMismatch:
                     store.retire_unverified(args.request, args.run)
                     return

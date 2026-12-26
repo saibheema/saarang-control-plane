@@ -430,7 +430,9 @@ def cancel(record, store=None):
             else:
                 ref = store.observed_ref(run_id) if store else None
                 # Older journals may lack the ref of a secondary run.
-                fallback = record.get("ref", REF) if run_id == record["run"] else "legacy"
+                fallback = record.get("ref", REF)
+                if record.get("historical") and run_id != record["run"]:
+                    fallback = "legacy"
                 identity = {**record, "run": run_id, "ref": ref or fallback}
                 raw = api(f"{RUNS}/{run_id}")
                 try:

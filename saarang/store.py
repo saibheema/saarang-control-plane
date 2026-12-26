@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS dispatch_inputs (
 CREATE TABLE IF NOT EXISTS dispatch_refs (
     request TEXT PRIMARY KEY REFERENCES dispatches(request), ref TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS legacy_dispatches (
+    request TEXT PRIMARY KEY REFERENCES dispatches(request)
+);
 CREATE TABLE IF NOT EXISTS duplicate_runs (
     request TEXT REFERENCES dispatches(request), run INTEGER NOT NULL, PRIMARY KEY(request,run)
 );
@@ -433,11 +436,9 @@ class Store:
             # An unverified historical link can be retired after the CLI disproves it.
             # Never discard an independently verified observation.
             db.execute("""DELETE FROM duplicate_runs WHERE request=? AND run=?
-                          AND NOT EXISTS (SELECT 1 FROM observed_refs WHERE run=?)""",
-                       (record["request"], record["run"], record["run"]))
-            if not db.execute("SELECT 1 FROM observed_attempts WHERE run=?", (record["run"],)).fetchone():
-                db.execute("DELETE FROM duplicate_runs WHERE request=? AND run=?",
-                           (record["request"], record["run"]))
+                          AND NOT EXISTS (SELECT 1 FROM observed_refs WHERE run=?)
+                          AND NOT EXISTS (SELECT 1 FROM observed_attempts WHERE run=?)""",
+                       (record["request"], record["run"], record["run"], record["run"]))
             event(db, record["job"], "cloud link corrected", {"previous": record["run"], "run": run})
 
     def reopen_cloud(self, request):
@@ -472,7 +473,9 @@ class Store:
         with self.transaction() as db:
             job = db.execute("""SELECT job FROM dispatches WHERE request=? AND conclusion IS NULL
                                 AND (run IS NULL OR run<>?)""", (request, run_id)).fetchone()
-            if not job or db.execute("SELECT 1 FROM observed_refs WHERE run=?", (run_id,)).fetchone():
+            if not job or db.execute("""SELECT 1 FROM observed_refs WHERE run=?
+                                      UNION SELECT 1 FROM observed_attempts WHERE run=?""",
+                                     (run_id, run_id)).fetchone():
                 raise Conflict("Only unverified, non-primary runs can be removed")
             removed = db.execute("DELETE FROM duplicate_runs WHERE request=? AND run=?",
                                  (request, run_id)).rowcount
@@ -483,7 +486,8 @@ class Store:
 
     def pending_cloud(self):
         with self.transaction() as db:
-            row = db.execute("""SELECT d.*,r.ref,d.request IN (SELECT request FROM sent_dispatches) AS sent
+            row = db.execute("""SELECT d.*,r.ref,d.request IN (SELECT request FROM sent_dispatches) AS sent,
+                                d.request IN (SELECT request FROM legacy_dispatches) AS historical
                                 FROM dispatches d JOIN dispatch_refs r ON d.request=r.request
                                 WHERE conclusion IS NULL""").fetchone()
             return dict(row) if row else None
@@ -506,8 +510,10 @@ class Store:
         if ref not in ("main", cloud.REF):
             raise Conflict("Invalid historical worker ref")
         with self.transaction() as db:
-            db.execute("UPDATE dispatch_refs SET ref=? WHERE request=? AND ref='legacy'",
-                       (ref, request))
+            changed = db.execute("UPDATE dispatch_refs SET ref=? WHERE request=? AND ref='legacy'",
+                                 (ref, request))
+            if changed.rowcount:
+                db.execute("INSERT OR IGNORE INTO legacy_dispatches VALUES (?)", (request,))
 
     def bind_legacy_run(self, request, verified):
         with self.transaction() as db:
@@ -517,6 +523,7 @@ class Store:
             if not current:
                 raise Conflict("Legacy dispatch changed")
             self._observe(db, verified)
+            db.execute("INSERT OR IGNORE INTO legacy_dispatches VALUES (?)", (request,))
             db.execute("UPDATE dispatches SET run=? WHERE request=?", (verified["id"], request))
             db.execute("UPDATE dispatch_refs SET ref=? WHERE request=?", (verified["head_branch"], request))
             event(db, current["job"], "legacy run linked", {"run": verified["id"], "ref": verified["head_branch"]})
