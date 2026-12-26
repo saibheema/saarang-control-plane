@@ -44,9 +44,13 @@ Set `SAARANG_TEST_FILES` to the comma-separated paths of immutable helpers withi
 
 For an interrupted Docker create, Saarang checks the daemon, worker name and unique ownership label before saving the discovered container ID and removing the container. If Docker reports no matching container, quit Saarang and inspect Docker Desktop. After confirming the worker is absent, use `python3 -m saarang acknowledge-worker --request WORKER_NAME` with the affected `--db PATH`. This checks the recorded name and label independently and only clears a reservation without a container ID.
 
+Recovery uses one 30-second startup budget for Docker inspection, cleanup and the worker lock. If a create returns an ID before ownership can be verified, the journal retains that ID until the original daemon confirms the matching container. Numeric comparisons distinguish JSON integers from decimals. Passing results establish behavior for the configured cases.
+
 ## Draft PR pilot
 
 Set `SAARANG_PUBLISH=1` and `SAARANG_GITHUB_BOT` to the expected App login, such as `saarang[bot]`. Supply a short-lived GitHub App JWT in Keychain under `Saarang GitHub App`, account `jwt`. Saarang checks the authenticated App slug and the repository installation before requesting a token scoped to that repository. Recovery requests read-only access. Refresh the JWT when it expires. The installation needs repository contents and pull request write permissions. **Create draft PR** checks the current ticket, approved evidence, mapped repository and base commit before queuing a draft. The runner records intent before creating the branch and PR. If a response is lost, **Reconcile draft** looks up the exact branch and PR. If the expected object is missing, check GitHub before selecting **Confirm absence**. This performs a read-only check and records the result. Another write requires a new approval. When an issue changes after branch creation and before a draft request, **Retire attempt** checks GitHub and Linear, records the branch in activity and allows a new revision. The publisher is tested with simulated GitHub responses.
+
+The runner checks the ticket and verification settings again before creating the branch and draft. If GitHub advances the base, reconciliation verifies the original parent and approved tree, then displays a warning on the draft. Review the current base before merging.
 
 ## GitHub-hosted fixture
 

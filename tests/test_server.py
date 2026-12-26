@@ -144,7 +144,7 @@ class Desktop(unittest.TestCase):
         node = {"id": ticket.id, "identifier": ticket.identifier, "title": ticket.title,
                 "description": ticket.description, "url": ticket.url, "updatedAt": ticket.updated_at,
                 "team": {"id": ticket.team}, "archivedAt": None, "state": {"type": "unstarted"},
-                "labels": {"nodes": [{"name": "saarang"}]}}
+                "labels": {"nodes": [{"name": "saarang"}], "pageInfo": {"hasNextPage": False}}}
         issues = {"nodes": [node], "pageInfo": {"hasNextPage": False}}
         response = {"data": {"team": {"id": ticket.team, "issues": issues}}}
         with patch.dict("os.environ", LINEAR_TEAM_ID=ticket.team), \
@@ -285,6 +285,28 @@ class Desktop(unittest.TestCase):
             connection.shutdown(socket.SHUT_WR)
             self.assertIn(b"400", connection.recv(1024))
         self.assertEqual(self.request("/snapshot")["mode"], "off")
+
+    def test_startup_uses_one_recovery_deadline_and_releases_owner_on_failure(self):
+        from saarang import project
+        path = self.server.runner.store.path.with_name("startup.sqlite")
+        store = type(self.server.runner.store)(path)
+        name = "saarang-" + "a"*32
+        store.track_worker(name, True, {"container": "b"*64})
+        budgets = []
+        def cleanup(*args):
+            budgets.append(project.recovery_deadline.get())
+            if len(budgets) == 2:
+                with patch.object(project.time, "monotonic", return_value=budgets[0]):
+                    project.docker_timeout(5)
+        with patch.object(project, "cleanup", side_effect=cleanup):
+            with self.assertRaisesRegex(project.PlanningError, "deadline"):
+                Runner(path)
+        self.assertEqual(len(budgets), 2)
+        self.assertEqual(budgets[0], budgets[1])
+        self.assertIsNone(project.recovery_deadline.get())
+        self.assertEqual(store.pending_workers(), [name])
+        store.track_worker(name, False)
+        Runner(path).close()
 
     def test_relaunch_waits_for_orphan(self):
         path = self.server.runner.store.path.with_name("recovery.sqlite")

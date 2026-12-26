@@ -14,12 +14,26 @@ import subprocess
 import tempfile
 import time
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import quote
 
 
 class PlanningError(RuntimeError):
     pass
+
+
+recovery_deadline = ContextVar("recovery_deadline", default=None)
+
+
+def docker_timeout(limit):
+    deadline = recovery_deadline.get()
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise PlanningError("Docker recovery deadline reached")
+    return min(limit, remaining)
 
 
 def read_json(text):
@@ -338,6 +352,8 @@ def verify(files, plan, active, lock_fd, track=None):
                     track(name, False)
                 raise
             if track:
+                # Preserve a returned ID even if the socket changes before ownership verification.
+                track(name, True, {**reservation, "observed": identifier})
                 if owned_worker(docker, name, reservation) != identifier:
                     raise PlanningError("Cannot confirm Docker creation on the selected daemon")
                 worker = {**reservation, "container": identifier}
@@ -385,11 +401,11 @@ def docker_env():
 def docker_target(docker, host=None):
     if not host:
         host = subprocess.check_output([docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
-                                       text=True, timeout=4).strip()
+                                       text=True, timeout=docker_timeout(4)).strip()
     if not host.startswith("unix:///"):
         raise PlanningError("Verification requires a local Docker socket")
     daemon = subprocess.check_output([docker, "--host", host, "info", "--format", "{{.ID}}"],
-                                     text=True, timeout=4, env=docker_env()).strip()
+                                     text=True, timeout=docker_timeout(4), env=docker_env()).strip()
     if not daemon:
         raise PlanningError("Docker daemon identity is unavailable")
     return {"host": host, "daemon": daemon}
@@ -410,7 +426,7 @@ def owned_worker(docker, name, target):
     command = [docker, "--host", target["host"], "ps", "-a", "--no-trunc",
                "--filter", "name=^/" + name + "$", "--filter", "label=saarang.worker=" + owner,
                "--format", "{{.ID}}"]
-    result = subprocess.run(command, capture_output=True, timeout=5, env=docker_env())
+    result = subprocess.run(command, capture_output=True, timeout=docker_timeout(5), env=docker_env())
     check_daemon(docker, target)
     identifier = result.stdout.decode().strip()
     if result.returncode or (identifier and not re.fullmatch("[0-9a-f]{64}", identifier)):
@@ -431,15 +447,19 @@ def cleanup(name, target, track=None, confirm_absent=False):
         if not track or not re.fullmatch(r"[0-9a-f]{32}", owner):
             raise PlanningError("Docker creation unconfirmed. Check worker ownership.")
         if confirm_absent:
+            if target.get("observed"):
+                raise PlanningError("A container ID was returned. Restore the original daemon to verify ownership.")
             # Only an operator may retire a missing create. No start was issued without a recorded ID.
             for selector in ("name=^/" + name + "$", "label=saarang.worker=" + owner):
                 found = subprocess.run([*prefix, "ps", "-a", "--filter", selector, "--format", "{{.ID}}"],
-                                       capture_output=True, timeout=5, env=docker_env())
+                                       capture_output=True, timeout=docker_timeout(5), env=docker_env())
                 if found.returncode or found.stdout.strip():
                     raise PlanningError("Check the recorded Docker name and ownership label")
             check_daemon(docker, target)
             return
         identifier = owned_worker(docker, name, target)
+        if target.get("observed") and identifier != target["observed"]:
+            raise PlanningError("The daemon cannot confirm the returned container ID")
     if not re.fullmatch(r"[0-9a-f]{64}", identifier):
         raise PlanningError("Docker creation unconfirmed for " + name)
     if confirm_absent:
@@ -453,7 +473,8 @@ def cleanup(name, target, track=None, confirm_absent=False):
             if current or not worker_absent(prefix, identifier, identity, docker):
                 raise PlanningError("Docker worker ownership changed")
             return
-    removed = subprocess.run([*prefix, "rm", "-fv", identifier], capture_output=True, timeout=5, env=docker_env())
+    removed = subprocess.run([*prefix, "rm", "-fv", identifier], capture_output=True,
+                             timeout=docker_timeout(5), env=docker_env())
     if removed.returncode:
         if worker_absent(prefix, identifier, identity, docker):
             return
@@ -463,19 +484,24 @@ def cleanup(name, target, track=None, confirm_absent=False):
 
 def worker_absent(prefix, identifier, identity, docker):
     listing = subprocess.run([*prefix, "ps", "-a", "--no-trunc", "--filter", f"id={identifier}",
-                              "--format", "{{.ID}}"], capture_output=True, timeout=5, env=docker_env())
+                              "--format", "{{.ID}}"], capture_output=True, timeout=docker_timeout(5), env=docker_env())
     return not listing.returncode and not listing.stdout.strip() and docker_target(docker, identity["host"]) == identity
+
+
+def check_settings(plan):
+    config = settings()
+    if (not config or config["image"] != plan["image"] or config["files"] != plan["scope"]
+            or config["test_command"] != plan["test_command"] or config["protected"] != plan["protected"]
+            or config["checks"] != plan["expected_checks"] or config["case_digest"] != plan.get("case_digest")):
+        raise PlanningError("Verification settings changed. Replan against the current configuration.")
+    return config
 
 
 def build(ticket, plan, active, lock_fd, track=None):
     """Generate edits only for approved paths. No model output becomes a shell command."""
-    config = settings()
-    if not config or not config["image"] or config["image"] != plan["image"] or \
-            config["files"] != plan["scope"] or config["test_command"] != plan["test_command"] or \
-            config["protected"] != plan["protected"] or config["checks"] != plan["expected_checks"] or \
-            config["case_digest"] != plan.get("case_digest") or not config["case_digest"] or \
-            not config["checks"] or not set(plan["files"]) <= set(plan["scope"]):
-        raise PlanningError("Verification settings changed. Replan against the current configuration.")
+    config = check_settings(plan)
+    if not config["image"] or not config["case_digest"] or not set(plan["files"]) <= set(plan["scope"]):
+        raise PlanningError("Configure a Docker image, acceptance cases and approved files")
     branch, sha, sources = context(plan["repository"], plan["scope"], active)
     if branch != plan["branch"] or sha != plan["commit"]:
         raise PlanningError("The base commit changed. Replan before building.")

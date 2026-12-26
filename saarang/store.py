@@ -225,7 +225,7 @@ class Store:
                     raise Conflict("This issue creation ID refers to a different request")
                 if existing["job"]:
                     return existing["job"]
-                if existing["mapping"] != encode(mapping):
+                if not existing["sent"] and existing["mapping"] != encode(mapping):
                     raise Conflict("Restore the original Linear label and state mapping")
             else:
                 prior = db.execute("SELECT id,job,sent FROM linear_creations WHERE fingerprint=?",
@@ -277,7 +277,8 @@ class Store:
     def finish_creation(self, issue_id, ticket, repository, fingerprint, mapping):
         if (not ticket or ticket.id != issue_id or
                 digest([ticket.team, repository, ticket.title, ticket.description]) != fingerprint or
-                (mapping and mapping != {"state": ticket.state_id, "label": ticket.label_id})):
+                not ticket.state_id or not ticket.label_id or
+                mapping != {"state": ticket.state_id, "label": ticket.label_id}):
             raise Conflict("Creation is unconfirmed. Check the issue in Linear.")
         return self.import_linear(ticket, repository, creation=issue_id)
 
@@ -794,13 +795,22 @@ class Store:
         with self.transaction() as db:
             intent = self.draft_intent(db, row, plan, evidence)
             action = row["previous"]
-            if (action not in ("publish", "continue_draft", "reconcile")
+            queued = db.execute("SELECT detail FROM events WHERE job=? AND kind='publish_pending' "
+                                "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+            if (not queued or json.loads(queued["detail"]).get("action") != action
+                    or action not in ("publish", "continue_draft", "reconcile")
                     or (action == "reconcile" and intent["pr_sent"] not in (1, 2))
                     or (action == "publish" and (intent["head"] or intent["pr_sent"]))
                     or (action == "continue_draft" and (not intent["head"] or intent["pr_sent"] not in (0, 2)))):
                 raise Conflict("The draft intent differs from the approved action")
 
+        if action != "reconcile":
+            project.check_settings(plan)
+
         def checkpoint(head, pr_sent):
+            if linear.read_current(ticket.id, active) != ticket:
+                raise Conflict("The issue changed before the GitHub write")
+            project.check_settings(plan)
             if not active():
                 raise Conflict("Publication stopped")
             with self.transaction() as db:
@@ -810,9 +820,9 @@ class Store:
                            (head, pr_sent, row["id"]))
                 event(db, row["id"], "draft requested" if pr_sent else "branch requested", {"head": head})
 
-        url = publish.draft(ticket, plan, evidence, intent["branch"], active, checkpoint, intent, self.dispatch_lock,
-                            reconcile=action == "reconcile")
-        return {"pr": url, "digest": intent["digest"]}
+        receipt = publish.draft(ticket, plan, evidence, intent["branch"], active, checkpoint, intent,
+                                self.dispatch_lock, reconcile=action == "reconcile")
+        return {**receipt, "digest": intent["digest"]}
 
     def track_worker(self, name, started, target=None):
         with self.transaction() as db:
@@ -941,19 +951,14 @@ class Store:
                 plan = json.loads(row["plan"])
                 if plan["repository"] != imported["repository"]:
                     raise Conflict("The plan references a different repository")
-                config = project.settings()
-                if not config or (config["files"], config["test_command"], config["image"]) != (
-                        plan["scope"], plan["test_command"], plan["image"]):
-                    raise Conflict("The repository configuration changed. Replan before approving.")
-                if (config["protected"] != plan["protected"] or config["checks"] != plan["expected_checks"]
-                        or config["case_digest"] != plan.get("case_digest")):
-                    raise Conflict("The verification suite changed. Replan before approving.")
+                project.check_settings(plan)
                 paths = plan["scope"] if action in ("publish", "continue_draft") else []
                 branch, sha, sources = project.context(imported["repository"], paths, active)
                 if action in ("publish", "continue_draft"):
                     publish.validate(plan, json.loads(row["evidence"]), imported["repository"], sources)
                 if branch != plan["branch"] or sha != plan["commit"]:
                     raise Conflict("The repository changed. Replan before approving.")
+                project.check_settings(plan)
                 if not active():
                     raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
@@ -974,13 +979,17 @@ class Store:
                 raise Conflict("No branch was requested. Return to review.")
             if retire and intent["pr_sent"] == 1:
                 raise Conflict("Reconcile the draft request before retiring a branch")
-        head = publish.confirm_absence(source["repository"], intent)
+        def active():
+            with self.transaction() as db:
+                current = self._machine(db)
+                return approval(find(db, job_id), current["generation"]) == expected
+        head = publish.confirm_absence(source["repository"], intent, active)
         if retire:
             ticket = source["ticket"]
             if ticket.team != linear.configured_team():
                 raise Conflict("Restore the original Linear team before retiring the branch")
             if linear.read_current(ticket.id) == ticket:
-                branch, sha, _ = project.context(source["repository"], [], lambda: True)
+                branch, sha, _ = project.context(source["repository"], [], active)
                 plan = json.loads(row["plan"])
                 if branch == plan["branch"] and sha == plan["commit"]:
                     raise Conflict("The issue or base branch must have changed before retiring this attempt")
@@ -1141,6 +1150,10 @@ class Store:
                 if imported:
                     job["repository"] = imported["repository"]
                     job["linear"] = vars(imported["ticket"])
+                if row["state"] == "draft" and imported:
+                    receipt = db.execute("SELECT detail FROM events WHERE job=? AND kind='draft' "
+                                         "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+                    job["base_changed"] = bool(receipt and json.loads(receipt["detail"]).get("base_changed"))
                 if row["state"] == "publication_pending":
                     intent = db.execute("SELECT branch,head,pr_sent FROM draft_intents WHERE job=?", (row["id"],)).fetchone()
                     job["draft_branch"] = intent["branch"] if intent else None

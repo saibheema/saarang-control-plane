@@ -101,11 +101,11 @@ class Draft(unittest.TestCase):
             self.assertEqual(body["parents"], [self.base])
             return {"sha": self.head}
         if path.endswith("/git/refs"):
-            self.ref = {"ref": body["ref"], "object": {"sha": body["sha"]}}
+            self.ref = {"ref": body["ref"], "object": {"type": "commit", "sha": body["sha"]}}
             return self.ref
         if path.endswith("/pulls"):
             self.assertTrue(body["draft"])
-            self.pull = {"draft": True, "state": "open", "html_url": "https://github.com/owner/project/pull/1",
+            self.pull = {"draft": True, "state": "open", "number": 1, "html_url": "https://github.com/owner/project/pull/1",
                          "user": {"login": "saarang[bot]"}, "title": body["title"], "body": body["body"],
                          "head": {"ref": body["head"], "sha": self.head, "repo": {"full_name": self.repository}},
                          "base": {"ref": "main", "sha": self.base, "repo": {"full_name": self.repository}}}
@@ -209,9 +209,11 @@ class Draft(unittest.TestCase):
                 self.assertEqual(self.writes.count("repos/owner/project/pulls"), 1)
 
     def test_incomplete_lookup_is_not_evidence_of_absence(self):
-        ref = {"ref": "refs/heads/saarang/branch", "object": {"sha": self.head}}
+        ref = {"ref": "refs/heads/saarang/branch", "object": {"type": "commit", "sha": self.head}}
         for responses in (({}, []), ([], {}), ([{"id": 1}], []), ([None], [ref]),
-                          ([], [ref, ref]), ([], [{**ref, "object": {"sha": None}}])):
+                          ([], [ref, ref]), ([], [{**ref, "object": {"sha": None}}]),
+                          ([], [{**ref, "object": {"type": "tag", "sha": self.head}}]),
+                          ([], [{"ref": "refs/heads/saarang/branch-malformed"}])):
             items = iter(responses)
             with self.assertRaises(publish.PublicationError):
                 publish.lookup(lambda path: next(items), self.repository, "saarang/branch")
@@ -225,6 +227,38 @@ class Draft(unittest.TestCase):
             with self.assertRaisesRegex(Conflict, "branch"):
                 self.store.act(self.job, "confirm_missing", result["approval"])
             check.assert_not_called()
+
+    def test_reconcile_moved_base_records_warning_without_writes(self):
+        self.response_lost = True
+        self.assertEqual(self.run_draft()["state"], "publication_pending")
+        self.pull["base"]["sha"] = "9"*40
+        result = self.run_draft("reconcile")
+        self.assertEqual(result["state"], "draft")
+        self.assertTrue(result["base_changed"])
+        self.assertEqual(len(self.writes), 4)
+
+    def test_reject_mismatched_draft_number(self):
+        self.response_lost = True
+        self.run_draft()
+        self.pull["number"] = 2
+        self.assertEqual(self.run_draft("reconcile")["state"], "publication_pending")
+        self.assertEqual(len(self.writes), 4)
+
+    def test_issue_change_after_branch_creation_prevents_pr(self):
+        with patch.object(linear, "read_current", side_effect=[self.ticket, self.ticket, self.ticket, None]):
+            result = self.run_draft()
+        self.assertEqual(result["state"], "publication_pending")
+        self.assertTrue(result["branch_sent"])
+        self.assertFalse(result["draft_sent"])
+        self.assertIsNone(self.pull)
+
+    def test_case_change_after_approval_prevents_all_writes(self):
+        approval = self.store.snapshot()["jobs"][0]["approval"]
+        self.store.act(self.job, "publish", approval)
+        with patch.object(project, "cases", return_value={"labels": {"input": "changed", "expected": "QA"}}):
+            self.store.run_claim(self.store.claim(self.generation, "repository"))
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
+        self.assertFalse(self.writes)
 
     def test_cannot_confirm_absence_when_draft_exists(self):
         self.response_lost = True

@@ -3,6 +3,7 @@ import http.client
 import json
 import os
 import re
+import select
 import hashlib
 import subprocess
 import sys
@@ -122,10 +123,10 @@ def parse_ticket(node, team):
     labels = node["labels"]["nodes"]
     if not isinstance(labels, list):
         raise IntakeError("Invalid Linear labels")
+    if node["labels"].get("pageInfo", {}).get("hasNextPage") is not False:
+        raise IntakeError("Incomplete Linear label list")
     matching = [label for label in labels if label["name"] == "saarang"]
     if not matching:
-        if node["labels"]["pageInfo"]["hasNextPage"] is not False:
-            raise IntakeError("Incomplete Linear label list")
         return None
     for key in ("id", "identifier", "title", "updatedAt", "url"):
         if not isinstance(node[key], str) or not node[key].strip():
@@ -277,7 +278,7 @@ def writer_mapping():
         return None
 
 
-def create_issue(team, issue_id, title, description):
+def create_issue(team, issue_id, title, description, authorize):
     mapping = writer_mapping()
     if not mapping or team != configured_team():
         raise PreflightError("Configure the Linear team, label and unstarted state")
@@ -293,9 +294,10 @@ def create_issue(team, issue_id, title, description):
         raise PreflightError(str(error)) from error
     except (KeyError, ValueError, TypeError, AttributeError) as error:
         raise PreflightError("Invalid Linear team, label or state mapping") from error
+    fields = {"teamId": team, "id": issue_id, "title": title, "description": description,
+              "stateId": mapping["state"], "labelIds": [mapping["label"]]}
+    authorize()
     try:
-        fields = {"teamId": team, "id": issue_id, "title": title, "description": description,
-                  "stateId": mapping["state"], "labelIds": [mapping["label"]]}
         result = graphql(CREATE_QUERY, {"input": fields}, key, 8)
         created = result["data"]["issueCreate"]
         if result.get("errors") or created["success"] is not True:
@@ -326,16 +328,24 @@ def write_issue(team, issue_id, title, description, authorize):
             raise PreflightError("Unable to start the Linear writer") from error
         with process:
             try:
+                # The child can only mutate after mapping validation and a durable grant.
+                process.stdin.write(json.dumps([issue_id, title, description]).encode() + b"\n")
+                process.stdin.flush()
+                if not select.select([process.stdout], [], [], 12)[0]:
+                    raise PreflightError("Linear preflight timed out before creating the issue")
+                marker = os.read(process.stdout.fileno(), 1)
+                if marker != b"!":
+                    output, _ = process.communicate(timeout=2)
+                    failure = json.loads(marker + output)
+                    raise PreflightError(failure.get("preflight", "Linear preflight failed"))
                 authorize()
-                output, _ = process.communicate(json.dumps([issue_id, title, description]).encode(), timeout=19)
+                output, _ = process.communicate(b"create\n", timeout=10)
             finally:
                 if process.poll() is None:
                     process.kill()
         if process.returncode:
             raise IntakeError("Creation unconfirmed. Check the issue before retrying.")
         payload = json.loads(output)
-        if "preflight" in payload:
-            raise PreflightError(payload["preflight"])
         if "error" in payload:
             raise IntakeError(payload["error"])
         return Ticket(**payload["ticket"])
@@ -360,11 +370,19 @@ def watch_host(descriptor):
     os._exit(1)
 
 
+def request_permission():
+    sys.stdout.buffer.write(b"!")
+    sys.stdout.buffer.flush()
+    if sys.stdin.buffer.readline() != b"create\n":
+        raise IntakeError("Linear mutation was not authorized")
+
+
 if __name__ == "__main__":
     threading.Thread(target=watch_host, args=(int(sys.argv[2]),), daemon=True).start()
     try:
         if sys.argv[3:] == ["--create"]:
-            print(json.dumps({"ticket": vars(create_issue(sys.argv[1], *json.load(sys.stdin)))}))
+            arguments = json.loads(sys.stdin.buffer.readline())
+            print(json.dumps({"ticket": vars(create_issue(sys.argv[1], *arguments, request_permission))}))
         else:
             print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1], *sys.argv[3:])]}))
     except PreflightError as error:

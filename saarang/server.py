@@ -23,6 +23,7 @@ ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascri
 
 class Runner:
     shutdown_timeout = 45
+    startup_timeout = 30
 
     def __init__(self, path, cloud_enabled=False):
         self.store = Store(path, cloud_enabled)
@@ -32,14 +33,22 @@ class Runner:
         except BlockingIOError:
             self.owner.close()
             raise RuntimeError("Saarang is already running for this database")
-        self.store.power("off")
-        # An attached Docker CLI can hold the worker lock until its container is removed.
-        for name in self.store.pending_workers():
-            target = self.store.worker_target(name)
-            if target and target.get("container"):
-                project.cleanup(name, target, self.store.track_worker)
-        self.wait_worker()
-        self.cleanup_workers()
+        budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
+        try:
+            self.store.power("off")
+            # An attached Docker CLI can hold the worker lock until its container is removed.
+            for name in self.store.pending_workers():
+                target = self.store.worker_target(name)
+                if target and target.get("container"):
+                    project.cleanup(name, target, self.store.track_worker)
+            self.wait_worker()
+            self.cleanup_workers()
+            project.docker_timeout(1)
+        except Exception:
+            self.owner.close()
+            raise
+        finally:
+            project.recovery_deadline.reset(budget)
         self.generation = None
         self.fault = None
         self.stopping = False
@@ -117,10 +126,10 @@ class Runner:
 
     def wait_worker(self):
         path = self.store.path.with_name(self.store.path.name + ".worker.lock")
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + project.docker_timeout(20)
         stop = cloud.shutdown_deadline.get()
         if stop is not None:
-            deadline = stop
+            deadline = min(deadline, stop)
         with path.open("a") as lock:
             while True:
                 try:
@@ -129,7 +138,7 @@ class Runner:
                 except BlockingIOError:
                     if time.monotonic() > deadline:
                         raise RuntimeError("Previous worker is still running")
-                    time.sleep(0.05)
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
     def close(self):
         # The full shutdown has a single deadline, including any outstanding CLI calls.
@@ -137,11 +146,13 @@ class Runner:
         deadline = time.monotonic() + self.shutdown_timeout
         def shutdown():
             budget = cloud.shutdown_deadline.set(deadline)
+            recovery = project.recovery_deadline.set(deadline)
             try:
                 self._shutdown(deadline)
             except Exception as failure:
                 error.append(failure)
             finally:
+                project.recovery_deadline.reset(recovery)
                 cloud.shutdown_deadline.reset(budget)
 
         self.store.stop_requested.set()

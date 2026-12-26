@@ -235,6 +235,7 @@ function detail() {
     if (job.publication_error) plan.append(element("p", job.publication_error));
   }
   if (job.pr) plan.append(element("p", job.pr, "good"));
+  if (job.base_changed) plan.append(element("p", "The base branch moved. Review the draft against the current base before merging."));
   if (job.executor === "cloud") {
     plan.append(element("p", "GitHub Actions"));
     if (job.cloud?.run) {

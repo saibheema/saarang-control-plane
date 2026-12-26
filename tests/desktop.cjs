@@ -17,7 +17,7 @@ issue = {"id": "alpha", "team": {"id": "11111111-1111-4111-8111-111111111111"}, 
          "description": "<b>Untrusted text</b>", "url": "https://linear.app/test/issue/TEST-1",
          "updatedAt": "2026-12-01T12:00:00Z", "archivedAt": None,
          "state": {"type": "unstarted", "id": "22222222-2222-4222-8222-222222222222"},
-         "labels": {"nodes": [{"name": "saarang", "id": "33333333-3333-4333-8333-333333333333"}]}}
+         "labels": {"nodes": [{"name": "saarang", "id": "33333333-3333-4333-8333-333333333333"}], "pageInfo": {"hasNextPage": False}}}
 response = {"data": {"team": {"id": "11111111-1111-4111-8111-111111111111", "issues": {
     "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
 def fetch(team, after, key, timeout, issue_id):

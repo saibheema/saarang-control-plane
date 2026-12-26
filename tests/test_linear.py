@@ -12,7 +12,7 @@ def issue(**changes):
     return {"id": "alpha", "identifier": "TEST-1", "title": "Fix labels", "description": None,
             "updatedAt": "2026-12-01T12:00:00Z", "archivedAt": None,
             "url": "https://linear.app/test/issue/TEST-1", "team": {"id": "team"},
-            "state": {"type": "unstarted"}, "labels": {"nodes": [{"name": "saarang"}]},
+            "state": {"type": "unstarted"}, "labels": {"nodes": [{"name": "saarang"}], "pageInfo": {"hasNextPage": False}},
             **changes}
 
 
@@ -28,12 +28,12 @@ class Intake(unittest.TestCase):
         state = {"id": team, "type": "unstarted", "team": {"id": team}}
         label = {"id": uid, "name": "saarang", "team": None}
         mapping = {"data": {"workflowState": state, "issueLabel": label}}
-        node = issue(team={"id": team}, id=uid, description="Check names", state=state, labels={"nodes": [label]})
+        node = issue(team={"id": team}, id=uid, description="Check names", state=state, labels={"nodes": [label], "pageInfo": {"hasNextPage": False}})
         created = {"data": {"issueCreate": {"success": True, "issue": node}}}
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
                         SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
                 patch.object(linear, "graphql", side_effect=[mapping, created]) as call:
-            ticket = linear.create_issue(team, uid, node["title"], node["description"])
+            ticket = linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
             self.assertEqual(ticket.id, uid)
             self.assertIn("Saarang Linear Writer", self.keychain.call_args.args[0])
             self.assertEqual(call.call_args.args[0], linear.CREATE_QUERY)
@@ -44,18 +44,18 @@ class Intake(unittest.TestCase):
             state["type"] = "started"
             call.side_effect = [mapping]
             with self.assertRaises(linear.IntakeError):
-                linear.create_issue(team, uid, node["title"], node["description"])
+                linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
             self.assertEqual(call.call_count, 1)
             state["type"] = "unstarted"
             label["team"] = False
             call.side_effect = [mapping]
             with self.assertRaises(linear.PreflightError):
-                linear.create_issue(team, uid, node["title"], node["description"])
+                linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
             label["team"] = None
             node["state"] = {"type": "unstarted", "id": uid}
             call.side_effect = [mapping, created]
             with self.assertRaises(linear.IntakeError) as failure:
-                linear.create_issue(team, uid, node["title"], node["description"])
+                linear.create_issue(team, uid, node["title"], node["description"], lambda: None)
             self.assertNotIsInstance(failure.exception, linear.PreflightError)
 
     def setUp(self):
@@ -66,6 +66,43 @@ class Intake(unittest.TestCase):
         provider = patch.object(linear, "run_preview", linear.read_issues)
         provider.start()
         self.addCleanup(provider.stop)
+
+    def test_incomplete_matching_label_page_rejected(self):
+        node = issue(labels={"nodes": [{"name": "saarang"}], "pageInfo": {"hasNextPage": True}})
+        with self.assertRaisesRegex(linear.IntakeError, "Incomplete"):
+            linear.parse_ticket(node, "team")
+
+    def test_writer_waits_for_validated_preflight_before_authorizing(self):
+        from unittest.mock import Mock
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        state = {"id": team, "type": "unstarted", "team": {"id": team}}
+        label = {"id": uid, "name": "saarang", "team": None}
+        mapping = {"data": {"workflowState": state, "issueLabel": label}}
+        node = issue(team={"id": team}, id=uid, description="Check names", state=state,
+                     labels={"nodes": [label], "pageInfo": {"hasNextPage": False}})
+        created = {"data": {"issueCreate": {"success": True, "issue": node}}}
+        source = """import io, json, runpy, sys
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+with patch("subprocess.check_output", return_value="private-key"), patch("urllib.request.build_opener") as opener:
+    opener.return_value.open.side_effect = [io.BytesIO(json.dumps(item).encode()) for item in RESPONSES]
+    runpy.run_path(sys.argv[0], run_name="__main__")
+""".replace("RESPONSES", repr([mapping, created]))
+        launch = subprocess.Popen
+        def worker(args, **kwargs):
+            return launch([sys.executable, "-c", source, *args[2:]], **kwargs)
+        grant = Mock()
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
+                patch.object(subprocess, "Popen", side_effect=worker):
+            with patch.object(linear.select, "select", return_value=([], [], [])):
+                with self.assertRaises(linear.PreflightError):
+                    linear.write_issue(team, uid, node["title"], node["description"], grant)
+                grant.assert_not_called()
+            ticket = linear.write_issue(team, uid, node["title"], node["description"], grant)
+            self.assertEqual(ticket.id, uid)
+            grant.assert_called_once_with()
 
     def test_writer_launch_failure_is_preflight(self):
         with patch("subprocess.Popen", side_effect=PermissionError):

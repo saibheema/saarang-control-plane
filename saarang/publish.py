@@ -90,7 +90,10 @@ def lookup(request, repository, branch):
     if (not isinstance(pulls, list) or not isinstance(refs, list)
             or any(not isinstance(item, dict) or not item for item in pulls)
             or any(not isinstance(item, dict) or not isinstance(item.get("ref"), str)
-                   or not item["ref"].startswith(f"refs/heads/{branch}") for item in refs)):
+                   or not item["ref"].startswith(f"refs/heads/{branch}")
+                   or not isinstance(item.get("object"), dict) or item["object"].get("type") != "commit"
+                   or not isinstance(item["object"].get("sha"), str)
+                   or not re.fullmatch("[0-9a-f]{40}", item["object"]["sha"]) for item in refs)):
         raise PublicationError("Incomplete GitHub lookup")
     matches = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
     if len(pulls) > 1 or len(matches) > 1:
@@ -98,16 +101,18 @@ def lookup(request, repository, branch):
     if pulls and not matches:
         raise PublicationError("A draft exists without a matching branch")
     head = matches[0]["object"]["sha"] if matches else None
-    if matches and (not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head)):
-        raise PublicationError("Incomplete GitHub branch head")
     return (pulls[0] if pulls else None, head)
 
 
-def confirm_absence(repository, intent):
+def confirm_absence(repository, intent, active):
     """Read-only recovery for an operator who has checked the branch and draft on GitHub."""
-    token = installation_token(repository, writable=False)
+    def exchange(credential, path, data=None):
+        if not active():
+            raise PublicationError("Recovery was interrupted")
+        return api(credential, path, data)
+    token = installation_token(repository, writable=False, exchange=exchange)
     def request(path):
-        return api(token, path)
+        return exchange(token, path)
     pull, head = lookup(request, repository, intent["branch"])
     if pull:
         raise PublicationError("A pull request exists. Reconcile it before continuing.")
@@ -251,10 +256,12 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             or pull["user"]["login"].lower() != bot_login() or pull["title"] != title
             or pull["body"] != description
             or pull["head"]["repo"]["full_name"].lower() != repository
-            or pull["base"]["sha"] != plan["commit"]
+            or not re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"])
             or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
             or pull["state"] != "open" or pull["draft"] is not True
-            or not re.fullmatch(r"https://github\.com/" + re.escape(repository) + r"/pull/[1-9][0-9]*",
-                                pull["html_url"], re.IGNORECASE)):
+            or type(pull.get("number")) is not int or pull["number"] < 1
+            or pull["html_url"].lower() != f"https://github.com/{repository}/pull/{pull['number']}"):
         raise PublicationError("GitHub returned an unexpected draft or branch head")
-    return pull["html_url"]
+    # The draft's head and parent establish the approved patch even if the base has advanced.
+    return {"pr": pull["html_url"], "base_sha": pull["base"]["sha"],
+            "base_changed": pull["base"]["sha"] != plan["commit"]}

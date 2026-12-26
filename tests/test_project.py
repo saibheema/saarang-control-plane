@@ -277,10 +277,26 @@ class RepositoryWorkflow(unittest.TestCase):
             records = []
             with self.assertRaisesRegex(project.PlanningError, "Lost"):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0, lambda *args: records.append(args))
-            self.assertEqual(records[1][2]["container"], "b"*64)
+            self.assertEqual(records[1][2]["observed"], "b"*64)
+            self.assertEqual(records[2][2]["container"], "b"*64)
             self.assertNotEqual(records[0][2]["owner"], records[-1][2]["owner"])
             self.assertNotIn("container", records[-1][2])
             cleanup.assert_called_once()
+
+    def test_returned_id_cannot_be_cleared_when_daemon_changes(self):
+        plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "owned_worker", return_value=""):
+            with self.assertRaisesRegex(project.PlanningError, "confirm Docker creation"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0, self.store.track_worker)
+            name, = self.store.pending_workers()
+            target = self.store.worker_target(name)
+            self.assertEqual(target["observed"], "b"*64)
+            with self.assertRaisesRegex(project.PlanningError, "container ID"):
+                project.cleanup(name, target, self.store.track_worker, confirm_absent=True)
+            with self.assertRaisesRegex(project.PlanningError, "container ID"):
+                project.cleanup(name, target, self.store.track_worker)
 
     def test_reject_symlink_target_before_reading_contents(self):
         self.responses[2]["tree"][0]["mode"] = "120000"
