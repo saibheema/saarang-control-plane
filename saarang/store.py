@@ -190,7 +190,11 @@ class Store:
 
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, isolation_level=None, timeout=project.docker_timeout(5))
+        deadline = project.recovery_deadline.get()
+        timeout = min(5, deadline - time.monotonic()) if deadline is not None else 5
+        if timeout <= 0:
+            raise sqlite3.OperationalError("Database recovery deadline reached")
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=timeout)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
