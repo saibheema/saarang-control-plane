@@ -167,7 +167,7 @@ function detail() {
     }
     actions.append(control);
   };
-  if (["design", "review"].includes(job.state)) {
+  if (job.state === "design" || (job.state === "review" && !job.linear)) {
     act(job.state === "design" ? "Approve plan" : "Create demo draft", "approve");
     act("Reject", "reject");
   }
@@ -177,7 +177,8 @@ function detail() {
   if (["queued", "planning", "approved", "building", "design", "review", "blocked"].includes(job.state)) {
     act("Take over", "takeover");
   }
-  if (["failed", "rejected"].includes(job.state)) act("Retry", "retry");
+  if (["failed", "rejected"].includes(job.state) || (job.linear && job.state === "blocked")) act("Retry", "retry");
+  if (job.linear && job.state === "review") act("Reject", "reject");
   if (job.state === "failed" && job.cloud?.conclusion === "success") {
     act("Start fresh run", "fresh");
   }
@@ -194,6 +195,11 @@ function detail() {
   if (job.linear) {
     plan.append(element("p", job.linear.identifier + " · " + job.repository),
                 element("p", job.linear.url, "muted"));
+    if (job.state === "approved" && !job.plan?.image) {
+      plan.append(element("p", "To build, configure SAARANG_TEST_IMAGE and replan this issue."));
+      act("Replan", "replan");
+    }
+    if (job.evidence?.review) plan.append(element("p", job.evidence.review));
   }
   if (job.pr) plan.append(element("p", job.pr, "good"));
   if (job.executor === "cloud") {
@@ -294,10 +300,13 @@ function linearPreview() {
             submit.disabled = true;
             notice.textContent = "Checking the current issue…";
             try {
+              const epoch = stopEpoch;
               const imported = await linearRequest("/linear/import", {
                 id: ticket.id, fingerprint: ticket.fingerprint, repository
               });
-              if (view.contains(issue)) {
+              if (epoch !== stopEpoch) {
+                notice.textContent = "Issue imported. Open Jobs to view it.";
+              } else if (view.contains(issue)) {
                 data = imported.snapshot;
                 openJob(imported.job);
               }
@@ -347,9 +356,10 @@ function render() {
     Spend: () => {
       const calls = data.jobs.filter(job => job.plan?.usage);
       return calls.length ? group("timeline", ...calls.map(job => {
-        const usage = job.plan.usage;
-        return element("p", job.linear.identifier + " · " + usage.input_tokens +
-                       " input tokens · " + usage.output_tokens + " output tokens · Unpriced");
+        const usage = [job.plan.usage, ...(job.evidence?.usage || [])];
+        const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
+        return element("p", job.linear.identifier + " · " + total("input_tokens") +
+                       " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
       })) : element("p", "No recorded model calls.");
     },
     Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +

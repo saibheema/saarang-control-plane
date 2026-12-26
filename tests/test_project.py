@@ -42,7 +42,7 @@ class RepositoryWorkflow(unittest.TestCase):
         generation = self.store.power("on")
         self.assertIsNone(self.store.claim(generation))
         with patch.object(linear, "read_current", return_value=self.ticket), \
-                patch.object(project.cloud, "api", side_effect=self.responses) as api, \
+                patch.object(project, "github", side_effect=self.responses) as api, \
                 patch.object(project, "model", return_value=(self.plan, {"output_tokens": 10})), \
                 patch.object(fixture, "plan") as demo:
             token = self.store.claim(generation, "repository")
@@ -53,7 +53,12 @@ class RepositoryWorkflow(unittest.TestCase):
         self.assertEqual(job["state"], "design")
         self.assertEqual(job["plan"]["commit"], self.sha)
         self.assertEqual(job["plan"]["usage"], {"output_tokens": 10})
-        self.store.act(self.job, "approve", job["approval"])
+        with patch.object(linear, "read_current", return_value=replace(self.ticket, description="Changed")):
+            with self.assertRaises(Conflict):
+                self.store.act(self.job, "approve", job["approval"])
+        with patch.object(linear, "read_current", return_value=self.ticket):
+            self.store.act(self.job, "approve", job["approval"])
+        self.assertIsNone(self.store.claim(generation, "repository"))
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "approved")
         self.assertIsNone(self.store.snapshot()["jobs"][0]["pr"])
 
@@ -80,10 +85,74 @@ class RepositoryWorkflow(unittest.TestCase):
         self.assertIn("Missing Linear", job["plan"]["error"])
 
     def test_model_must_stay_within_selected_files(self):
-        with patch.object(project.cloud, "api", side_effect=self.responses), \
+        with patch.object(project, "github", side_effect=self.responses), \
                 patch.object(project, "model", return_value=({**self.plan, "files": ["other.py"]}, {})):
             with self.assertRaises(project.PlanningError):
                 project.plan(self.ticket, self.repository, lambda: True, 0)
+
+    def test_build_requires_red_baseline_green_candidate_and_independent_approval(self):
+        image = "sha256:" + "f"*64
+        plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
+                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image}
+        changes = {"labels.py": "def normalize(label):\n    return label.strip().casefold()\n"}
+        for after, approved in ((1, True), (0, False), (0, True)):
+            calls = [(changes, {}), ({"passed": approved, "reason": "Reviewed"}, {})]
+            with patch.dict("os.environ", SAARANG_TEST_IMAGE=image), \
+                    patch.object(project, "github", side_effect=self.responses), \
+                    patch.object(project, "model", side_effect=calls) as model, \
+                    patch.object(project, "verify", side_effect=[{"exit": 1}, {"exit": after}]) as verify:
+                result = project.build(self.ticket, plan, lambda: True, 0)
+                self.assertEqual(result["passed"], after == 0 and approved)
+                self.assertEqual(verify.call_args_list[0].args[0]["labels.py"], self.source.decode())
+                self.assertEqual(verify.call_args_list[1].args[0], changes)
+                self.assertEqual(model.call_count, 1 if after else 2)
+                self.assertIn("return label.strip().casefold()", result["diff"])
+                if not after:
+                    self.assertNotIn('"passed": false', model.call_args.args[0])
+
+    def test_green_baseline_and_stale_commit_prevent_generation(self):
+        image = "sha256:" + "f"*64
+        plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
+                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image}
+        for sha in (self.sha, "b"*40):
+            with patch.dict("os.environ", SAARANG_TEST_IMAGE=image), \
+                    patch.object(project, "github", side_effect=self.responses), \
+                    patch.object(project, "model") as model, \
+                    patch.object(project, "verify", return_value={"exit": 0}):
+                with self.assertRaises(project.PlanningError):
+                    project.build(self.ticket, {**plan, "commit": sha}, lambda: True, 0)
+                model.assert_not_called()
+
+    def test_model_environment_and_tool_controls(self):
+        with patch.dict("os.environ", SAARANG_PRIVATE_TEST="sentinel"), \
+                patch.object(project, "run") as execute, patch.object(project.shutil, "which", return_value="codex"):
+            execute.return_value.returncode = 0
+            execute.return_value.stdout = '{"type":"item.completed","item":{"type":"command_execution"}}'
+            with self.assertRaisesRegex(project.PlanningError, "tool call"):
+                project.model("sentinel", lambda: True, 0)
+            self.assertNotIn("SAARANG_PRIVATE_TEST", execute.call_args.kwargs["env"])
+            self.assertIn("shell_tool", execute.call_args.args[0])
+            self.assertIn("unified_exec", execute.call_args.args[0])
+
+    def test_cancel_during_github_read(self):
+        started = threading.Event()
+        launch = subprocess.Popen
+        def slow_reader(args, **kwargs):
+            started.set()
+            return launch([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+        token = self.claim()
+        with patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project.shutil, "which", return_value="gh"), \
+                patch.object(subprocess, "Popen", slow_reader):
+            thread = threading.Thread(target=self.store.run_claim, args=(token,))
+            thread.start()
+            try:
+                self.assertTrue(started.wait(2))
+            finally:
+                self.store.power("off")
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")
 
     def test_changed_mapping_stops_before_provider_access(self):
         with patch.dict("os.environ", SAARANG_REPOSITORY="other/project"), \

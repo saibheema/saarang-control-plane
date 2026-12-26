@@ -34,7 +34,9 @@ For import, set `SAARANG_REPOSITORY` to the GitHub owner and repository, such as
 
 ## Repository planning
 
-For the first planning pilot, sign in to GitHub CLI and Codex CLI. Set `SAARANG_PLAN_FILES` to a comma-separated list of up to five repository-relative text paths, and `SAARANG_TEST_COMMAND` to the intended verification command. Turning On rechecks the issue, reads those files at one GitHub commit, and sends the selected text and issue requirements to Codex for a plan. The job shows the pinned commit, scope, acceptance checks and test command. Review the proposal before approving. The planner records token usage and has a 90-second deadline. It does not execute the test command. Repository builds and publication require the next worker phase.
+For the first planning pilot, sign in to GitHub CLI and Codex CLI. Set `SAARANG_PLAN_FILES` to a comma-separated list of up to five repository-relative text paths, and `SAARANG_TEST_COMMAND` to the intended verification command. Turning On rechecks the issue, reads those files at one GitHub commit, and sends the selected text and issue requirements to Codex for a plan. The job shows the pinned commit, scope, acceptance checks and test command. Review the proposal before approving. The planner records token usage and has a 90-second deadline.
+
+For builds, start Docker Desktop and set `SAARANG_TEST_IMAGE` to a local image ID in `sha256:…` form before planning. The image must already contain the required tools. The test command runs directly without a shell. Include all required project files in the configured scope. The runner mounts only that scope read-only in a fresh network-disabled container for each test. The approved command must exit 1 on the original code and 0 on the candidate. The model may change only approved files. An independent reviewer must accept the diff before it appears in the review inbox. Publication is a future milestone.
 
 ## GitHub-hosted fixture
 

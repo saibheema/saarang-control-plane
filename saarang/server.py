@@ -320,8 +320,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
-            with self.server.controls:
+            if self.path == "/act" and payload.get("action") == "approve":
+                # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)
+            else:
+                with self.server.controls:
+                    data = self.server.runner.request(self.path, payload)
         except Conflict as error:
             return self.reply({"error": str(error)}, 409)
         except linear.IntakeError as error:

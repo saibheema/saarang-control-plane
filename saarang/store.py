@@ -206,9 +206,15 @@ class Store:
     def linear_input(self, db, row):
         item = db.execute("SELECT repository,ticket FROM linear_inputs WHERE job=? AND revision=?",
                           (row["id"], row["revision"])).fetchone()
-        if item:
-            return {"repository": item["repository"], "ticket": linear.Ticket(**json.loads(item["ticket"]))}
-        return None
+        if not item:
+            return None
+        try:
+            ticket = linear.Ticket(**json.loads(item["ticket"]))
+        except (ValueError, TypeError):
+            return None
+        if row["ticket"] != f"linear:{ticket.team}:{ticket.id}":
+            return None
+        return {"repository": item["repository"], "ticket": ticket}
 
     def _file(self, task, ticket, revision, delivery, source, executor, transaction=None):
         task = task.strip()
@@ -346,6 +352,8 @@ class Store:
                 return None
             row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued')
                                 AND (ticket LIKE 'linear:%') = ?
+                                AND (state='queued' OR ticket NOT LIKE 'linear:%'
+                                     OR COALESCE(json_extract(plan, '$.image'), '') <> '')
                                 AND (? OR id NOT IN (SELECT job FROM cloud_jobs))
                                 ORDER BY state,id LIMIT 1""", (queue == "repository", self.cloud_enabled)).fetchone()
             if not row:
@@ -647,9 +655,10 @@ class Store:
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 return False
             remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
-            imported = self.linear_input(db, row)
         try:
             if row["ticket"].startswith("linear:"):
+                with self.transaction() as db:
+                    imported = self.linear_input(db, row)
                 if not imported:
                     raise Conflict("Missing Linear revision metadata")
                 def active():
@@ -663,7 +672,8 @@ class Store:
                     result = project.plan(ticket, imported["repository"], active, lock_fd)
                     state = "blocked" if "question" in result else "design"
                 else:
-                    raise Conflict("Repository worker unavailable")
+                    result = project.build(ticket, json.loads(row["plan"]), active, lock_fd)
+                    state = "review" if result["passed"] else "failed"
             elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
                 state = "design" if row["task"] == fixture.TASK else "blocked"
@@ -703,6 +713,18 @@ class Store:
             return True
 
     def act(self, job_id, action, expected, task=None):
+        if action == "approve":
+            with self.transaction() as db:
+                row = find(db, job_id)
+                if approval(row) != expected:
+                    raise Conflict("Job changed. Refresh before acting.")
+                imported = self.linear_input(db, row)
+            if imported:
+                ticket = imported["ticket"]
+                if ticket.team != linear.configured_team() or imported["repository"] != linear.configured_repository():
+                    raise Conflict("Check the original Linear team and repository before approval")
+                if linear.read_current(ticket.id) != ticket:
+                    raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
         with self.dispatch_lock:
             return self._act(job_id, action, expected, task)
 
@@ -754,7 +776,11 @@ class Store:
                 db.execute("""UPDATE jobs SET revision=revision+1,plan=NULL,evidence=NULL
                               WHERE id=?""", (job_id,))
                 event(db, job_id, "revised", {"task": row["task"], "revision": row["revision"]+1})
-            elif action == "retry" and state in ("failed", "rejected"):
+            elif action == "replan" and state == "approved" and row["ticket"].startswith("linear:"):
+                target = "queued"
+                db.execute("UPDATE jobs SET plan=NULL,evidence=NULL WHERE id=?", (job_id,))
+            elif action == "retry" and (state in ("failed", "rejected") or
+                                        (state == "blocked" and row["ticket"].startswith("linear:"))):
                 target = "queued"
                 db.execute("UPDATE jobs SET plan=NULL,evidence=NULL WHERE id=?", (job_id,))
             elif action == "resume" and state == "interrupted":
