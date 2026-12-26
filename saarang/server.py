@@ -85,7 +85,10 @@ class Runner:
                 raise ValueError("Stop is pending")
             self.generation = self.store.power(mode, expected) if expected is not None else self.store.power(mode)
         if mode == "off":
-            self.idle.wait()
+            deadline = cloud.shutdown_deadline.get()
+            remaining = None if deadline is None else max(0, deadline-time.monotonic())
+            if not self.idle.wait(remaining):
+                raise RuntimeError("Worker stop unconfirmed")
             self.wait_worker()
             self.stopping = False
         self.wake.set()
@@ -93,6 +96,9 @@ class Runner:
     def wait_worker(self):
         path = self.store.path.with_name(self.store.path.name + ".worker.lock")
         deadline = time.monotonic() + 20
+        stop = cloud.shutdown_deadline.get()
+        if stop is not None:
+            deadline = min(deadline, stop)
         with path.open("a") as lock:
             while True:
                 try:
@@ -128,7 +134,14 @@ class Runner:
     def _shutdown(self, deadline):
         try:
             try:
-                self.power("off")
+                while True:
+                    try:
+                        self.power("off")
+                        break
+                    except sqlite3.Error:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(min(0.2, max(0, deadline-time.monotonic())))
             finally:
                 self.closed.set()
                 self.wake.set()

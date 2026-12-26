@@ -208,12 +208,19 @@ class HostedFixture(unittest.TestCase):
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
         errors = [subprocess.TimeoutExpired("gh", 15), cloud.CloudError("temporary"), "cancelled"]
-        with patch.object(runner.store, "power", side_effect=sqlite3.OperationalError("busy")), \
+        power = runner.store.power
+        def fail_once(mode):
+            if not hasattr(self, "failed"):
+                self.failed = True
+                raise sqlite3.OperationalError("busy")
+            return power(mode)
+        with patch.object(runner.store, "power", side_effect=fail_once), \
                 patch.object(cloud, "cancel", side_effect=errors), patch("saarang.server.time.sleep"):
-            with self.assertRaises(sqlite3.OperationalError):
-                runner.close()
+            runner.close()
         self.assertIsNone(self.store.pending_cloud())
         self.assertTrue(runner.owner.closed)
+        self.assertEqual(self.store.snapshot()["mode"], "off")
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")
 
     def test_timeout_does_not_kill_recovery_thread(self):
         token = self.store.claim(self.generation)
@@ -277,7 +284,6 @@ class HostedFixture(unittest.TestCase):
 
     def test_legacy_main_run_reconciles(self):
         token = self.store.claim(self.generation)
-        self.head = "b"*40
         self.store.reserve_cloud(token, "old", self.head)
         self.store.mark_sent(token, "old")
         self.store.link_cloud("old", 123)
@@ -290,6 +296,45 @@ class HostedFixture(unittest.TestCase):
             runner = Runner(self.store.path, cloud_enabled=True)
             runner.close()
         self.assertIsNone(self.store.pending_cloud())
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT ref FROM dispatch_refs").fetchone()[0], "main")
+
+    def test_recover_main_evidence_uses_persisted_ref(self):
+        token = self.store.claim(self.generation)
+        self.request = "historical"
+        self.store.reserve_cloud(token, self.request, self.head)
+        self.store.mark_sent(token, self.request)
+        self.store.link_cloud(self.request, 123)
+        self.store.finish_cloud(self.request, "success")
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='main'")
+        self.run_info.update(display_title="Saarang historical", head_branch="main")
+        record = self.store.recoverable_cloud(self.store.snapshot()["jobs"][0])
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", self.artifact):
+            self.assertTrue(cloud.recover(record)["passed"])
+
+    def test_active_build_shutdown_is_bounded(self):
+        started, release = threading.Event(), threading.Event()
+        def delay(*args):
+            started.set()
+            release.wait(3)
+            return {}
+        with patch.object(cloud, "dispatch", side_effect=delay):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.shutdown_timeout = 0.15
+            runner.power("on")
+            self.assertTrue(started.wait(2))
+            start = time.monotonic()
+            try:
+                with self.assertRaises(RuntimeError):
+                    runner.close()
+                self.assertLess(time.monotonic() - start, 1)
+                self.assertFalse(runner.owner.closed)
+            finally:
+                release.set()
+                runner.thread.join(3)
+            self.assertEqual(self.store.snapshot()["mode"], "off")
+            self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")
 
     def test_invalid_terminal_conclusion_stays_pending(self):
         self.run_info["conclusion"] = ""

@@ -69,7 +69,8 @@ def checked_run(record, run, verify_head=True):
             "neutral", "action_required", "stale", "startup_failure"):
         raise CloudError("Unknown workflow conclusion")
     ref = record.get("ref", REF)
-    if (run["event"] != "workflow_dispatch" or run["head_branch"] != ref
+    refs = ("main", REF) if ref == "legacy" else (ref,)
+    if (run["event"] != "workflow_dispatch" or run["head_branch"] not in refs
             or run["path"].split("@")[0] != ".github/workflows/fixture.yml"
             or run["display_title"] != "Saarang " + record["request"]
             or run["head_sha"] != record["head"]):
@@ -99,7 +100,8 @@ def download(record):
 def find_run(record, verify_head=True):
     if record["run"]:
         return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
-    branch = "&branch=" + record.get("ref", REF)
+    ref = record.get("ref", REF)
+    branch = "" if ref == "legacy" else "&branch=" + ref
     pages = json.loads(gh("api", "--paginate", "--slurp",
                           f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100"))
     if not isinstance(pages, list) or not pages or any(
@@ -127,6 +129,8 @@ def cancel(record, store=None):
     run = find_run(record, verify_head=False)
     if not run:
         return None
+    if store and record.get("ref") == "legacy":
+        store.bind_legacy_ref(record["request"], run["head_branch"])
     if not record["run"] and store:
         store.link_cloud(record["request"], run["id"])
     if run["status"] == "completed":

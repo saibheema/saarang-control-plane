@@ -117,8 +117,8 @@ class Store:
                 db.commit()
             if db.execute("PRAGMA user_version").fetchone()[0] < 2:
                 db.execute("""INSERT OR IGNORE INTO dispatch_refs
-                              SELECT request,CASE WHEN head=? THEN ? ELSE 'main' END
-                              FROM dispatches""", (cloud.WORKER_SHA, cloud.REF))
+                              SELECT request,'legacy'
+                              FROM dispatches""")
                 db.execute("PRAGMA user_version=2")
                 db.commit()
 
@@ -370,7 +370,9 @@ class Store:
 
     def recoverable_cloud(self, job):
         with self.transaction() as db:
-            record = db.execute("""SELECT d.*,i.revision FROM dispatches d LEFT JOIN dispatch_inputs i
+            record = db.execute("""SELECT d.*,i.revision,r.ref FROM dispatches d
+                                   JOIN dispatch_refs r ON d.request=r.request
+                                   LEFT JOIN dispatch_inputs i
                                    ON d.request=i.request WHERE d.job=?
                                    ORDER BY d.rowid DESC LIMIT 1""",
                                 (job["id"],)).fetchone()
@@ -379,6 +381,13 @@ class Store:
             if record and record["revision"] == job["revision"] and record["conclusion"] == "success":
                 return dict(record)
             return None
+
+    def bind_legacy_ref(self, request, ref):
+        if ref not in ("main", cloud.REF):
+            raise Conflict("Invalid historical worker ref")
+        with self.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref=? WHERE request=? AND ref='legacy'",
+                       (ref, request))
 
     def acknowledge_missing(self, request):
         """Only for an operator who independently checked the project's Actions history."""
