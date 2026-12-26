@@ -24,7 +24,7 @@ def demo():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy", "repair-run"])
+    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy", "repair-run", "exclude-unrelated"])
     parser.add_argument("--run", type=int)
     parser.add_argument("--request")
     parser.add_argument("--desktop", action="store_true")
@@ -33,7 +33,7 @@ def main():
     args = parser.parse_args()
     if args.command == "demo":
         demo()
-    elif args.command in ("acknowledge-missing", "link-legacy", "repair-run"):
+    elif args.command in ("acknowledge-missing", "link-legacy", "repair-run", "exclude-unrelated"):
         import fcntl
         from . import cloud
         if not args.request:
@@ -46,6 +46,15 @@ def main():
             record = store.pending_cloud()
             if not record or record["request"] != args.request:
                 parser.error("No unresolved dispatch with that ID")
+            if args.command == "exclude-unrelated":
+                if not args.run or args.run not in store.duplicate_ids(args.request):
+                    parser.error("Specify the recorded unverified run ID with --run")
+                try:
+                    cloud.find_run({**record, "run": cloud.check_run_id(args.run)})
+                except cloud.IdentityMismatch:
+                    store.retire_unverified(args.request, args.run)
+                    return
+                parser.error("The run matches. Restart in cloud mode for reconciliation.")
             if args.command == "repair-run":
                 if not record["run"] or not args.run or record["run"] == args.run:
                     parser.error("Specify a new independently verified run ID with --run")

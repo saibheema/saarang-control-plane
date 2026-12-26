@@ -219,9 +219,7 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
         matches = matching_runs(record, absence_check)
     except PartialListing as error:
         if store:
-            store.record_unverified(record["request"], error.unresolved)
-        if store and error.matches:
-            store.record_duplicates(record["request"], error.matches)
+            store.observe_matches(record["request"], error.matches, error.unresolved)
         raise
     if store and matches and not store.observe_matches(record["request"], matches):
         raise CloudError("Workflow attempt regressed")
@@ -236,6 +234,8 @@ def resolve_legacy(store, record, run_id):
     if record["ref"] != "legacy" or record["run"]:
         raise CloudError("Expected an unbound historical dispatch")
     run = find_run({**record, "run": check_run_id(run_id)})
+    if not store.observe_matches(record["request"], [run]):
+        raise CloudError("Workflow attempt regressed")
     candidate = store.cloud_candidate(record["request"])
     if candidate and candidate != run_id:
         try:
@@ -339,7 +339,7 @@ def cancel(record, store=None):
             batch = matching_runs({**record, "ref": ref, "run": None})
         except PartialListing as error:
             if store:
-                store.record_unverified(record["request"], error.unresolved)
+                store.observe_matches(record["request"], error.matches, error.unresolved)
                 known.update(error.unresolved)
             if not known and not candidate and not error.matches and not matches:
                 raise
@@ -441,9 +441,7 @@ def confirm_completion(store, record, active):
     try:
         matches = matching_runs({**record, "run": None})
     except PartialListing as error:
-        store.record_unverified(record["request"], error.unresolved)
-        if error.matches:
-            store.record_duplicates(record["request"], error.matches)
+        store.observe_matches(record["request"], error.matches, error.unresolved)
         raise
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])

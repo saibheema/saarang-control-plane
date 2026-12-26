@@ -44,6 +44,8 @@ For an older journal that lacks both a workflow ref and a run ID, verify the his
 
 If an old journal points to an unrelated workflow, inspect the matching GitHub run and use `python3 -m saarang repair-run --request ID --run RUN_ID` with Saarang closed. The command rejects a replacement if the original identity is valid. It checks the replacement identity and logs the correction before the next cloud-mode launch.
 
+For an unverified secondary ID, use `python3 -m saarang exclude-unrelated --request ID --run RUN_ID` after inspecting GitHub and quitting the app. This requires a verified identity mismatch. A lookup failure or a previously verified identity leaves the dispatch pending.
+
 ## Development reviews
 
 Each milestone gets a separate LLM critic and judge review. The critic looks for defects with concrete reproduction steps. The judge checks the phase requirements against the source, test results and critic findings. Resolve blocking issues and repeat both reviews on the corrected snapshot. Keep raw review inputs and logs outside the repository.

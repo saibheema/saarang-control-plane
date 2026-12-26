@@ -371,7 +371,7 @@ class HostedFixture(unittest.TestCase):
             cloud.checked_run({"run": 123, "head": self.head, "request": "abc"}, self.run_info)
         self.assertNotIsInstance(failure.exception, cloud.IdentityMismatch)
 
-    def test_failed_legacy_binding_rolls_back_entire_observation(self):
+    def test_failed_legacy_binding_retains_observation_without_link(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
@@ -385,7 +385,21 @@ class HostedFixture(unittest.TestCase):
                 cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
         reopened = Store(self.store.path)
         self.assertIsNone(reopened.pending_cloud()["run"])
-        self.assertIsNone(reopened.observed_ref(123))
+        self.assertEqual(reopened.observed_ref(123), "main")
+        self.assertEqual(reopened.duplicate_ids("abc"), [123])
+
+    def test_exclude_unrelated_requires_identity_mismatch(self):
+        from saarang.__main__ import main
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.observe_matches("abc", [], [123])
+        args = ["saarang", "exclude-unrelated", "--db", str(self.store.path), "--request", "abc", "--run", "123"]
+        with patch.object(sys, "argv", args), patch.object(cloud, "api", return_value=dict(
+                self.run_info, display_title="Different job")):
+            main()
+        self.assertEqual(self.store.duplicate_ids("abc"), [])
+        self.assertEqual(self.store.snapshot()["events"][0]["kind"], "unrelated workflow excluded")
 
     def test_prior_ref_survives_next_ref_failure(self):
         token = self.store.claim(self.generation)

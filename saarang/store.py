@@ -382,10 +382,12 @@ class Store:
             row = db.execute("SELECT ref FROM observed_refs WHERE run=?", (run_id,)).fetchone()
             return row["ref"] if row else None
 
-    def observe_matches(self, request, matches):
+    def observe_matches(self, request, matches, unresolved=()):
         """Persist all verified identities and attempts in one transaction before any further I/O."""
         with self.transaction() as db:
             accepted = True
+            db.executemany("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)",
+                           [(request, run_id) for run_id in unresolved])
             for run in matches:
                 db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, run["id"]))
                 if not self._observe(db, run):
@@ -458,11 +460,17 @@ class Store:
             return [row["run"] for row in db.execute(
                 "SELECT run FROM duplicate_runs WHERE request=?", (request,))]
 
-    def record_unverified(self, request, ids):
-        if ids:
-            with self.transaction() as db:
-                db.executemany("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)",
-                               [(request, run_id) for run_id in ids])
+    def retire_unverified(self, request, run_id):
+        with self.transaction() as db:
+            job = db.execute("""SELECT job FROM dispatches WHERE request=? AND conclusion IS NULL
+                                AND (run IS NULL OR run<>?)""", (request, run_id)).fetchone()
+            if not job or db.execute("SELECT 1 FROM observed_refs WHERE run=?", (run_id,)).fetchone():
+                raise Conflict("Only unverified, non-primary runs can be removed")
+            removed = db.execute("DELETE FROM duplicate_runs WHERE request=? AND run=?",
+                                 (request, run_id)).rowcount
+            if not removed:
+                raise Conflict("Unverified ID was not recorded")
+            event(db, job["job"], "unrelated workflow excluded", {"request": request, "run": run_id})
 
     def pending_cloud(self):
         with self.transaction() as db:
