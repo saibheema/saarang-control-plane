@@ -98,11 +98,11 @@ def download(record):
     return {**evidence, "cloud": {k: record[k] for k in ("request", "run", "head")}}
 
 
-def find_run(record, verify_head=True):
+def find_run(record, verify_head=True, absence_check=False):
     if record["run"]:
         return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
     ref = record.get("ref", REF)
-    if ref == "legacy":
+    if ref == "legacy" and not absence_check:
         raise CloudError("Unbound historical dispatch. Identify the run before recovery.")
     branch = "" if ref == "legacy" else "&branch=" + ref
     pages = json.loads(gh("api", "--paginate", "--slurp",

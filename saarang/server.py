@@ -150,6 +150,8 @@ class Runner:
                     raise RuntimeError("Worker stop unconfirmed")
                 if self.store.cloud_enabled:
                     self.reconcile_shutdown(deadline)
+                elif self.store.pending_cloud():
+                    raise RuntimeError("Cloud stop unconfirmed. Reopen in cloud mode to reconcile.")
         finally:
             if self.thread.is_alive():
                 def release():

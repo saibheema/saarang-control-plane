@@ -253,6 +253,30 @@ class HostedFixture(unittest.TestCase):
             cloud.resolve_legacy(reopened, record, 123)
             self.assertEqual(cloud.cancel(reopened.pending_cloud(), reopened), "success")
 
+    def test_legacy_absence_acknowledged_through_cli(self):
+        from saarang.__main__ import main
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "old", self.head)
+        with self.store.transaction() as db:
+            db.execute("DROP TABLE dispatch_refs")
+            db.execute("PRAGMA user_version=0")
+        params = ["saarang", "acknowledge-missing", "--db", str(self.store.path), "--request", "old"]
+        with patch.object(sys, "argv", params), patch.object(cloud, "gh", return_value='[{"workflow_runs":[]}]'):
+            main()
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["mode"], "off")
+
+    def test_offline_exit_reports_pending_cloud_job(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        with patch.object(cloud, "gh") as gh:
+            runner = Runner(self.store.path)
+            with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+                runner.close()
+            gh.assert_not_called()
+        self.assertIsNotNone(self.store.pending_cloud())
+
     def test_shutdown_retries_after_database_and_provider_errors(self):
         runner = Runner(self.store.path, cloud_enabled=True)
         runner.closed.set()

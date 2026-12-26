@@ -52,7 +52,7 @@ def main():
                 store.power("off")
                 cloud.resolve_legacy(store, record, args.run)
                 return
-            if cloud.find_run(record, verify_head=False):
+            if cloud.find_run(record, verify_head=False, absence_check=True):
                 parser.error("Run found. Restart in cloud mode to reconcile.")
             store.power("off")
             store.acknowledge_missing(args.request)
