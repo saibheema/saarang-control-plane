@@ -178,6 +178,9 @@ function detail() {
     act("Take over", "takeover");
   }
   if (["failed", "rejected"].includes(job.state)) act("Retry", "retry");
+  if (job.state === "failed" && job.cloud?.conclusion === "success") {
+    act("Start fresh run", "fresh");
+  }
   const plan = group("panel", element("h2", states[job.state]),
     element("small", "Revision " + job.revision + " · Attempt " + job.attempt));
   if (job.plan) {

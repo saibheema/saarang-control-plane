@@ -103,6 +103,37 @@ class HostedFixture(unittest.TestCase):
             self.assertTrue(api.call_args.args[0].endswith("runs/123"))
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
 
+    def test_expired_artifact_requires_explicit_fresh_run(self):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", side_effect=FileNotFoundError):
+            fixture.advance(self.store, self.generation)
+        job = self.store.snapshot()["jobs"][0]
+        self.assertEqual(job["state"], "failed")
+        self.store.act(job["id"], "fresh", job["approval"])
+        fresh = self.store.snapshot()["jobs"][0]
+        self.assertEqual(fresh["revision"], 2)
+        self.assertIsNone(self.store.recoverable_cloud(fresh))
+        fixture.advance(self.store, self.generation)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "design")
+
+    def test_slow_recovery_renews_claim(self):
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "gh", side_effect=TimeoutError):
+            fixture.advance(self.store, self.generation)
+        job = self.store.snapshot()["jobs"][0]
+        self.store.act(job["id"], "retry", job["approval"])
+        fixture.advance(self.store, self.generation)
+        self.store.act(job["id"], "approve", self.store.snapshot()["jobs"][0]["approval"])
+        now = [100]
+        def lookup(*args):
+            now[0] += 12
+            return self.api(*args)
+        def evidence(*args):
+            now[0] += 12
+            self.artifact(*args)
+        with patch("saarang.store.lease_time", side_effect=lambda: now[0]), \
+                patch.object(cloud, "api", lookup), patch.object(cloud, "gh", evidence):
+            fixture.advance(self.store, self.generation)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+
     def test_malformed_response(self):
         record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
         with patch.object(cloud, "api", return_value={"path": None}):

@@ -89,6 +89,7 @@ def download(record):
         if path.is_symlink() or path.stat().st_size > 65536:
             raise CloudError("Invalid evidence file")
         payload = json.loads(path.read_text())
+    check_run_id(payload.get("run"))
     if any(payload.get(k) != record[k] for k in ("request", "run", "head")):
         raise CloudError("Evidence does not match the cloud run")
     evidence = payload["evidence"]
@@ -115,10 +116,12 @@ def find_run(record, verify_head=True):
     return checked_run(record, matches[0], verify_head) if matches else None
 
 
-def recover(record):
+def recover(record, active=None):
     run = find_run(record)
     if run["status"] != "completed" or run["conclusion"] != "success":
         raise CloudError("Previous run is no longer successful")
+    if active and not active():
+        raise CloudError("Claim revoked")
     return download(record)
 
 
@@ -169,6 +172,8 @@ def dispatch(store, token, active, lock_fd):
             store.finish_cloud(request_id, run["conclusion"])
             if run["conclusion"] != "success":
                 raise CloudError("Cloud worker ended without success")
+            if not active():
+                raise CloudError("Claim revoked")
             return download(record)
         time.sleep(3)
     raise CloudError("Cloud worker timed out")

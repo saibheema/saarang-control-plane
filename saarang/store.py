@@ -420,7 +420,7 @@ class Store:
                 if remote:
                     previous = self.recoverable_cloud(row)
                     if previous:
-                        result = cloud.recover(previous)
+                        result = cloud.recover(previous, lambda: self._cloud_active(token))
                     else:
                         result = cloud.dispatch(self, token, lambda: self._cloud_active(token), lock_fd)
                 else:
@@ -473,6 +473,18 @@ class Store:
                 target = "draft"
             elif action == "reject" and state in ("design", "review"):
                 target = "rejected"
+            elif action == "fresh" and state == "failed":
+                prior = db.execute("""SELECT d.conclusion,i.revision FROM dispatches d
+                                      JOIN dispatch_inputs i ON i.request=d.request
+                                      WHERE d.job=? ORDER BY d.rowid DESC LIMIT 1""", (job_id,)).fetchone()
+                if not prior or prior["conclusion"] != "success" or prior["revision"] != row["revision"]:
+                    raise Conflict("No completed run to replace")
+                if row["revision"] == 2**63-1:
+                    raise Conflict("Revision limit reached")
+                target = "queued"
+                db.execute("""UPDATE jobs SET revision=revision+1,plan=NULL,evidence=NULL
+                              WHERE id=?""", (job_id,))
+                event(db, job_id, "revised", {"task": row["task"], "revision": row["revision"]+1})
             elif action == "retry" and state in ("failed", "rejected"):
                 target = "queued"
                 db.execute("UPDATE jobs SET plan=NULL,evidence=NULL WHERE id=?", (job_id,))
