@@ -141,6 +141,16 @@ class Draft(unittest.TestCase):
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
 
+    def test_missing_head_cannot_erase_a_possible_pr(self):
+        self.response_lost = True
+        self.run_draft()
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET head=NULL")
+        current = self.store.snapshot()["jobs"][0]
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "abandon", current["approval"])
+        self.assertTrue(self.store.snapshot()["jobs"][0]["draft_sent"])
+
     def test_reconcile_approval_cannot_turn_into_a_write(self):
         self.response_lost = True
         result = self.run_draft()

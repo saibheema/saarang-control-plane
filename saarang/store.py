@@ -255,7 +255,7 @@ class Store:
                     raise Conflict("Missing original draft mapping")
                 bindings.append((source["repository"], source["ticket"].team))
             if bindings and any(
-                    repository != values["repository"] or not values["team"] or (team and team != values["team"])
+                    repository != values["repository"] or not team or team != values["team"]
                     for repository, team in bindings):
                 raise Conflict("Restore the repository and Linear team for pending work")
             db.execute("INSERT OR REPLACE INTO workspace VALUES (1,?)", (encode(values),))
@@ -278,6 +278,8 @@ class Store:
         if not isinstance(title, str) or not isinstance(description, str):
             raise ValueError("Enter a title and acceptance criteria")
         title, description = title.strip(), description.strip()
+        if re.search(r"[\ud800-\udfff]", title + description):
+            raise ValueError("Enter valid Unicode text for the issue")
         if not title or len(title) > 250 or not description or len(title) + len(description) + 2 > 4000:
             raise ValueError("Enter a title and acceptance criteria within 4,000 characters")
         fingerprint = digest([team, repository, title, description])
@@ -290,6 +292,8 @@ class Store:
                 if not retry["token"] or retries != {retry["id"]: retry["token"]}:
                     raise Conflict("Refresh the Linear request before retrying")
                 issue_id = retry["id"]
+            elif retries:
+                raise Conflict("The retry belongs to a different request. Refresh the Linear form.")
             existing = db.execute("SELECT * FROM linear_creations WHERE id=?", (issue_id,)).fetchone()
             if existing:
                 if existing["fingerprint"] != fingerprint:
@@ -1025,8 +1029,8 @@ class Store:
             check_remote()
             if linear.read_current(ticket.id, active) != ticket:
                 raise Conflict("The issue changed during the final GitHub check")
-            check_remote()
             project.check_settings(plan)
+            check_remote()
             if not active():
                 raise Conflict("Publication stopped")
             with self.transaction() as db:
@@ -1318,7 +1322,8 @@ class Store:
                     raise Conflict("Check the recorded branch before continuing")
                 target = "publish_pending"
             elif action == "abandon" and state == "publication_pending":
-                if not db.execute("DELETE FROM draft_intents WHERE job=? AND head IS NULL", (job_id,)).rowcount:
+                if not db.execute("DELETE FROM draft_intents WHERE job=? AND head IS NULL AND pr_sent=0",
+                                  (job_id,)).rowcount:
                     raise Conflict("A branch may exist. Check GitHub before proceeding.")
                 target = "review"
             elif action == "reconcile" and state == "publication_pending":

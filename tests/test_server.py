@@ -72,6 +72,7 @@ class Desktop(unittest.TestCase):
                                 "node verify.js --auth=example", "curl -u user:example https://example.org",
                                 "curl -H 'Authorization: Basic example' https://example.org",
                                 "curl -su user:example https://example.org", "curl --user :example https://example.org",
+                                "curl -u 'first last:example' https://example.org",
                                 "python3 verify.py --token:example",
                                 "python3 verify.py --key=sample", "python3 verify.py lin_api_123456789abcdef"):
                     with self.assertRaises(ValueError):
@@ -334,6 +335,10 @@ class Desktop(unittest.TestCase):
             store.acknowledge_creation(uid)
             retries = store.snapshot()["linear_retries"]
             self.assertEqual(list(store.snapshot()["linear_retry_ids"].values()), [uid])
+            with self.assertRaises(ValueError):
+                store.create_linear(team, "Other issue", ticket.description, retries=retries)
+            with self.assertRaises(ValueError):
+                store.create_linear(team, "Other issue", "\ud800")
             self.assertEqual(store.create_linear(uid, ticket.title, ticket.description, retries=retries), 1)
             self.assertFalse(store.snapshot()["linear_retries"])
 

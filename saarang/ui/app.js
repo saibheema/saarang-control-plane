@@ -190,7 +190,9 @@ function detail() {
   if (job.state === "publication_pending" && job.can_continue && data.mode === "on") {
     act("Continue draft", "continue_draft");
   }
-  if (job.state === "publication_pending" && !job.branch_sent) act("Return to review", "abandon");
+  if (job.state === "publication_pending" && !job.branch_sent && !job.draft_sent) {
+    act("Return to review", "abandon");
+  }
   if (job.state === "publication_pending" && job.branch_sent) {
     const check = element("details");
     check.open = Boolean(prior?.dataset.recovery === String(job.id));
@@ -436,7 +438,8 @@ function linearPreview() {
       create.disabled = true;
       const epoch = stopEpoch;
       try {
-        const fields = {title: title.value.trim(), description: description.value.trim()};
+        const trim = text => text.replace(/^[\s\u0085\u001c-\u001f]+|[\s\u0085\u001c-\u001f]+$/g, "");
+        const fields = {title: trim(title.value), description: trim(description.value)};
         const requestKey = JSON.stringify([data.linear_team, repository, fields.title, fields.description])
           .replace(/[\u007f-\uffff]/g, char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
         const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
