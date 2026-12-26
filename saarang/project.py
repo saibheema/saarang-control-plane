@@ -86,12 +86,23 @@ def case_digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def validate_command(command):
+    # Check both desktop inputs and launch overrides before sending a command to a model.
+    separated = re.sub(r"([a-z])([A-Z])", r"\1-\2", command.replace('"', "").replace("'", ""))
+    if re.search(r"(?i)(?:(?:^|\s)(?:--?\S*?|[a-z0-9_-]*)(?:token|secret|password|key|auth|authorization|credential|bearer)"
+                 r"(?:$|[=\s])|(?:gh[pousr]_|github_pat_|lin_api_|sk-)[a-z0-9_-]{8,}|"
+                 r"(?:^|\s)(?:-u|--user|--proxy-user)[=\s]*[^\s:]+:[^\s]+|"
+                 r"://[^/\s]+:[^/\s]+@)", separated):
+        raise PlanningError("Keep credentials out of test commands")
+
+
 def settings(values=None):
     env = os.environ if values is None else values
     paths = [name.strip() for name in env.get("SAARANG_PLAN_FILES", "").split(",") if name.strip()]
     command = env.get("SAARANG_TEST_COMMAND", "").strip()
     if not paths or not command:
         return None
+    validate_command(command)
     if len(paths) > 5 or len(command) > 1024 or any(
             not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or
             any(part in ("", ".", "..") for part in name.split("/")) for name in paths):
@@ -468,14 +479,17 @@ def cleanup(name, target, track=None, confirm_absent=False):
         if not track or not re.fullmatch(r"[0-9a-f]{32}", owner):
             raise PlanningError("Docker creation unconfirmed. Check worker ownership.")
         if confirm_absent:
-            if target.get("observed"):
-                raise PlanningError("A container ID was returned. Restore the original daemon to verify ownership.")
             # Only an operator may retire a missing create. No start was issued without a recorded ID.
-            for selector in ("name=^/" + name + "$", "label=saarang.worker=" + owner):
+            selectors = ["name=^/" + name + "$", "label=saarang.worker=" + owner]
+            if target.get("observed"):
+                if not re.fullmatch(r"[0-9a-f]{64}", target["observed"]):
+                    raise PlanningError("Check the observed container ID")
+                selectors.append("id=" + target["observed"])
+            for selector in selectors:
                 found = subprocess.run([*prefix, "ps", "-a", "--filter", selector, "--format", "{{.ID}}"],
                                        capture_output=True, timeout=docker_timeout(5), env=docker_env())
                 if found.returncode or found.stdout.strip():
-                    raise PlanningError("Check the recorded Docker name and ownership label")
+                    raise PlanningError("Check the recorded Docker name, ownership label and container ID")
             check_daemon(docker, target)
             return
         identifier = owned_worker(docker, name, target)
@@ -515,7 +529,9 @@ class SettingsChanged(PlanningError):
 
 def check_settings(plan):
     config = settings()
-    if (not config or config["image"] != plan["image"] or config["files"] != plan["scope"]
+    if not config:
+        raise PlanningError("Restore the verification scope and command")
+    if (config["image"] != plan["image"] or config["files"] != plan["scope"]
             or config["test_command"] != plan["test_command"] or config["protected"] != plan["protected"]
             or config["checks"] != plan["expected_checks"] or config["case_digest"] != plan.get("case_digest")):
         raise SettingsChanged("Verification settings changed. Replan against the current configuration.")

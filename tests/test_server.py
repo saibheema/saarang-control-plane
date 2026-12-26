@@ -55,6 +55,9 @@ class Desktop(unittest.TestCase):
                     runner.request("/settings", {**request, "settings": {**settings, "token": "private"}})
                 for command in ("python3 verify.py --token=sample", "python3 verify.py \ud800",
                                 "node verify.js --client_secret=example", "node verify.js --access_token=example",
+                                "node verify.js --clientSecret=example", "node verify.js --accessToken=example",
+                                'node verify.js "--clientSecret=example"', "node verify.js '--token' sample",
+                                "node verify.js --auth=example", "curl -u user:example https://example.org",
                                 "python3 verify.py --key=sample", "python3 verify.py lin_api_123456789abcdef"):
                     with self.assertRaises(ValueError):
                         runner.request("/settings", {**request, "settings": {**settings, "command": command}})
@@ -241,6 +244,12 @@ class Desktop(unittest.TestCase):
                 write.assert_called_once_with(team, uid, data["title"], data["description"], ANY)
 
     def test_confirm_missing_creation_requires_explicit_retry(self):
+        self.check_creation_retry(late=False)
+
+    def test_late_creation_is_adopted_without_another_mutation(self):
+        self.check_creation_retry(late=True)
+
+    def check_creation_retry(self, late):
         team = "11111111-1111-4111-8111-111111111111"
         uid = "22222222-2222-4222-8222-222222222222"
         data = {"id": uid, "title": "Fix names", "description": "Trim whitespace"}
@@ -273,12 +282,43 @@ class Desktop(unittest.TestCase):
                 self.request("/linear/create", data)
             retry = {**data, "id": team, "retries": result["linear_retries"]}
             read.return_value = False
+            if late:
+                with patch.object(linear, "read_current", return_value=ticket) as current:
+                    result = self.request("/linear/create", retry)
+                    current.assert_called_once_with(uid)
+                    self.assertEqual(result["job"], 1)
+                    self.assertFalse(result["snapshot"]["linear_retries"])
+                    self.assertEqual(writer.call_count, 1)
+                return
             with self.assertRaises(HTTPError):
                 self.request("/linear/create", retry)
             read.return_value = True
             self.assertEqual(self.request("/linear/create", retry)["job"], 1)
             self.assertEqual(writer.call_args.args[1], uid)
             self.assertEqual(writer.call_count, 2)
+
+    def test_retry_checks_for_late_issue_after_writer_preflight(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        ticket = linear.Ticket(team, uid, "TEST-2", "Fix names", "Trim whitespace",
+                               "https://linear.app/test/issue/TEST-2", "2026-12-01T12:00:00Z", team, uid)
+        store = self.server.runner.store
+        def writer(*args):
+            if args[-1]() is False:
+                return None
+            raise linear.IntakeError("Lost response")
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
+                patch.object(linear, "write_issue", side_effect=writer), \
+                patch.object(linear, "run_preview", side_effect=[True, True, False]), \
+                patch.object(linear, "read_current", return_value=ticket):
+            with self.assertRaises(linear.IntakeError):
+                store.create_linear(uid, ticket.title, ticket.description)
+            store.acknowledge_creation(uid)
+            retries = store.snapshot()["linear_retries"]
+            self.assertEqual(list(store.snapshot()["linear_retry_ids"].values()), [uid])
+            self.assertEqual(store.create_linear(uid, ticket.title, ticket.description, retries=retries), 1)
+            self.assertFalse(store.snapshot()["linear_retries"])
 
     def test_shutdown_fences_delayed_linear_grant(self):
         team = "11111111-1111-4111-8111-111111111111"

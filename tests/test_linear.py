@@ -115,7 +115,8 @@ with patch("subprocess.check_output", return_value="private-key"), patch("urllib
             self.assertEqual(variables, {"team": "team", "id": "alpha"})
             call.return_value = page([{"id": "alpha"}])
             self.assertFalse(linear.check_absence("team", "alpha"))
-            for result in (page([], "more"), {"errors": ["failure"], **page([])}, {"data": {"team": None}}):
+            for result in (page([], "more"), {"errors": ["failure"], **page([])},
+                           {"errors": False, **page([])}, {"data": {"team": None}}):
                 call.return_value = result
                 with self.assertRaises(linear.IntakeError):
                     linear.check_absence("team", "alpha")

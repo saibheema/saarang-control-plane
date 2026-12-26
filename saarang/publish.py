@@ -53,14 +53,22 @@ def api(token, path, body=None):
         os.close(writer)
 
 
-def installation_token(repository, writable, exchange=None):
-    """Mint the scoped token from the same JWT whose identity GitHub has verified."""
-    exchange = exchange or api
-    jwt = app_jwt()
-    app = exchange(jwt, "app")
+def app_identity(jwt, exchange):
+    app = exchange(jwt, "app", None)
     if (type(app.get("id")) is not int or app["id"] <= 0 or
             not isinstance(app.get("slug"), str) or app["slug"].lower() + "[bot]" != bot_login()):
         raise PublicationError("The authenticated GitHub App differs from the configured bot")
+    return app
+
+
+def installation_token(repository, writable, exchange, app_id):
+    """Mint the scoped token from the same JWT whose identity GitHub has verified."""
+    jwt = app_jwt()
+    app = app_identity(jwt, exchange)
+    if app_id is not None and app["id"] != app_id:
+        raise PublicationError("Restore the original GitHub App installation")
+    if writable and app_id is None:
+        raise PublicationError("Legacy publication intent requires read-only recovery")
     installation = exchange(jwt, f"repos/{repository}/installation")
     owner, name = repository.split("/")
     if (type(installation.get("app_id")) is not int or installation["app_id"] != app["id"]
@@ -79,7 +87,7 @@ def installation_token(repository, writable, exchange=None):
             or result["permissions"].get("metadata", "read") != "read"
             or [item["full_name"].lower() for item in result["repositories"]] != [repository]):
         raise PublicationError("GitHub returned unexpected repository access or permissions")
-    return token
+    return token, app["id"]
 
 
 def lookup(request, repository, branch):
@@ -111,7 +119,7 @@ def confirm_absence(repository, intent, active):
         if not active():
             raise PublicationError("Recovery was interrupted")
         return api(credential, path, data)
-    token = installation_token(repository, writable=False, exchange=exchange)
+    token, _ = installation_token(repository, writable=False, exchange=exchange, app_id=intent["app_id"])
     def request(path):
         return exchange(token, path)
     pull, head = lookup(request, repository, intent["branch"])
@@ -179,7 +187,7 @@ def verify_commit(request, base, head, parent, changes):
         raise PublicationError("The commit does not contain the approved change")
 
 
-def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False):
+def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False, linked=False):
     """A durable checkpoint precedes each externally visible write.
 
     A timed-out branch or PR request may be reconciled by lookup, never repeated blindly.
@@ -202,7 +210,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             raise PublicationError("Publication stopped")
         return api(credential, path, data)
 
-    token = installation_token(repository, writable=not reconcile, exchange=exchange)
+    token, app_id = installation_token(repository, writable=not reconcile, exchange=exchange,
+                                       app_id=prior.get("app_id"))
 
     def request(path, data=None):
         return exchange(token, path, data)
@@ -235,7 +244,14 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
                 raise PublicationError("The branch belongs to a different commit")
             verify_commit(request, base, head, plan["commit"], evidence["changes"])
         elif head:
-            raise PublicationError("The branch request is unconfirmed. Check GitHub before reconciling.")
+            if prior.get("pr_sent") != 3:
+                raise PublicationError("The branch request is unconfirmed. Check GitHub before reconciling.")
+            # Both objects were confirmed absent. Reuse only the original verified commit.
+            verify_commit(request, base, head, plan["commit"], evidence["changes"])
+            checkpoint(head, 3, lambda: check_remote(None))
+            ref = request(f"{base}/git/refs", {"ref": "refs/heads/" + branch, "sha": head})
+            if ref["object"]["sha"] != head:
+                raise PublicationError("Unconfirmed branch head")
         else:
             changes = evidence["changes"]
             tree = request(f"{base}/git/trees", {
@@ -258,19 +274,28 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
         if pull.get("state") != "open" or pull.get("draft") is not True:
             raise PublicationError("The new pull request did not return an open draft. Reconcile it.")
     if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
-            or pull["user"]["login"].lower() != bot_login() or pull["title"] != title
-            or pull["body"] != description
+            or pull["user"]["login"].lower() != bot_login()
+            or (not linked and (pull["title"] != title or pull["body"] != description))
             or pull["head"]["repo"]["full_name"].lower() != repository
             or not re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"])
             or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
             or pull["state"] not in ("open", "closed") or type(pull["draft"]) is not bool
-            or (pull["state"] == "closed" and "merged_at" not in pull)
+            or (pull["state"] == "closed" and ("merged_at" not in pull or not pull.get("closed_at")))
+            or (pull["state"] == "open" and pull.get("closed_at") is not None)
+            or (pull.get("merged_at") is not None and (pull["state"] == "open" or pull["draft"]))
+            or ("merged" in pull and (type(pull["merged"]) is not bool
+                                        or pull["merged"] != (pull.get("merged_at") is not None)))
             or type(pull.get("number")) is not int or pull["number"] < 1
             or pull["html_url"].lower() != f"https://github.com/{repository}/pull/{pull['number']}"):
         raise PublicationError("GitHub returned an unexpected draft or branch head")
     # The draft's head and parent establish the approved patch even if the base has advanced.
     status = "draft" if pull["draft"] else "open"
     if pull["state"] == "closed":
+        try:
+            if datetime.fromisoformat(pull["closed_at"].replace("Z", "+00:00")).tzinfo is None:
+                raise ValueError("Missing timezone")
+        except (AttributeError, ValueError, TypeError) as error:
+            raise PublicationError("GitHub returned invalid closure metadata") from error
         merged = pull["merged_at"]
         if merged is not None:
             try:
@@ -280,5 +305,5 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
                 raise PublicationError("GitHub returned invalid merge metadata") from error
         status = "merged" if merged is not None else "closed"
     return {"pr": pull["html_url"], "pr_status": status, "base_sha": pull["base"]["sha"],
-            "head": head, "branch": branch, "bot": bot_login(),
+            "head": head, "branch": branch, "bot": bot_login(), "app_id": app_id,
             "base_changed": pull["base"]["sha"] != plan["commit"]}

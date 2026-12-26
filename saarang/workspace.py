@@ -25,10 +25,6 @@ def validate(values, check_files=True):
         raise ValueError("Check workspace settings")
     config = {key: values[key].strip() for key in FIELDS}
     config["cloud"] = values["cloud"]
-    if re.search(r"(?i)(?:(?:^|[^a-z0-9])(?:token|secret|password|key|api[-_]?key|authorization|credential|bearer)"
-                 r"(?:$|[^a-z0-9])|(?:gh[pousr]_|github_pat_|lin_api_|sk-)[a-z0-9_-]{8,}|"
-                 r"://[^/\s]+:[^/\s]+@)", config["command"]):
-        raise ValueError("Keep credentials out of test commands")
     if config["repository"]:
         repository = linear.configured_repository(config["repository"])
         if not repository:

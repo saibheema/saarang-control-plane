@@ -234,7 +234,7 @@ def check_absence(team, issue_id):
         result = graphql(ABSENCE_QUERY, {"team": team, "id": issue_id}, api_key(), 10)
         selected = result["data"]["team"]
         issues = selected["issues"]
-        if (result.get("errors") or selected["id"] != team or not isinstance(issues["nodes"], list)
+        if ("errors" in result or selected["id"] != team or not isinstance(issues["nodes"], list)
                 or issues["pageInfo"]["hasNextPage"] is not False):
             raise IntakeError("Unable to verify Linear issue absence")
         return not issues["nodes"]
@@ -256,7 +256,7 @@ def read_issues(team, issue_id=None):
             result = fetch(team, cursor, key, min(10, remaining), issue_id)
             if time.monotonic() >= deadline:
                 raise IntakeError("Linear preview timed out")
-            if result.get("errors"):
+            if "errors" in result:
                 raise IntakeError("Linear rejected the preview query")
             if issue_id:
                 issue = result["data"]["issue"]
@@ -324,7 +324,7 @@ def create_issue(team, authorize):
         key = api_key(writer=True)
         result = graphql(MAPPING_QUERY, mapping, key, 5)
         state, label = result["data"]["workflowState"], result["data"]["issueLabel"]
-        if (result.get("errors") or state["id"] != mapping["state"] or state["team"]["id"] != team
+        if ("errors" in result or state["id"] != mapping["state"] or state["team"]["id"] != team
                 or state["type"] != "unstarted" or label["id"] != mapping["label"]
                 or label["name"] != "saarang" or (label["team"] is not None and label["team"]["id"] != team)):
             raise PreflightError("Check the configured Linear label and unstarted state")
@@ -338,7 +338,7 @@ def create_issue(team, authorize):
     try:
         result = graphql(CREATE_QUERY, {"input": fields}, key, 8)
         created = result["data"]["issueCreate"]
-        if result.get("errors") or created["success"] is not True:
+        if "errors" in result or created["success"] is not True:
             raise IntakeError("Issue creation unconfirmed")
         ticket = parse_ticket(created["issue"], team)
         if (not ticket or ticket.id != issue_id or ticket.title != title or ticket.description != description
@@ -353,6 +353,7 @@ def create_issue(team, authorize):
 
 def write_issue(team, issue_id, title, description, authorize):
     """Use the same isolated process and host lifetime pipe as issue reads."""
+    granting = granted = False
     try:
         reader, writer = os.pipe()
     except OSError as error:
@@ -374,7 +375,13 @@ def write_issue(team, issue_id, title, description, authorize):
                     output, _ = process.communicate(timeout=2)
                     failure = read_json(marker + output)
                     raise PreflightError(failure.get("preflight", "Linear preflight failed"))
-                authorize()
+                granting = True
+                deadline = time.monotonic() + 30
+                if authorize() is False:
+                    return None
+                if time.monotonic() >= deadline or process.poll() is not None:
+                    raise PreflightError("The Linear writer authorization expired")
+                granted = True
                 output, _ = process.communicate(json.dumps([issue_id, title, description]).encode(), timeout=10)
             finally:
                 if process.poll() is None:
@@ -386,6 +393,10 @@ def write_issue(team, issue_id, title, description, authorize):
             raise IntakeError(payload["error"])
         return Ticket(**payload["ticket"])
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        if not granting:
+            raise PreflightError("Linear preflight failed before creating the issue") from error
+        if not granted:
+            raise
         raise IntakeError("Creation unconfirmed. Check the issue before retrying.") from error
     finally:
         os.close(reader)
@@ -409,7 +420,20 @@ def watch_host(descriptor):
 def request_permission():
     sys.stdout.buffer.write(b"!")
     sys.stdout.buffer.flush()
-    payload = sys.stdin.buffer.read()
+    deadline = time.monotonic() + 30
+    payload = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([sys.stdin], [], [], remaining)[0]:
+            raise PreflightError("The Linear writer authorization expired")
+        chunk = os.read(sys.stdin.fileno(), 4096)
+        if not chunk:
+            break
+        payload.extend(chunk)
+        if len(payload) > 32768:
+            raise PreflightError("Invalid Linear writer authorization")
+    if time.monotonic() >= deadline:
+        raise PreflightError("The Linear writer authorization expired")
     if not payload:
         raise IntakeError("Linear mutation was not authorized")
     return json.loads(payload)

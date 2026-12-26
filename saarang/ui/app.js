@@ -199,7 +199,7 @@ function detail() {
     check.append(button("Confirm absence", () => request("/act", {
       id: job.id, action: "confirm_missing", approval: job.approval
     })));
-    if (job.can_continue) {
+    if (job.can_retire) {
       check.append(element("p", "If the issue or base changed, retire this attempt locally and replan. The GitHub branch stays in place."));
       check.append(button("Retire attempt", () => request("/act", {
         id: job.id, action: "retire_branch", approval: job.approval
@@ -299,7 +299,7 @@ function detail() {
 }
 
 function linearPreview() {
-  const pendingIds = JSON.stringify(data.pending_creations || []);
+  const pendingIds = JSON.stringify([data.pending_creations, data.linear_retries]);
   if (view.firstElementChild?.dataset.linear === String(data.linear_configured)) {
     const pending = view.querySelector("[data-pending]");
     if (pending && pending.dataset.pending !== pendingIds) pending.replaceWith(pendingIssues());
@@ -318,7 +318,7 @@ function linearPreview() {
     const response = await fetch(path, {
       method: "POST", body: JSON.stringify(payload),
       headers: {"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
-      signal: AbortSignal.timeout(30000)
+      signal: AbortSignal.timeout(60000)
     });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
@@ -373,8 +373,9 @@ function linearPreview() {
   function pendingIssues() {
     const list = group("timeline");
     list.dataset.pending = pendingIds;
-    list.hidden = !data.pending_creations?.length;
-    for (const id of data.pending_creations || []) {
+    const retryable = Object.keys(data.linear_retries || {});
+    list.hidden = !data.pending_creations?.length && !retryable.length;
+    for (const id of [...(data.pending_creations || []), ...retryable]) {
       const notice = element("p");
       const retry = button("Check issue " + id, async () => {
         const epoch = stopEpoch;
@@ -410,7 +411,7 @@ function linearPreview() {
         }
       });
       recovery.append(confirm);
-      list.append(retry, recovery, notice);
+      list.append(retry, retryable.includes(id) ? element("p", "Absence confirmed. Resubmit the original issue to retry.") : recovery, notice);
     }
     return list;
   }
@@ -434,7 +435,12 @@ function linearPreview() {
       const epoch = stopEpoch;
       try {
         const fields = {title: title.value.trim(), description: description.value.trim()};
-        const retries = data.linear_retries;
+        const requestKey = JSON.stringify([data.linear_team, repository, fields.title, fields.description])
+          .replace(/[\u007f-\uffff]/g, char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+        const fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",
+          new TextEncoder().encode(requestKey)))).map(byte => byte.toString(16).padStart(2, "0")).join("");
+        const retryId = data.linear_retry_ids?.[fingerprint];
+        const retries = retryId ? {[retryId]: data.linear_retries[retryId]} : {};
         const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
         const key = "linear:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
         const id = sessionStorage.getItem(key) || crypto.randomUUID();
@@ -460,6 +466,9 @@ function repositories() {
   const existing = view.querySelector(".settings");
   if (existing) {
     const submit = existing.querySelector("[type=submit]");
+    if (existing.dataset.baseline === JSON.stringify(data.settings || {})) {
+      existing.dataset.generation = String(data.generation);
+    }
     if (submit) submit.disabled = data.mode !== "off" || stopping;
     return;
   }
@@ -472,7 +481,7 @@ function repositories() {
   function field(key, title, example) {
     const input = element("input");
     input.placeholder = example;
-    input.value = values[key] ?? (key === "repository" ? data.repository || "" : "");
+    input.value = values[key] ?? (key === "repository" && !data.desktop ? data.repository || "" : "");
     input.autocomplete = "off";
     const label = element("label", title);
     label.append(input);
@@ -498,7 +507,7 @@ function repositories() {
     field("team", "Linear team UUID", "Optional");
     const cloud = element("input");
     cloud.type = "checkbox";
-    cloud.checked = values.cloud ?? data.cloud_enabled;
+    cloud.checked = values.cloud ?? false;
     const label = element("label", "Enable GitHub Actions for the sample job");
     label.prepend(cloud);
     form.append(label, element("h2", "Repository verification"));

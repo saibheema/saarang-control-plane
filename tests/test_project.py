@@ -314,9 +314,15 @@ class RepositoryWorkflow(unittest.TestCase):
             target = self.store.worker_target(name)
             self.assertEqual(target["observed"], "b"*64)
             with self.assertRaisesRegex(project.PlanningError, "container ID"):
-                project.cleanup(name, target, self.store.track_worker, confirm_absent=True)
-            with self.assertRaisesRegex(project.PlanningError, "container ID"):
                 project.cleanup(name, target, self.store.track_worker)
+            missing = subprocess.CompletedProcess([], 0, b"", b"")
+            found = subprocess.CompletedProcess([], 0, b"b"*64, b"")
+            with patch.object(subprocess, "run", side_effect=[missing, missing, found, missing, missing, missing]) as listing:
+                with self.assertRaisesRegex(project.PlanningError, "container ID"):
+                    project.cleanup(name, target, self.store.track_worker, confirm_absent=True)
+                project.cleanup(name, target, self.store.track_worker, confirm_absent=True)
+                self.assertIn("id=" + target["observed"], listing.call_args.args[0])
+                self.assertEqual(listing.call_count, 6)
 
     def test_reject_symlink_target_before_reading_contents(self):
         self.responses[2]["tree"][0]["mode"] = "120000"
@@ -367,7 +373,7 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.store.track_worker(name, True, {**target, "observed": "c"*64})
         self.assertFalse(self.store.worker_receipt(name).exists())
-        self.assertEqual(self.store.worker_target(name), target)
+        self.assertEqual(Store(self.store.path).worker_target(name), {**target, "observed": "c"*64})
 
     def test_observed_id_survives_database_contention(self):
         name = "saarang-" + "a"*32

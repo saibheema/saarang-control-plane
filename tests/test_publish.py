@@ -123,9 +123,21 @@ class Draft(unittest.TestCase):
 
     def test_app_identity_checked_before_issuing_installation_token(self):
         with patch.object(publish, "api", return_value={"id": 1, "slug": "other"}) as api:
-            self.assertEqual(self.run_draft()["state"], "publication_pending")
+            with self.assertRaises(publish.PublicationError):
+                self.run_draft()
             api.assert_called_once_with("test-jwt", "app", None)
         self.assertEqual(self.writes, [])
+
+    def test_late_pr_can_be_adopted_after_both_objects_appeared_missing(self):
+        self.response_lost = True
+        pending = self.run_draft()
+        pull, ref = self.pull, self.ref
+        self.pull = self.ref = None
+        self.store.act(self.job, "confirm_missing", pending["approval"])
+        self.store = Store(self.path)
+        self.pull, self.ref = pull, ref
+        self.assertEqual(self.run_draft("reconcile")["state"], "draft")
+        self.assertEqual(len(self.writes), 4)
 
     def test_reconcile_approval_cannot_turn_into_a_write(self):
         self.response_lost = True
@@ -238,7 +250,8 @@ class Draft(unittest.TestCase):
                 self.pull["draft"] = False
                 if status != "open":
                     self.ref = None
-                    self.pull.update(state="closed", merged_at="2026-12-01T12:10:00Z" if status == "merged" else None)
+                    self.pull.update(state="closed", closed_at="2026-12-01T12:10:00Z",
+                                     merged_at="2026-12-01T12:10:00Z" if status == "merged" else None)
                 result = self.run_draft("reconcile")
                 self.assertEqual(result["state"], "draft")
                 self.assertEqual(result["pr_status"], status)
@@ -255,16 +268,16 @@ class Draft(unittest.TestCase):
 
     def test_refresh_pr_before_followup_rechecks_remote_closure(self):
         result = self.run_draft()
-        self.pull.update(state="closed", merged_at=None)
+        self.pull.update(state="closed", closed_at="2026-12-01T12:10:00Z", merged_at=None)
         self.store.act(self.job, "refresh_pr", result["approval"])
         self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "closed")
-        self.pull.update(state="open")
+        self.pull.update(state="open", closed_at=None)
         updated = replace(self.ticket, updated_at="2026-12-02T12:00:00Z", description="New request")
         with self.assertRaises(Conflict):
             self.store.import_linear(updated, self.repository)
         self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "draft")
         self.assertEqual(len(self.writes), 4)
-        self.pull.update(state="closed", merged_at=None)
+        self.pull.update(state="closed", closed_at="2026-12-01T12:10:00Z", merged_at=None)
         current = self.store.snapshot()["jobs"][0]
         self.store.act(self.job, "refresh_pr", current["approval"])
         self.assertEqual(self.store.import_linear(updated, self.repository), self.job)
@@ -273,10 +286,45 @@ class Draft(unittest.TestCase):
     def test_refresh_rejects_invalid_closed_metadata(self):
         result = self.run_draft()
         for value in (False, 0, "", "invalid"):
-            self.pull.update(state="closed", merged_at=value)
+            self.pull.update(state="closed", closed_at="2026-12-01T12:10:00Z", merged_at=value)
             with self.assertRaises(publish.PublicationError):
                 self.store.act(self.job, "refresh_pr", result["approval"])
         self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "draft")
+
+    def test_merged_receipt_cannot_regress_to_closed(self):
+        result = self.run_draft()
+        merged_at = "2026-12-01T12:10:00Z"
+        for state, merged, timestamp in [("open", True, merged_at), ("closed", True, None)]:
+            self.pull.update(state=state, merged=merged, merged_at=timestamp)
+            with self.assertRaises(publish.PublicationError):
+                self.store.act(self.job, "refresh_pr", result["approval"])
+        self.pull.update(state="closed", closed_at=merged_at, merged=True, merged_at=merged_at)
+        with self.assertRaises(publish.PublicationError):
+            self.store.act(self.job, "refresh_pr", result["approval"])
+        self.pull.update(draft=False, title="Edited title", body="Edited description")
+        self.store.act(self.job, "refresh_pr", result["approval"])
+        current = self.store.snapshot()["jobs"][0]
+        self.pull.update(merged=False, merged_at=None)
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "refresh_pr", current["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["pr_status"], "merged")
+
+    def test_pending_publication_requires_original_bot(self):
+        self.response_lost = True
+        self.assertEqual(self.run_draft()["state"], "publication_pending")
+        with patch.dict("os.environ", SAARANG_GITHUB_BOT="different[bot]"):
+            self.assertEqual(self.run_draft("reconcile")["state"], "publication_pending")
+        self.assertEqual(len(self.writes), 4)
+        self.assertEqual(self.run_draft("reconcile")["state"], "draft")
+
+    def test_replacement_app_cannot_continue_an_approved_draft(self):
+        current = self.store.snapshot()["jobs"][0]
+        self.store.act(self.job, "publish", current["approval"])
+        with patch.object(publish, "api", return_value={"id": 42, "slug": "saarang"}) as api:
+            self.store.run_claim(self.store.claim(self.generation, "repository"))
+            api.assert_called_once_with("test-jwt", "app", None)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
 
     def test_reconcile_moved_base_records_warning_without_writes(self):
         self.response_lost = True
@@ -295,7 +343,7 @@ class Draft(unittest.TestCase):
         self.assertEqual(len(self.writes), 4)
 
     def test_issue_change_after_branch_creation_prevents_pr(self):
-        with patch.object(linear, "read_current", side_effect=[self.ticket, self.ticket, self.ticket, None]):
+        with patch.object(linear, "read_current", side_effect=[self.ticket]*4 + [None]):
             result = self.run_draft()
         self.assertEqual(result["state"], "publication_pending")
         self.assertTrue(result["branch_sent"])
@@ -367,6 +415,16 @@ class Draft(unittest.TestCase):
         self.assertEqual(result["state"], "publication_pending")
         self.assertFalse(result["branch_sent"])
         self.assertIsNone(self.ref)
+
+    def test_partial_or_paginated_provider_response_rejected(self):
+        from saarang import github_http
+        with patch("urllib.request.build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            for status, headers in ((206, {}), (200, {"Link": "next"}), (200, {"Content-Range": "0-0/2"})):
+                response.status, response.headers = status, headers
+                with self.assertRaises(ValueError):
+                    github_http.exchange("test-key", "repos/owner/project/pulls", None)
+            response.read.assert_not_called()
 
     def test_duplicate_provider_fields_are_rejected(self):
         data = subprocess.CompletedProcess([], 0, b'{"id":1,"id":2}')

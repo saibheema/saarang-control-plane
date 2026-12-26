@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS publications (
 );
 CREATE TABLE IF NOT EXISTS draft_intents (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), revision INTEGER NOT NULL,
-    digest TEXT NOT NULL, branch TEXT NOT NULL, head TEXT, pr_sent INTEGER NOT NULL DEFAULT 0
+    digest TEXT NOT NULL, branch TEXT NOT NULL, head TEXT, pr_sent INTEGER NOT NULL DEFAULT 0,
+    bot TEXT, app_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS docker_workers (
     name TEXT PRIMARY KEY
@@ -203,6 +204,14 @@ class Store:
                 if "sent" not in {col[1] for col in db.execute("PRAGMA table_info(linear_creations)")}:
                     db.execute("ALTER TABLE linear_creations ADD COLUMN sent INTEGER NOT NULL DEFAULT 1")
                 db.execute("PRAGMA user_version=5")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 6:
+                if "bot" not in {col[1] for col in db.execute("PRAGMA table_info(draft_intents)")}:
+                    db.execute("ALTER TABLE draft_intents ADD COLUMN bot TEXT")
+                db.execute("PRAGMA user_version=6")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 7:
+                if "app_id" not in {col[1] for col in db.execute("PRAGMA table_info(draft_intents)")}:
+                    db.execute("ALTER TABLE draft_intents ADD COLUMN app_id INTEGER")
+                db.execute("PRAGMA user_version=7")
             db.commit()
 
     @contextmanager
@@ -227,7 +236,7 @@ class Store:
                 raise ValueError("Invalid workspace settings")
             return saved
 
-    def save_workspace(self, values, generation, repair=False):
+    def save_workspace(self, values, generation):
         with self.transaction() as db:
             machine = self._machine(db)
             if machine["mode"] != "off" or type(generation) is not int or machine["generation"] != generation:
@@ -235,17 +244,18 @@ class Store:
             if (db.execute("SELECT 1 FROM docker_workers").fetchone()
                     or db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone()):
                 raise Conflict("Resolve pending work before changing the workspace")
-            # An unreadable workspace can be restored only to the identities bound to pending work.
+            # Preserve the identities needed to recover pending requests.
             bindings = db.execute("""SELECT c.repository,s.team FROM linear_creations c
                                      LEFT JOIN linear_creation_scope s ON s.id=c.id
-                                     WHERE c.job IS NULL AND c.sent=1""").fetchall()
+                                     WHERE c.job IS NULL AND (c.sent IN (1,2) OR
+                                     EXISTS (SELECT 1 FROM linear_retries WHERE id=c.id))""").fetchall()
             for draft in db.execute("SELECT job FROM draft_intents"):
                 source = self.linear_input(db, find(db, draft["job"]))
                 if not source:
                     raise Conflict("Missing original draft mapping")
                 bindings.append((source["repository"], source["ticket"].team))
-            if bindings and (not repair or any(
-                    tuple(binding) != (values["repository"], values["team"]) for binding in bindings)):
+            if bindings and any(
+                    tuple(binding) != (values["repository"], values["team"]) for binding in bindings):
                 raise Conflict("Restore the repository and Linear team for pending work")
             db.execute("INSERT OR REPLACE INTO workspace VALUES (1,?)", (encode(values),))
             db.execute("UPDATE machine SET generation=generation+1 WHERE id=1")
@@ -270,13 +280,13 @@ class Store:
         if not title or len(title) > 250 or not description or len(title) + len(description) + 2 > 4000:
             raise ValueError("Enter a title and acceptance criteria within 4,000 characters")
         fingerprint = digest([team, repository, title, description])
-        retry = None
         with self.transaction() as db:
-            # Acknowledging absence permits a fresh attempt with the same provider UUID only.
-            retry = db.execute("""SELECT r.id,r.token FROM linear_retries r JOIN linear_creations c ON c.id=r.id
-                                  WHERE c.fingerprint=? AND c.sent=0 AND c.job IS NULL""", (fingerprint,)).fetchone()
+            # Acknowledged requests retain their identity even if the retry token is missing.
+            retry = db.execute("""SELECT c.id,r.token FROM linear_creations c LEFT JOIN linear_retries r ON c.id=r.id
+                                  WHERE c.fingerprint=? AND (c.sent=2 OR (c.sent=0 AND r.id IS NOT NULL))
+                                  AND c.job IS NULL""", (fingerprint,)).fetchone()
             if retry:
-                if not isinstance(retries, dict) or retries.get(retry["id"]) != retry["token"]:
+                if not retry["token"] or not isinstance(retries, dict) or retries.get(retry["id"]) != retry["token"]:
                     raise Conflict("Refresh the Linear request before retrying")
                 issue_id = retry["id"]
             existing = db.execute("SELECT * FROM linear_creations WHERE id=?", (issue_id,)).fetchone()
@@ -285,7 +295,7 @@ class Store:
                     raise Conflict("This issue creation ID refers to a different request")
                 if existing["job"]:
                     return existing["job"]
-                if not existing["sent"] and existing["mapping"] != encode(mapping):
+                if existing["sent"] != 1 and existing["mapping"] != encode(mapping):
                     raise Conflict("Restore the original Linear label and state mapping")
             else:
                 prior = db.execute("SELECT id,job,sent FROM linear_creations WHERE fingerprint=?",
@@ -300,14 +310,16 @@ class Store:
                            (issue_id, fingerprint, repository, encode(mapping)))
                 db.execute("INSERT INTO linear_creation_scope VALUES (?,?,?)",
                            (issue_id, team, digest([issue_id, team, repository, fingerprint, mapping])))
-        if existing and existing["sent"]:
+        if existing and existing["sent"] == 1:
             return self.recover_creation(issue_id)
         if retry and not linear.run_preview(team, issue_id, absence=True):
-            raise Conflict("The original issue is now visible. Check it in Linear before importing.")
+            return self.recover_creation(issue_id)
 
         authorized = False
         def authorize():
             nonlocal authorized
+            if retry and not linear.run_preview(team, issue_id, absence=True):
+                return False
             with self.transaction() as db:
                 if active and not active():
                     raise Conflict("Runner is shutting down")
@@ -317,23 +329,28 @@ class Store:
                 if retry and not db.execute("DELETE FROM linear_retries WHERE id=? AND token=?",
                                             (issue_id, retry["token"])).rowcount:
                     raise Conflict("Retry authorization changed")
-                if db.execute("""UPDATE linear_creations SET sent=1 WHERE id=? AND sent=0 AND fingerprint=?
+                if db.execute("""UPDATE linear_creations SET sent=1 WHERE id=? AND sent=? AND fingerprint=?
                                  AND mapping=? AND repository=?""",
-                              (issue_id, fingerprint, encode(mapping), repository)).rowcount != 1:
+                              (issue_id, existing["sent"] if retry else 0, fingerprint,
+                               encode(mapping), repository)).rowcount != 1:
                     raise Conflict("The issue creation is already in progress")
             authorized = True
+            if active and not active():
+                raise linear.PreflightError("The desktop closed before approving the mutation")
 
         try:
             ticket = linear.write_issue(team, issue_id, title, description, authorize)
         except linear.PreflightError:
             with self.transaction() as db:
                 if retry:
-                    db.execute("UPDATE linear_creations SET sent=0 WHERE id=? AND job IS NULL", (issue_id,))
+                    db.execute("UPDATE linear_creations SET sent=2 WHERE id=? AND job IS NULL", (issue_id,))
                     db.execute("INSERT OR IGNORE INTO linear_retries VALUES (?,?)", (issue_id, uuid.uuid4().hex))
                 else:
                     db.execute("DELETE FROM linear_creations WHERE id=? AND job IS NULL AND sent=? AND fingerprint=?",
                                (issue_id, int(authorized), fingerprint))
             raise
+        if ticket is None and retry and not authorized:
+            return self.recover_creation(issue_id)
         return self.finish_creation(issue_id, ticket, repository, fingerprint, mapping)
 
     def creation_record(self, db, issue_id):
@@ -342,6 +359,8 @@ class Store:
                           (issue_id,)).fetchone()
         if not item or item["repository"] != linear.configured_repository():
             raise Conflict("Check the original repository mapping")
+        if item["mapping"] and not item["binding"]:
+            raise Conflict("The original Linear creation mapping could not be verified")
         if item["binding"] is not None:
             expected = digest([issue_id, item["team"], item["repository"], item["fingerprint"],
                                json.loads(item["mapping"])])
@@ -353,14 +372,14 @@ class Store:
         """Resolve a possibly sent request only after an explicit, read-only absence check."""
         with self.transaction() as db:
             item = self.creation_record(db, issue_id)
-            if item["job"] or not item["sent"] or not item["binding"]:
+            if item["job"] or item["sent"] != 1 or not item["binding"]:
                 raise Conflict("Check the original creation record before confirming absence")
         if not linear.run_preview(item["team"], issue_id, absence=True):
             raise Conflict("The issue exists in Linear. Check its status before importing.")
         with self.transaction() as db:
             if self.creation_record(db, issue_id) != item:
                 raise Conflict("The creation changed during the absence check")
-            db.execute("UPDATE linear_creations SET sent=0 WHERE id=?", (issue_id,))
+            db.execute("UPDATE linear_creations SET sent=2 WHERE id=?", (issue_id,))
             db.execute("INSERT INTO linear_retries VALUES (?,?)", (issue_id, uuid.uuid4().hex))
             event(db, None, "Linear issue absence confirmed", {"id": issue_id, "team": item["team"]})
 
@@ -369,8 +388,8 @@ class Store:
             item = self.creation_record(db, issue_id)
             if item["job"]:
                 return item["job"]
-        if not item["sent"]:
-            raise Conflict("Resubmit the original issue to start creation")
+            if not item["sent"] and not db.execute("SELECT 1 FROM linear_retries WHERE id=?", (issue_id,)).fetchone():
+                raise Conflict("Resubmit the original issue to start creation")
         if not item["mapping"]:
             raise Conflict("This older request lacks its original mapping. Verify and import the issue in Linear.")
         mapping = json.loads(item["mapping"])
@@ -406,12 +425,16 @@ class Store:
                                  (ticket.id,)).fetchone()
             if pending:
                 item = self.creation_record(db, ticket.id)
-                if (not item["sent"] or (not item["mapping"] and creation) or
+                retry = db.execute("SELECT 1 FROM linear_retries WHERE id=?", (ticket.id,)).fetchone()
+                if ((not item["sent"] and not retry) or (not item["mapping"] and creation) or
                         item["fingerprint"] != digest([ticket.team, repository, ticket.title, ticket.description])
                         or (item["mapping"] and
                             json.loads(item["mapping"]) != {"state": ticket.state_id, "label": ticket.label_id})):
                     raise Conflict("Verify the pending Linear creation before importing this issue")
                 creation = ticket.id
+                if item["sent"] != 1:
+                    db.execute("UPDATE linear_creations SET sent=1 WHERE id=?", (creation,))
+                    db.execute("DELETE FROM linear_retries WHERE id=?", (creation,))
             def link_creation(job):
                 if creation and db.execute("UPDATE linear_creations SET job=? WHERE id=? AND sent=1",
                                            (job, creation)).rowcount != 1:
@@ -527,6 +550,7 @@ class Store:
             self._stop(db, "expired")
             # Persist revocation independently of any rejected action that follows.
             db.commit()
+            db.execute(f"PRAGMA busy_timeout={int(database_timeout()*1000)}")
             db.execute("BEGIN IMMEDIATE")
             return self._machine(db)
         return machine
@@ -928,7 +952,8 @@ class Store:
             approved = digest([plan, evidence])
             branch = "saarang/" + digest([row["ticket"], row["revision"], approved])[:24]
             if (previous.get("digest") != approved or previous.get("pr") != row["pr"]
-                    or previous.get("branch", branch) != branch or previous.get("bot", publish.bot_login()) != publish.bot_login()):
+                    or previous.get("branch", branch) != branch
+                    or previous.get("bot", publish.bot_login()) != publish.bot_login()):
                 raise Conflict("Check the original publication receipt")
             head = previous.get("head")
             if not head:
@@ -943,8 +968,11 @@ class Store:
             with self.transaction() as db:
                 return approval(find(db, job_id), self._machine(db)["generation"]) == expected
 
-        receipt = publish.draft(ticket, plan, evidence, branch, active, None, {"head": head, "pr_sent": 1},
-                                self.dispatch_lock, reconcile=True)
+        prior = {"head": head, "pr_sent": 1, "app_id": previous.get("app_id")}
+        receipt = publish.draft(ticket, plan, evidence, branch, active, None, prior,
+                                self.dispatch_lock, reconcile=True, linked=True)
+        if previous.get("pr_status") == "merged" and receipt["pr_status"] != "merged":
+            raise Conflict("A merged PR cannot return to an earlier state")
         if receipt["pr"] != previous["pr"]:
             raise Conflict("GitHub returned a different pull request")
         with self.transaction() as db:
@@ -960,6 +988,8 @@ class Store:
         if not record:
             raise Conflict("Missing publication intent")
         intent = dict(record)
+        if intent.get("bot") and intent["bot"] != publish.bot_login():
+            raise Conflict("Restore the original GitHub App before continuing")
         if intent["revision"] != row["revision"] or intent["digest"] != digest([plan, evidence]):
             raise Conflict("The publication no longer matches the approved candidate")
         if intent["branch"] != "saarang/" + digest([row["ticket"], row["revision"], intent["digest"]])[:24]:
@@ -979,9 +1009,9 @@ class Store:
                                 "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
             if (not queued or json.loads(queued["detail"]).get("action") != action
                     or action not in ("publish", "continue_draft", "reconcile")
-                    or (action == "reconcile" and intent["pr_sent"] not in (1, 2))
+                    or (action == "reconcile" and intent["pr_sent"] not in (1, 2, 3))
                     or (action == "publish" and (intent["head"] or intent["pr_sent"]))
-                    or (action == "continue_draft" and (not intent["head"] or intent["pr_sent"] not in (0, 2)))):
+                    or (action == "continue_draft" and (not intent["head"] or intent["pr_sent"] not in (0, 2, 3)))):
                 raise Conflict("The draft intent differs from the approved action")
 
         if action != "reconcile":
@@ -992,6 +1022,9 @@ class Store:
                 raise Conflict("The issue changed before the GitHub write")
             project.check_settings(plan)
             check_remote()
+            if linear.read_current(ticket.id, active) != ticket:
+                raise Conflict("The issue changed during the final GitHub check")
+            project.check_settings(plan)
             if not active():
                 raise Conflict("Publication stopped")
             with self.transaction() as db:
@@ -1018,11 +1051,17 @@ class Store:
             if not re.fullmatch(r"[0-9a-f]{64}", identifier):
                 raise Conflict("Invalid Docker container ID")
             # Publish only a complete, synced record. A crash during the write leaves no partial receipt.
-            with tempfile.NamedTemporaryFile(dir=receipt.parent, mode="w") as handle:
-                handle.write(identifier)
-                handle.flush()
-                os.fsync(handle.fileno())
-                os.link(handle.name, receipt)
+            try:
+                with tempfile.NamedTemporaryFile(dir=receipt.parent, mode="w") as handle:
+                    handle.write(identifier)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    os.link(handle.name, receipt)
+            except OSError:
+                # Preserve the observed ID in SQLite even when the sidecar cannot be written.
+                with self.transaction() as db:
+                    db.execute("UPDATE docker_targets SET target=? WHERE name=?", (encode(target), name))
+                raise
         with self.transaction() as db:
             if started:
                 db.execute("INSERT OR IGNORE INTO docker_workers VALUES (?)", (name,))
@@ -1136,7 +1175,10 @@ class Store:
         if action in ("confirm_missing", "retire_branch"):
             return self.confirm_missing(job_id, expected, retire=action == "retire_branch")
         generation = None
+        app_id = None
         if action in ("approve", "publish", "continue_draft"):
+            if action != "approve" and not publish.enabled():
+                raise Conflict("Enable GitHub App publication before requesting a draft")
             with self.transaction() as db:
                 machine = self._machine(db)
                 row = find(db, job_id)
@@ -1167,13 +1209,15 @@ class Store:
                 branch, sha, sources = project.context(imported["repository"], paths, active)
                 if action in ("publish", "continue_draft"):
                     publish.validate(plan, json.loads(row["evidence"]), imported["repository"], sources)
+                    if action == "publish":
+                        app_id = publish.app_identity(publish.app_jwt(), publish.api)["id"]
                 if branch != plan["branch"] or sha != plan["commit"]:
                     raise Conflict("The repository changed. Replan before approving.")
                 project.check_settings(plan)
                 if not active():
                     raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
-            return self._act(job_id, action, expected, task, generation)
+            return self._act(job_id, action, expected, task, generation, app_id)
 
     def confirm_missing(self, job_id, expected, retire=False):
         """Record a read-only recovery decision. Any new write needs another approval."""
@@ -1219,11 +1263,11 @@ class Store:
             if retire:
                 db.execute("DELETE FROM draft_intents WHERE job=?", (job_id,))
                 target = "review"
-            elif head:
+            elif head or intent["pr_sent"]:
                 if not intent["pr_sent"]:
                     raise Conflict("The branch exists. Use Continue draft.")
                 # Preserve the ability to reconcile a late PR after a confirmed absence.
-                db.execute("UPDATE draft_intents SET pr_sent=2 WHERE job=?", (job_id,))
+                db.execute("UPDATE draft_intents SET pr_sent=? WHERE job=?", (2 if head else 3, job_id))
                 target = "publication_pending"
             else:
                 db.execute("DELETE FROM draft_intents WHERE job=?", (job_id,))
@@ -1233,7 +1277,7 @@ class Store:
                   {"branch": intent["branch"],
                   "expected_head": intent["head"], "remote_head": head, "draft_requested": bool(intent["pr_sent"])})
 
-    def _act(self, job_id, action, expected, task, generation=None):
+    def _act(self, job_id, action, expected, task, generation=None, app_id=None):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)
@@ -1261,12 +1305,13 @@ class Store:
                 publish.validate(plan, evidence, source["repository"])
                 approved = digest([plan, evidence])
                 branch = "saarang/" + digest([row["ticket"], row["revision"], approved])[:24]
-                db.execute("INSERT INTO draft_intents(job,revision,digest,branch) VALUES (?,?,?,?)",
-                           (job_id, row["revision"], approved, branch))
+                db.execute("INSERT INTO draft_intents(job,revision,digest,branch,bot,app_id) VALUES (?,?,?,?,?,?)",
+                           (job_id, row["revision"], approved, branch, publish.bot_login(), app_id))
                 target = "publish_pending"
             elif action == "continue_draft" and state == "publication_pending":
                 if not publish.enabled() or not db.execute(
-                        "SELECT 1 FROM draft_intents WHERE job=? AND head IS NOT NULL AND pr_sent IN (0,2)",
+                        "SELECT 1 FROM draft_intents WHERE job=? AND app_id IS NOT NULL "
+                        "AND head IS NOT NULL AND pr_sent IN (0,2,3)",
                         (job_id,)).fetchone():
                     raise Conflict("Check the recorded branch before continuing")
                 target = "publish_pending"
@@ -1275,7 +1320,7 @@ class Store:
                     raise Conflict("A branch may exist. Check GitHub before proceeding.")
                 target = "review"
             elif action == "reconcile" and state == "publication_pending":
-                if not db.execute("SELECT 1 FROM draft_intents WHERE job=? AND pr_sent IN (1,2)", (job_id,)).fetchone():
+                if not db.execute("SELECT 1 FROM draft_intents WHERE job=? AND pr_sent IN (1,2,3)", (job_id,)).fetchone():
                     raise Conflict("A draft was never requested. Review the approved branch.")
                 target = "publish_pending"
             elif action == "approve" and state == "design":
@@ -1354,6 +1399,8 @@ class Store:
             pending_creations = [row["id"] for row in db.execute(
                 "SELECT id FROM linear_creations WHERE job IS NULL AND sent=1")]
             retries = dict(db.execute("SELECT id,token FROM linear_retries"))
+            retry_ids = dict(db.execute("SELECT fingerprint,id FROM linear_creations WHERE id IN "
+                                        "(SELECT id FROM linear_retries)"))
             jobs = []
             for row in db.execute("SELECT * FROM jobs ORDER BY id DESC"):
                 job = {key: row[key] for key in ("id", "ticket", "task", "state",
@@ -1372,12 +1419,15 @@ class Store:
                     job["pr_status"] = receipt.get("pr_status", "draft")
                     job["base_changed"] = bool(receipt.get("base_changed"))
                 if row["state"] == "publication_pending":
-                    intent = db.execute("SELECT branch,head,pr_sent FROM draft_intents WHERE job=?", (row["id"],)).fetchone()
+                    intent = db.execute("SELECT branch,head,pr_sent,app_id FROM draft_intents WHERE job=?",
+                                        (row["id"],)).fetchone()
                     job["draft_branch"] = intent["branch"] if intent else None
                     job["draft_head"] = intent["head"] if intent else None
                     job["draft_sent"] = bool(intent and intent["pr_sent"])
                     job["branch_sent"] = bool(intent and intent["head"])
-                    job["can_continue"] = bool(intent and intent["head"] and intent["pr_sent"] in (0, 2))
+                    job["can_continue"] = bool(intent and intent["app_id"] and intent["head"]
+                                               and intent["pr_sent"] in (0, 2, 3))
+                    job["can_retire"] = bool(intent and intent["head"] and intent["pr_sent"] in (0, 2, 3))
                     last = db.execute("SELECT detail FROM events WHERE job=? AND kind='publication_pending' "
                                       "ORDER BY id DESC", (row["id"],)).fetchone()
                     job["publication_error"] = json.loads(last["detail"]).get("error") if last else None
@@ -1395,4 +1445,5 @@ class Store:
                 item["detail"] = json.loads(item["detail"])
             return {"mode": machine["mode"], "generation": machine["generation"],
                     "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events,
-                    "pending_creations": pending_creations, "linear_retries": retries}
+                    "pending_creations": pending_creations, "linear_retries": retries,
+                    "linear_retry_ids": retry_ids, "linear_team": linear.configured_team()}

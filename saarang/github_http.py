@@ -18,6 +18,8 @@ def exchange(token, path, body):
                                               "Authorization": "Bearer " + token,
                                               "Content-Type": "application/json"})
     with urllib.request.build_opener(NoRedirect).open(request, timeout=5) as response:
+        if response.status not in (200, 201) or response.headers.get("Content-Range") or response.headers.get("Link"):
+            raise ValueError("Incomplete GitHub response")
         data = response.read(4 * 1024 * 1024 + 1)
     if len(data) > 4 * 1024 * 1024 or token.encode() in data:
         raise ValueError("Rejected GitHub response")

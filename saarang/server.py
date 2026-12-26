@@ -26,6 +26,7 @@ class Runner:
     startup_timeout = 30
 
     def __init__(self, path, cloud_enabled=False, desktop=False):
+        self.cleanup_lock = threading.Lock()
         budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
         try:
             self.store = Store(path, cloud_enabled)
@@ -75,6 +76,7 @@ class Runner:
         self.idle = threading.Event()
         self.idle.set()
         self.lock = threading.Lock()
+        self.settings_lock = threading.RLock()
         self.linear_lock = threading.Lock()
         self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
@@ -90,7 +92,11 @@ class Runner:
                         self.wait_worker()
                         self.stopping = False
                 record = self.store.pending_cloud()
-                if self.store.pending_workers():
+                with self.lock:
+                    recover = not self.stopping and bool(self.store.pending_workers())
+                    if recover:
+                        self.idle.clear()
+                if recover:
                     self.cleanup_workers()
                 if record and self.store.cloud_enabled:
                     conclusion = cloud.cancel(record, self.store)
@@ -142,9 +148,14 @@ class Runner:
         self.wake.set()
 
     def cleanup_workers(self):
-        for name in self.store.pending_workers():
-            project.cleanup(name, self.store.worker_target(name), self.store.track_worker)
-            self.store.track_worker(name, False)
+        if not self.cleanup_lock.acquire(timeout=project.docker_timeout(30)):
+            raise RuntimeError("Worker cleanup is still in progress")
+        try:
+            for name in self.store.pending_workers():
+                project.cleanup(name, self.store.worker_target(name), self.store.track_worker)
+                self.store.track_worker(name, False)
+        finally:
+            self.cleanup_lock.release()
 
     def wait_worker(self):
         path = self.store.path.with_name(self.store.path.name + ".worker.lock")
@@ -256,16 +267,16 @@ class Runner:
             if not self.linear_lock.acquire(blocking=False):
                 raise Conflict("Wait for the Linear request to finish")
             try:
-                with self.lock:
+                with self.lock, self.settings_lock:
                     if self.closed.is_set() or self.stopping or not self.idle.is_set():
                         raise Conflict("Wait until the runner is idle")
                     if self.off_generation != payload["generation"]:
                         raise Conflict("Select Off before saving the workspace")
-                    self.off_generation = self.store.save_workspace(
-                        values, payload["generation"], repair=self.settings_fault is not None)
+                    self.off_generation = self.store.save_workspace(values, payload["generation"])
                     self.restart_required = True
                     self.saved_settings = values
                     self.settings_fault = None
+                    return self.snapshot()
             finally:
                 self.linear_lock.release()
         elif route == "/act":
@@ -281,18 +292,19 @@ class Runner:
         return self.snapshot()
 
     def snapshot(self):
-        data = self.store.snapshot()
+        with self.settings_lock:
+            data = self.store.snapshot()
+            data["settings"] = self.saved_settings
+            data["restart_required"] = self.restart_required
+            data["overrides"] = self.overrides
+            data["fault"] = self.settings_fault or self.fault
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["linear_writer"] = bool(linear.writer_mapping())
         data["repository"] = linear.configured_repository()
         data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
-        data["fault"] = self.settings_fault or self.fault
-        data["restart_required"] = self.restart_required
         data["desktop"] = self.desktop
-        data["settings"] = self.saved_settings
-        data["overrides"] = self.overrides
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
         if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):
@@ -359,6 +371,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply({"error": "Access denied"}, 403)
 
     def do_POST(self):
+        started = time.monotonic()
         if not self.authorized() or self.headers.get_content_type() != "application/json":
             return self.reply({"error": "Access denied"}, 403)
         try:
@@ -399,7 +412,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply({"snapshot": runner.snapshot()})
                     if self.path == "/linear/create":
                         job_id = runner.store.create_linear(payload["id"], payload["title"], payload["description"],
-                                                            active=lambda: not runner.closed.is_set(),
+                                                            active=lambda: not runner.closed.is_set() and
+                                                            time.monotonic() - started < 45,
                                                             retries=payload.get("retries"))
                     else:
                         job_id = runner.store.recover_creation(payload["id"])
@@ -412,7 +426,7 @@ class Handler(BaseHTTPRequestHandler):
                 ticket = linear.read_current(payload.get("id"))
                 if not ticket or ticket.fingerprint() != payload.get("fingerprint"):
                     raise Conflict("The issue changed or is no longer eligible. Preview it again.")
-                with self.server.controls:
+                with self.server.runner.linear_lock:
                     runner = self.server.runner
                     if runner.closed.is_set():
                         raise Conflict("Runner is shutting down")
