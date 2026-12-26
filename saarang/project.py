@@ -1,6 +1,7 @@
 """Read-only repository planning for an explicitly configured project."""
 import base64
 import difflib
+import decimal
 import hashlib
 import json
 import os
@@ -32,6 +33,17 @@ def read_json(text):
     return value
 
 
+def observation(text):
+    """Compare exact JSON numbers, without rounding distinct decimal observations."""
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise PlanningError("Duplicate JSON fields")
+        return dict(pairs)
+    def invalid(_):
+        raise ValueError("Invalid JSON number")
+    return json.loads(text, object_pairs_hook=unique, parse_float=decimal.Decimal, parse_constant=invalid)
+
+
 def cases():
     """Keep acceptance inputs and expected values on the host, outside the checkout."""
     path = os.environ.get("SAARANG_CASES_FILE", "").strip()
@@ -41,7 +53,10 @@ def cases():
         source = Path(path)
         if not source.is_absolute() or not source.is_file() or source.stat().st_size > 65536:
             raise PlanningError("Use a local absolute path to a small JSON case file")
-        data = read_json(source.read_text(encoding="utf-8"))
+        text = source.read_text(encoding="utf-8")
+        data = read_json(text)
+        if observation(text) != observation(json.dumps(data)):
+            raise PlanningError("Use decimal values that round trip through JSON")
     except (ValueError, OSError, RecursionError) as error:
         raise PlanningError("Cannot read the acceptance cases") from error
     if not isinstance(data, dict) or not 1 <= len(data) <= 20 or any(
@@ -81,6 +96,8 @@ def settings():
     explicit = [name.strip() for name in os.environ.get("SAARANG_TEST_FILES", "").split(",") if name.strip()]
     explicit.extend(path for path in shlex.split(command) if path in paths)
     checks = [name.strip() for name in os.environ.get("SAARANG_EXPECTED_CHECKS", "").split(",") if name.strip()]
+    if len(set(checks)) != len(checks):
+        raise PlanningError("Duplicate check names")
     examples = cases()
     if examples:
         if checks and set(checks) != set(examples):
@@ -131,7 +148,7 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
                             output.extend(chunk)
                             if len(output) > 1024 * 1024:
                                 raise PlanningError("Repository operation exceeded the output limit")
-            return subprocess.CompletedProcess(command, process.returncode, output.decode(errors="replace"), "")
+            return subprocess.CompletedProcess(command, process.returncode, output.decode("utf-8"), "")
         except BaseException:
             # The leader may have exited while a descendant still owns the output pipe.
             try:
@@ -267,6 +284,14 @@ def plan(ticket, repository, active, lock_fd):
         raise PlanningError("Unable to read repository or validate the model response") from error
 
 
+def create_worker(command, active, lock_fd):
+    created = run(command, active, 10, lock_fd=lock_fd, env=docker_env())
+    identifier = created.stdout.strip()
+    if created.returncode or not re.fullmatch(r"[0-9a-f]{64}", identifier):
+        raise PlanningError("Docker creation unconfirmed")
+    return identifier
+
+
 def verify(files, plan, active, lock_fd, track=None):
     """The host judges raw observations. Candidate output cannot declare a test passed."""
     examples = cases()
@@ -287,7 +312,7 @@ def verify(files, plan, active, lock_fd, track=None):
         Path(root).chmod(0o755)
         for label, case in examples.items():
             name = "saarang-" + uuid.uuid4().hex
-            command = [*prefix, "run", "--rm", "--interactive", "--name", name, "--pull", "never",
+            command = [*prefix, "create", "--interactive", "--name", name, "--pull", "never",
                        "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                        "--user", "65534:65534", "--read-only", "--pids-limit", "64",
                        "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
@@ -295,20 +320,29 @@ def verify(files, plan, active, lock_fd, track=None):
                        "--env", "PYTHONDONTWRITEBYTECODE=1", plan["image"], *shlex.split(plan["test_command"])]
             if track:
                 track(name, True, target)
+            identifier = create_worker(command, active, lock_fd)
+            if track:
+                target = {**target, "container": identifier}
+                track(name, True, target)
             try:
-                result = run(command, active, 30, lock_fd=lock_fd, payload=json.dumps(case["input"]),
-                             env=docker_env() if target else None)
+                result = run([*prefix, "start", "--attach", "--interactive", identifier],
+                             active, 30, lock_fd=lock_fd, payload=json.dumps(case["input"]), env=docker_env())
             finally:
                 if track:
                     cleanup(name, target)
                     track(name, False)
+                else:
+                    subprocess.run([*prefix, "rm", "-f", identifier], capture_output=True, timeout=5)
             if result.returncode:
                 raise PlanningError(f"Case {label} exited before returning a result")
             try:
-                actual = read_json(result.stdout)
+                actual = observation(result.stdout)
             except (ValueError, RecursionError) as error:
                 raise PlanningError(f"Case {label} must return one JSON value") from error
-            checks[label] = json.dumps(actual, sort_keys=True) == json.dumps(case["expected"], sort_keys=True)
+            expected = observation(json.dumps(case["expected"]))
+            checks[label] = type(actual) is type(expected) and actual == expected
+    if case_digest(cases()) != plan["case_digest"]:
+        raise PlanningError("Acceptance cases changed during verification")
     return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
 
 
@@ -333,13 +367,22 @@ def cleanup(name, target):
     docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
     if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
         raise PlanningError("Cannot confirm Docker worker termination")
-    if docker_target(docker, target["host"]) != target:
+    identity = docker_target(docker, target["host"])
+    if identity["daemon"] != target["daemon"]:
         raise PlanningError("Docker daemon changed. Worker termination is unconfirmed.")
     prefix = [docker, "--host", target["host"]]
-    subprocess.run([*prefix, "rm", "-f", name], capture_output=True, timeout=5, env=docker_env())
-    result = subprocess.run([*prefix, "ps", "-a", "--filter", "name=^/" + name + "$", "--format", "{{.Names}}"],
-                            capture_output=True, timeout=5, env=docker_env())
-    if result.returncode or result.stdout.strip():
+    identifier = target.get("container")
+    if not identifier:
+        # A missing ID means creation is ambiguous. A missing listing is not proof of absence.
+        result = subprocess.run([*prefix, "ps", "-a", "--no-trunc", "--filter", "name=^/" + name + "$",
+                                 "--format", "{{.ID}}"], capture_output=True, timeout=5, env=docker_env())
+        identifier = result.stdout.decode().strip()
+        if result.returncode:
+            raise PlanningError("Docker creation unconfirmed")
+    if not re.fullmatch(r"[0-9a-f]{64}", identifier):
+        raise PlanningError("Docker creation unconfirmed")
+    removed = subprocess.run([*prefix, "rm", "-f", identifier], capture_output=True, timeout=5, env=docker_env())
+    if removed.returncode or docker_target(docker, target["host"]) != identity:
         raise PlanningError("Docker worker stop unconfirmed")
 
 
@@ -393,6 +436,8 @@ def build(ticket, plan, active, lock_fd, track=None):
             not isinstance(verdict.get("reason"), str) or not verdict["reason"].strip():
         raise PlanningError("The reviewer did not return a valid decision")
     evidence["usage"].append(usage)
+    if case_digest(cases()) != plan["case_digest"]:
+        raise PlanningError("Acceptance cases changed during review")
     evidence["review"] = verdict["reason"]
     evidence["passed"] = verdict["passed"]
     return evidence

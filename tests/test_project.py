@@ -29,6 +29,9 @@ class RepositoryWorkflow(unittest.TestCase):
         daemon = patch.object(project, "docker_target", return_value=self.target)
         daemon.start()
         self.addCleanup(daemon.stop)
+        worker = patch.object(project, "create_worker", return_value="b"*64)
+        worker.start()
+        self.addCleanup(worker.stop)
         self.config = patch.dict("os.environ", LINEAR_TEAM_ID=self.team, SAARANG_REPOSITORY=self.repository,
                                  SAARANG_CASES_FILE=str(self.case_file),
                                  SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
@@ -202,7 +205,7 @@ class RepositoryWorkflow(unittest.TestCase):
         workers = Store(self.store.path).pending_workers()
         self.assertEqual(len(workers), 1)
         self.assertTrue(workers[0].startswith("saarang-"))
-        self.assertEqual(Store(self.store.path).worker_target(workers[0]), self.target)
+        self.assertEqual(Store(self.store.path).worker_target(workers[0]), {**self.target, "container": "b"*64})
         with self.assertRaises(Conflict):
             self.store.power("on")
 
@@ -229,7 +232,7 @@ class RepositoryWorkflow(unittest.TestCase):
                 "expected_checks": ["labels"], "case_digest": self.case_digest}
         result = subprocess.CompletedProcess([], 0, '{"labels":false,"labels":true}', "")
         with patch.object(project.shutil, "which", return_value="docker"), \
-                patch.object(project, "run", return_value=result):
+                patch.object(project, "run", return_value=result), patch.object(subprocess, "run"):
             with self.assertRaisesRegex(project.PlanningError, "Duplicate"):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0)
 
@@ -237,7 +240,7 @@ class RepositoryWorkflow(unittest.TestCase):
         plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
                 "expected_checks": ["labels"], "case_digest": self.case_digest}
         with patch.object(project.shutil, "which", return_value="docker"), \
-                patch.object(project, "run") as run:
+                patch.object(project, "run") as run, patch.object(subprocess, "run"):
             for output in ('SAARANG_CHECKS {"labels":true}', "", "null trailing", "NaN"):
                 run.return_value = subprocess.CompletedProcess([], 0, output, "")
                 with self.assertRaises(project.PlanningError):
@@ -258,6 +261,36 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaises(project.PlanningError):
                 project.context(self.repository, ["labels.py"], lambda: True)
         self.assertEqual(github.call_count, 3)
+
+    def test_case_mutation_and_nonzero_exit_cannot_pass(self):
+        plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
+        def changed(*args, **kwargs):
+            self.case_file.write_text(json.dumps({"labels": {"input": "a", "expected": "b"}}))
+            return subprocess.CompletedProcess([], 0, '"qa"', "")
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "run") as run, patch.object(subprocess, "run"):
+            run.return_value = subprocess.CompletedProcess([], 1, '"qa"', "")
+            with self.assertRaisesRegex(project.PlanningError, "exited"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0)
+            run.side_effect = changed
+            with self.assertRaisesRegex(project.PlanningError, "changed"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0)
+
+    def test_nonfinite_and_duplicate_case_values_are_rejected(self):
+        for content in ('{"a":{"input":1,"expected":1e400}}',
+                        '{"a":{"input":1,"expected":1.0000000000000001}}',
+                        '{"a":{"input":{"x":1,"x":2},"expected":1}}'):
+            self.case_file.write_text(content)
+            with self.assertRaises(project.PlanningError):
+                project.cases()
+
+    def test_ambiguous_docker_creation_cannot_be_cleared_by_empty_listing(self):
+        result = subprocess.CompletedProcess([], 0, b"", b"")
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(project.PlanningError, "unconfirmed"):
+                project.cleanup("saarang-" + "a"*32, self.target)
 
     def test_cancel_during_github_read(self):
         started = threading.Event()

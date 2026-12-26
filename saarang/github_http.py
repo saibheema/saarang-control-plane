@@ -1,0 +1,29 @@
+"""Single bounded GitHub API exchange. Credentials arrive only on stdin."""
+import json
+import sys
+import urllib.request
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        raise ValueError("GitHub redirect rejected")
+
+
+def exchange(token, path, body):
+    request = urllib.request.Request("https://api.github.com/" + path,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Accept": "application/vnd.github+json",
+                                              "Authorization": "Bearer " + token,
+                                              "Content-Type": "application/json"})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=5) as response:
+        data = response.read(4 * 1024 * 1024 + 1)
+    if len(data) > 4 * 1024 * 1024 or token.encode() in data:
+        raise ValueError("Rejected GitHub response")
+    return data
+
+
+if __name__ == "__main__":
+    try:
+        sys.stdout.buffer.write(exchange(*json.load(sys.stdin)))
+    except (OSError, ValueError):
+        raise SystemExit(1)

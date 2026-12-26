@@ -42,7 +42,7 @@ Set `SAARANG_TEST_FILES` to the comma-separated paths of immutable helpers withi
 
 ## Draft PR pilot
 
-Set `SAARANG_PUBLISH=1` and supply a short-lived GitHub App installation token in Keychain under `Saarang GitHub App`, account `installation`. The installation needs repository contents and pull request write permissions. **Create draft PR** checks the current ticket, approved evidence, mapped repository and base commit before queuing a draft. The runner records intent before creating the branch and PR. If a response is lost, **Reconcile draft** looks up the exact branch and PR. The publisher is tested with simulated GitHub responses. Linear access remains read-only.
+Set `SAARANG_PUBLISH=1` and `SAARANG_GITHUB_BOT` to the expected App login, such as `saarang[bot]`. Supply a short-lived GitHub App installation token in Keychain under `Saarang GitHub App`, account `installation`. The installation needs repository contents and pull request write permissions. **Create draft PR** checks the current ticket, approved evidence, mapped repository and base commit before queuing a draft. The runner records intent before creating the branch and PR. If a response is lost, **Reconcile draft** looks up the exact branch and PR. If the expected object is missing, check GitHub before selecting **Confirm absence**. This performs a read-only check and records the result. Another write requires a new approval. The publisher is tested with simulated GitHub responses. Linear access remains read-only.
 
 ## GitHub-hosted fixture
 

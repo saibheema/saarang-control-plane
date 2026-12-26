@@ -5,10 +5,10 @@ import os
 import re
 import subprocess
 import difflib
-import urllib.request
+import sys
+from pathlib import Path
 from urllib.parse import urlencode, quote
 
-from .linear import NoRedirect
 from .project import suite_digest
 
 
@@ -17,7 +17,12 @@ class PublicationError(RuntimeError):
 
 
 def enabled():
-    return os.environ.get("SAARANG_PUBLISH") == "1"
+    return os.environ.get("SAARANG_PUBLISH") == "1" and bool(bot_login())
+
+
+def bot_login():
+    login = os.environ.get("SAARANG_GITHUB_BOT", "").strip().lower()
+    return login if re.fullmatch(r"[a-z0-9-]{1,39}\[bot\]", login) else None
 
 
 def installation_token():
@@ -33,16 +38,50 @@ def installation_token():
 
 
 def api(token, path, body=None):
-    request = urllib.request.Request("https://api.github.com/" + path,
-                                     data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Accept": "application/vnd.github+json",
-                                              "Authorization": "Bearer " + token,
-                                              "Content-Type": "application/json"})
+    # A socket timeout cannot bound a slow stream. The parent owns the full deadline.
+    command = [sys.executable, "-I", str(Path(__file__).with_name("github_http.py"))]
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=8) as response:
-            return json.load(response)
-    except (OSError, ValueError) as error:
+        result = subprocess.run(command, input=json.dumps([token, path, body]).encode(),
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True)
+        return json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise PublicationError("GitHub request unconfirmed. Reconcile before retrying.") from error
+
+
+def verify_installation(request, repository):
+    for page in range(1, 11):
+        result = request(f"installation/repositories?per_page=100&page={page}")
+        if any(item["full_name"].lower() == repository for item in result["repositories"]):
+            return
+        if len(result["repositories"]) < 100:
+            break
+    raise PublicationError("This installation cannot publish to the selected repository")
+
+
+def lookup(request, repository, branch):
+    base = "repos/" + repository
+    owner = repository.split("/")[0]
+    query = urlencode({"state": "all", "head": owner + ":" + branch})
+    pulls = request(f"{base}/pulls?{query}")
+    refs = request(f"{base}/git/matching-refs/heads/{branch}")
+    matches = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
+    if len(pulls) > 1 or len(matches) > 1:
+        raise PublicationError("Multiple matching GitHub objects. Check GitHub.")
+    return (pulls[0] if pulls else None, matches[0]["object"]["sha"] if matches else None)
+
+
+def confirm_absence(repository, intent):
+    """Read-only recovery for an operator who has checked the branch and draft on GitHub."""
+    token = installation_token()
+    def request(path):
+        return api(token, path)
+    verify_installation(request, repository)
+    pull, head = lookup(request, repository, intent["branch"])
+    if pull:
+        raise PublicationError("A pull request exists. Reconcile it before continuing.")
+    if head and head != intent["head"]:
+        raise PublicationError("The remote branch points to a different commit")
+    return head
 
 
 def validate(plan, evidence, repository, sources=None):
@@ -108,9 +147,13 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
     A timed-out branch or PR request may be reconciled by lookup, never repeated blindly.
     """
     repository = plan["repository"]
-    owner = repository.split("/")[0]
     base = "repos/" + repository
     token = installation_token()
+    if not bot_login():
+        raise PublicationError("Configure the GitHub App bot login")
+    title = f"{ticket.identifier} {ticket.title}"
+    description = (f"{ticket.url}\n\nVerified against {plan['commit']} with the configured test command. "
+                   f"Candidate {evidence['candidate']}.\n\nSaarang intent {branch}")
 
     def request(path, data=None):
         if data is not None:
@@ -122,19 +165,15 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             raise PublicationError("Publication stopped")
         return api(token, path, data)
 
-    installation = request("installation/repositories?per_page=100")
-    if not any(item["full_name"].lower() == repository for item in installation["repositories"]):
-        raise PublicationError("This installation cannot publish to the selected repository")
+    verify_installation(request, repository)
     head = prior.get("head")
-    query = urlencode({"state": "all", "head": owner + ":" + branch, "base": plan["branch"]})
-    pulls = request(f"{base}/pulls?{query}")
-    if len(pulls) > 1:
-        raise PublicationError("Multiple pull requests found. Check GitHub.")
-    if pulls:
+    pull, remote_head = lookup(request, repository, branch)
+    if pull:
         if not prior.get("pr_sent") or not head:
             raise PublicationError("An unrelated draft exists for the selected branch")
+        if remote_head != head:
+            raise PublicationError("The published branch has moved")
         verify_commit(request, base, head, plan["commit"], evidence["changes"])
-        pull = pulls[0]
     else:
         if reconcile:
             raise PublicationError("No matching draft found. Check GitHub before continuing.")
@@ -143,10 +182,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
         current = request(f"{base}/commits/{quote(plan['branch'], safe='')}")
         if current["sha"] != plan["commit"]:
             raise PublicationError("The base branch changed. Replan the issue.")
-        refs = request(f"{base}/git/matching-refs/heads/{branch}")
-        matches = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
-        if matches:
-            if not head or matches[0]["object"]["sha"] != head:
+        if remote_head:
+            if not head or remote_head != head:
                 raise PublicationError("The branch belongs to a different commit")
             verify_commit(request, base, head, plan["commit"], evidence["changes"])
         elif head:
@@ -173,11 +210,11 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
         if not any(item["ref"] == f"refs/heads/{branch}" and item["object"]["sha"] == head for item in refs):
             raise PublicationError("The approved branch head changed before draft creation")
         checkpoint(head, True)
-        pull = request(f"{base}/pulls", {"title": f"{ticket.identifier} {ticket.title}", "draft": True,
-                                         "head": branch, "base": plan["branch"],
-                                         "body": f"{ticket.url}\n\nVerified against {plan['commit']} with "
-                                                 f"the configured test command. Candidate {evidence['candidate']}."})
+        pull = request(f"{base}/pulls", {"title": title, "draft": True, "head": branch,
+                                         "base": plan["branch"], "body": description})
     if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
+            or pull["user"]["login"].lower() != bot_login() or pull["title"] != title
+            or pull["body"] != description
             or pull["head"]["repo"]["full_name"].lower() != repository
             or pull["base"]["sha"] != plan["commit"]
             or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository

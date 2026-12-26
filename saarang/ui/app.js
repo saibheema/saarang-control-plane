@@ -188,6 +188,15 @@ function detail() {
     act("Continue draft", "continue_draft");
   }
   if (job.state === "publication_pending" && !job.branch_sent) act("Return to review", "abandon");
+  if (job.state === "publication_pending" && job.branch_sent) {
+    const check = element("details");
+    check.append(element("summary", "Missing branch or draft?"),
+      element("p", "Check GitHub first. Saarang will look for the branch and pull request before allowing another approval."));
+    check.append(button("Confirm absence", () => request("/act", {
+      id: job.id, action: "confirm_missing", approval: job.approval
+    })));
+    actions.append(check);
+  }
   if (job.state === "failed" && job.cloud?.conclusion === "success") {
     act("Start fresh run", "fresh");
   }

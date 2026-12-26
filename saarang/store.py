@@ -703,8 +703,8 @@ class Store:
     def track_worker(self, name, started, target=None):
         with self.transaction() as db:
             if started:
-                db.execute("INSERT INTO docker_workers VALUES (?)", (name,))
-                db.execute("INSERT INTO docker_targets VALUES (?,?)", (name, encode(target)))
+                db.execute("INSERT OR IGNORE INTO docker_workers VALUES (?)", (name,))
+                db.execute("INSERT OR REPLACE INTO docker_targets VALUES (?,?)", (name, encode(target)))
             else:
                 db.execute("DELETE FROM docker_workers WHERE name=?", (name,))
 
@@ -803,6 +803,8 @@ class Store:
             return True
 
     def act(self, job_id, action, expected, task=None):
+        if action == "confirm_missing":
+            return self.confirm_missing(job_id, expected)
         generation = None
         if action in ("approve", "publish", "continue_draft"):
             with self.transaction() as db:
@@ -847,6 +849,37 @@ class Store:
                     raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
             return self._act(job_id, action, expected, task, generation)
+
+    def confirm_missing(self, job_id, expected):
+        """Record a read-only recovery decision. Any new write needs another approval."""
+        with self.transaction() as db:
+            machine = self._machine(db)
+            row = find(db, job_id)
+            if row["state"] != "publication_pending" or approval(row, machine["generation"]) != expected:
+                raise Conflict("Refresh the pending publication")
+            source = self.linear_input(db, row)
+            intent = dict(db.execute("SELECT * FROM draft_intents WHERE job=?", (job_id,)).fetchone())
+            if not source or source["repository"] != linear.configured_repository() or not publish.enabled():
+                raise Conflict("Restore the original publication configuration")
+            if not intent["head"]:
+                raise Conflict("No branch was requested. Return to review.")
+        head = publish.confirm_absence(source["repository"], intent)
+        with self.dispatch_lock, self.transaction() as db:
+            machine = self._machine(db)
+            row = find(db, job_id)
+            if approval(row, machine["generation"]) != expected:
+                raise Conflict("Publication changed during recovery")
+            if head:
+                if not intent["pr_sent"]:
+                    raise Conflict("The branch exists. Use Continue draft.")
+                db.execute("UPDATE draft_intents SET pr_sent=0 WHERE job=?", (job_id,))
+                target = "publication_pending"
+            else:
+                db.execute("DELETE FROM draft_intents WHERE job=?", (job_id,))
+                target = "review"
+            db.execute("UPDATE jobs SET state=?,nonce=? WHERE id=?", (target, uuid.uuid4().hex, job_id))
+            event(db, job_id, "publication absence confirmed", {"branch": intent["branch"],
+                  "expected_head": intent["head"], "remote_head": head, "draft_requested": bool(intent["pr_sent"])})
 
     def _act(self, job_id, action, expected, task, generation=None):
         with self.transaction() as db:

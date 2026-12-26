@@ -1,11 +1,13 @@
 import hashlib
 import json
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from saarang import linear, publish, project
+from saarang.publish import api as github_api
 from saarang.store import Conflict, Store
 
 
@@ -25,7 +27,8 @@ class Draft(unittest.TestCase):
         settings = patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY=self.repository,
                               SAARANG_CASES_FILE=str(case_file),
                               SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
-                              SAARANG_TEST_IMAGE=self.image, SAARANG_PUBLISH="1", SAARANG_EXPECTED_CHECKS="labels")
+                              SAARANG_TEST_IMAGE=self.image, SAARANG_PUBLISH="1", SAARANG_EXPECTED_CHECKS="labels",
+                              SAARANG_GITHUB_BOT="saarang[bot]")
         settings.start()
         self.addCleanup(settings.stop)
         self.ticket = linear.Ticket(team, "alpha", "TEST-1", "Normalize labels", "Trim whitespace",
@@ -96,6 +99,7 @@ class Draft(unittest.TestCase):
         if path.endswith("/pulls"):
             self.assertTrue(body["draft"])
             self.pull = {"draft": True, "state": "open", "html_url": "https://github.com/owner/project/pull/1",
+                         "user": {"login": "saarang[bot]"}, "title": body["title"], "body": body["body"],
                          "head": {"ref": body["head"], "sha": self.head, "repo": {"full_name": self.repository}},
                          "base": {"ref": "main", "sha": self.base, "repo": {"full_name": self.repository}}}
             if self.response_lost:
@@ -123,6 +127,51 @@ class Draft(unittest.TestCase):
         self.store = Store(self.path)
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
+
+    def test_confirm_missing_is_read_only_and_requires_renewed_approval(self):
+        for boundary in ("branch", "draft"):
+            with self.subTest(boundary=boundary):
+                self.setUp()
+                path = "/git/refs" if boundary == "branch" else "/pulls"
+                def before_send(token, url, body=None):
+                    if body and url.endswith(path):
+                        raise publish.PublicationError("Interrupted before send")
+                    return self.provider(token, url, body)
+                with patch.object(publish, "api", before_send):
+                    self.assertEqual(self.run_draft()["state"], "publication_pending")
+                self.store = Store(self.path)
+                writes = list(self.writes)
+                job = self.store.snapshot()["jobs"][0]
+                self.store.act(self.job, "confirm_missing", job["approval"])
+                self.assertEqual(self.writes, writes)
+                self.assertIsNone(self.store.claim(self.generation, "repository"))
+                if boundary == "branch":
+                    self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+                    self.assertEqual(self.run_draft()["state"], "draft")
+                else:
+                    self.assertEqual(self.run_draft("continue_draft")["state"], "draft")
+                self.assertEqual(self.writes.count("repos/owner/project/pulls"), 1)
+
+    def test_cannot_confirm_absence_when_draft_exists(self):
+        self.response_lost = True
+        result = self.run_draft()
+        with self.assertRaises(publish.PublicationError):
+            self.store.act(self.job, "confirm_missing", result["approval"])
+        self.assertEqual(self.run_draft("reconcile")["state"], "draft")
+
+    def test_reconciliation_cannot_adopt_another_actors_pr(self):
+        self.response_lost = True
+        self.assertEqual(self.run_draft()["state"], "publication_pending")
+        self.pull["user"]["login"] = "other[bot]"
+        self.assertEqual(self.run_draft("reconcile")["state"], "publication_pending")
+        self.assertEqual(len(self.writes), 4)
+
+    def test_transport_has_absolute_deadline_and_keeps_token_out_of_arguments(self):
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("http", 6)) as run:
+            with self.assertRaises(publish.PublicationError):
+                github_api("test-key", "repos/owner/project/pulls", {"draft": True})
+            self.assertEqual(run.call_args.kwargs["timeout"], 6)
+            self.assertNotIn("test-key", str(run.call_args.args))
 
     def test_wrong_tree_blocks_branch_creation(self):
         def wrong_tree(token, path, body=None):
