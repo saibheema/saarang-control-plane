@@ -74,7 +74,7 @@ def checked_run(record, run, verify_head=True):
             or not isinstance(run.get("status"), str)
             or (run["status"] == "completed" and not isinstance(run.get("conclusion"), str))):
         raise CloudError("Invalid workflow response")
-    if type(run.get("run_attempt")) is not int or run["run_attempt"] < 1:
+    if type(run.get("run_attempt")) is not int or not 1 <= run["run_attempt"] < 2**63:
         raise CloudError("Invalid workflow attempt")
     if run["status"] == "completed" and run["conclusion"] not in (
             "success", "cancelled", "failure", "timed_out", "skipped",
@@ -131,6 +131,9 @@ def matching_runs(record, absence_check=False):
             if identifier in ids:
                 incomplete = True
             ids.add(identifier)
+            if not isinstance(entry.get("display_title"), str):
+                incomplete = True
+                continue
             if entry["display_title"] == "Saarang " + record["request"]:
                 matches.append(checked_run(record, entry))
         except (CloudError, KeyError, TypeError):
@@ -219,6 +222,8 @@ def cancel(record, store=None):
         matches = []
     listed = {}
     for item in matches:
+        if store and not store.observe_attempt(item):
+            pending = True
         prior = listed.get(item["id"])
         if prior and not same_status(prior, item):
             pending = True
@@ -252,6 +257,8 @@ def cancel(record, store=None):
                 run = find_run({**record, "run": run_id})
                 if observed and not same_status(observed, run):
                     pending = True
+            if store and not store.observe_attempt(run):
+                pending = True
             if run["status"] != "completed":
                 pending = True
                 request_cancellation(run_id, store)
@@ -282,6 +289,8 @@ def confirm_completion(store, record, active):
     if not active():
         raise CloudError("Claim revoked")
     final = find_run(record)
+    if not store.observe_attempt(final):
+        raise CloudError("Workflow attempt regressed")
     if final["status"] != "completed":
         raise CloudError("Run is still active")
     if not active():
@@ -292,6 +301,8 @@ def confirm_completion(store, record, active):
         if error.matches:
             store.record_duplicates(record["request"], error.matches)
         raise
+    for run in matches:
+        store.observe_attempt(run)
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
@@ -328,6 +339,8 @@ def dispatch(store, token, active, lock_fd):
         if not active():
             raise CloudError("Claim revoked")
         run = find_run(record, store=store)
+        if run and not store.observe_attempt(run):
+            raise CloudError("Workflow attempt regressed")
         if run and not record["run"]:
             record["run"] = run["id"]
             store.link_cloud(request_id, record["run"])

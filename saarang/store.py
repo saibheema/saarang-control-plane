@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS duplicate_runs (
 CREATE TABLE IF NOT EXISTS dispatch_candidates (
     request TEXT PRIMARY KEY REFERENCES dispatches(request), run INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS observed_attempts (
+    run INTEGER PRIMARY KEY, attempt INTEGER NOT NULL
+);
 """
 
 class Conflict(ValueError):
@@ -82,7 +85,7 @@ def lease_time():
 def boot_id():
     if sys.platform == "darwin":
         return subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
-                                       text=True).strip()
+                                       text=True, timeout=5).strip()
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
@@ -358,6 +361,14 @@ class Store:
         cloud.check_run_id(run)
         with self.transaction() as db:
             db.execute("INSERT INTO dispatch_candidates VALUES (?,?)", (request, run))
+
+    def observe_attempt(self, run):
+        with self.transaction() as db:
+            result = db.execute("""INSERT INTO observed_attempts VALUES (?,?)
+                                   ON CONFLICT(run) DO UPDATE SET attempt=excluded.attempt
+                                   WHERE excluded.attempt>=observed_attempts.attempt""",
+                                (run["id"], run["run_attempt"]))
+            return result.rowcount == 1
 
     def cloud_candidate(self, request):
         with self.transaction() as db:

@@ -163,6 +163,23 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", return_value=dict(self.run_info, run_attempt=1)):
             self.assertIsNone(cloud.cancel(record, self.store))
 
+    def test_cancel_rejects_older_attempt_after_restart(self):
+        record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
+        self.run_info.update(display_title="Saarang abc", run_attempt=2, status="queued", conclusion=None)
+        with patch.object(cloud, "api", return_value={}):
+            self.assertIsNone(cloud.cancel(record, self.store))
+        self.run_info.update(run_attempt=1, status="completed", conclusion="success")
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(record, Store(self.store.path)))
+
+    def test_malformed_title_prevents_completion(self):
+        self.run_info.update(display_title="Saarang abc")
+        malformed = dict(self.run_info, id=456, display_title=None)
+        pages = json.dumps([{"workflow_runs": [self.run_info, malformed]}])
+        with patch.object(cloud, "gh", return_value=pages):
+            with self.assertRaises(cloud.PartialListing):
+                cloud.matching_runs({"head": self.head, "request": "abc", "run": None})
+
     def test_discovery_survives_failed_individual_lookup(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
