@@ -382,13 +382,16 @@ def write_issue(team, issue_id, title, description, authorize):
                 if time.monotonic() >= deadline or process.poll() is not None:
                     raise PreflightError("The Linear writer authorization expired")
                 granted = True
-                output, _ = process.communicate(json.dumps([issue_id, title, description]).encode(), timeout=10)
+                output, _ = process.communicate(
+                    json.dumps([issue_id, title, description], ensure_ascii=False).encode(), timeout=10)
             finally:
                 if process.poll() is None:
                     process.kill()
         if process.returncode:
             raise IntakeError("Creation unconfirmed. Check the issue before retrying.")
         payload = read_json(output)
+        if "preflight" in payload:
+            raise PreflightError(payload["preflight"])
         if "error" in payload:
             raise IntakeError(payload["error"])
         return Ticket(**payload["ticket"])

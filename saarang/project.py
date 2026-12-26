@@ -90,8 +90,8 @@ def validate_command(command):
     # Check both desktop inputs and launch overrides before sending a command to a model.
     separated = re.sub(r"([a-z])([A-Z])", r"\1-\2", command.replace('"', "").replace("'", ""))
     if re.search(r"(?i)(?:(?:^|\s)(?:--?\S*?|[a-z0-9_-]*)(?:token|secret|password|key|auth|authorization|credential|bearer)"
-                 r"(?:$|[=\s])|(?:gh[pousr]_|github_pat_|lin_api_|sk-)[a-z0-9_-]{8,}|"
-                 r"(?:^|\s)(?:-u|--user|--proxy-user)[=\s]*[^\s:]+:[^\s]+|"
+                 r"(?:$|[=: \t\r\n])|(?:gh[pousr]_|github_pat_|lin_api_|sk-)[a-z0-9_-]{8,}|"
+                 r"(?:^|\s)(?:-[a-z]*u|--user|--proxy-user)[=\s]*[^\s:]*:[^\s]+|"
                  r"://[^/\s]+:[^/\s]+@)", separated):
         raise PlanningError("Keep credentials out of test commands")
 

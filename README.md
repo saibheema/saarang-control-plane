@@ -56,7 +56,7 @@ Set `SAARANG_PUBLISH=1` and `SAARANG_GITHUB_BOT` to the expected App login, such
 
 The runner checks the ticket and verification settings again before creating the branch and draft. If GitHub advances the base, reconciliation verifies the original parent and approved tree, then displays a warning on the draft. Review the current base before merging.
 
-Use **Reconcile PR** for a lost response and **Refresh PR** to check an already linked PR. Saarang records the observed PR status and checks the approved head and commit tree. A closed, unmerged PR permits a newer Linear revision after a fresh check of the closure. The previous receipt remains in activity. A converted or merged PR stays linked to the original revision. Refresh of a linked PR checks its identity, head and tree even if a reviewer edits the title or body.
+Use **Reconcile PR** for a lost response and **Refresh PR** to check an already linked PR. Saarang retains the original intent once a PR request may have been sent. It records the observed PR status and checks the approved head and commit tree. A closed, unmerged PR permits a newer Linear revision after a fresh check of the closure. The previous receipt remains in activity. A converted or merged PR stays linked to the original revision. Refresh uses the recorded PR number and checks its identity, head and tree even if a reviewer edits the title or body.
 
 ## GitHub-hosted fixture
 

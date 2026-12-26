@@ -1,6 +1,7 @@
 """Single-user desktop bridge. The Mac starts this process and owns its lifetime."""
 import fcntl
 import json
+import os
 import secrets
 import signal
 import socket
@@ -45,11 +46,13 @@ class Runner:
                             self.overrides = workspace.activate(saved)
                             self.saved_settings = saved
                             self.store.cloud_enabled = cloud_enabled or saved["cloud"]
-                            if cloud_enabled and not saved["cloud"]:
-                                self.overrides.append("--cloud")
                     except (ValueError, project.PlanningError, TypeError, RecursionError):
                         self.settings_fault = "Review and save the workspace settings before starting."
                         self.restart_required = True
+                    if not self.saved_settings:
+                        self.overrides = [name for name in workspace.FIELDS.values() if name in os.environ]
+                    if cloud_enabled and not self.saved_settings.get("cloud"):
+                        self.overrides.append("--cloud")
                 self.store.power("off")
                 self.off_generation = self.store.snapshot()["generation"]
                 # An attached Docker CLI can hold the lock until its container is removed.

@@ -255,7 +255,8 @@ class Store:
                     raise Conflict("Missing original draft mapping")
                 bindings.append((source["repository"], source["ticket"].team))
             if bindings and any(
-                    tuple(binding) != (values["repository"], values["team"]) for binding in bindings):
+                    repository != values["repository"] or not values["team"] or (team and team != values["team"])
+                    for repository, team in bindings):
                 raise Conflict("Restore the repository and Linear team for pending work")
             db.execute("INSERT OR REPLACE INTO workspace VALUES (1,?)", (encode(values),))
             db.execute("UPDATE machine SET generation=generation+1 WHERE id=1")
@@ -286,7 +287,7 @@ class Store:
                                   WHERE c.fingerprint=? AND (c.sent=2 OR (c.sent=0 AND r.id IS NOT NULL))
                                   AND c.job IS NULL""", (fingerprint,)).fetchone()
             if retry:
-                if not retry["token"] or not isinstance(retries, dict) or retries.get(retry["id"]) != retry["token"]:
+                if not retry["token"] or retries != {retry["id"]: retry["token"]}:
                     raise Conflict("Refresh the Linear request before retrying")
                 issue_id = retry["id"]
             existing = db.execute("SELECT * FROM linear_creations WHERE id=?", (issue_id,)).fetchone()
@@ -968,7 +969,7 @@ class Store:
             with self.transaction() as db:
                 return approval(find(db, job_id), self._machine(db)["generation"]) == expected
 
-        prior = {"head": head, "pr_sent": 1, "app_id": previous.get("app_id")}
+        prior = {"head": head, "pr_sent": 1, "app_id": previous.get("app_id"), "pr": previous["pr"]}
         receipt = publish.draft(ticket, plan, evidence, branch, active, None, prior,
                                 self.dispatch_lock, reconcile=True, linked=True)
         if previous.get("pr_status") == "merged" and receipt["pr_status"] != "merged":
@@ -1024,6 +1025,7 @@ class Store:
             check_remote()
             if linear.read_current(ticket.id, active) != ticket:
                 raise Conflict("The issue changed during the final GitHub check")
+            check_remote()
             project.check_settings(plan)
             if not active():
                 raise Conflict("Publication stopped")
@@ -1232,7 +1234,7 @@ class Store:
                 raise Conflict("Restore the original publication configuration")
             if not intent["head"]:
                 raise Conflict("No branch was requested. Return to review.")
-            if retire and intent["pr_sent"] == 1:
+            if retire and intent["pr_sent"]:
                 raise Conflict("Reconcile the draft request before retiring a branch")
         def active():
             with self.transaction() as db:
@@ -1243,7 +1245,7 @@ class Store:
             ticket = source["ticket"]
             if ticket.team != linear.configured_team():
                 raise Conflict("Restore the original Linear team before retiring the branch")
-            if linear.read_current(ticket.id) == ticket:
+            if intent["app_id"] is not None and linear.read_current(ticket.id) == ticket:
                 branch, sha, _ = project.context(source["repository"], [], active)
                 plan = json.loads(row["plan"])
                 if branch == plan["branch"] and sha == plan["commit"]:
@@ -1320,6 +1322,8 @@ class Store:
                     raise Conflict("A branch may exist. Check GitHub before proceeding.")
                 target = "review"
             elif action == "reconcile" and state == "publication_pending":
+                if not publish.enabled():
+                    raise Conflict("Enable GitHub App publication before reconciling")
                 if not db.execute("SELECT 1 FROM draft_intents WHERE job=? AND pr_sent IN (1,2,3)", (job_id,)).fetchone():
                     raise Conflict("A draft was never requested. Review the approved branch.")
                 target = "publish_pending"
@@ -1427,7 +1431,7 @@ class Store:
                     job["branch_sent"] = bool(intent and intent["head"])
                     job["can_continue"] = bool(intent and intent["app_id"] and intent["head"]
                                                and intent["pr_sent"] in (0, 2, 3))
-                    job["can_retire"] = bool(intent and intent["head"] and intent["pr_sent"] in (0, 2, 3))
+                    job["can_retire"] = bool(intent and intent["head"] and not intent["pr_sent"])
                     last = db.execute("SELECT detail FROM events WHERE job=? AND kind='publication_pending' "
                                       "ORDER BY id DESC", (row["id"],)).fetchone()
                     job["publication_error"] = json.loads(last["detail"]).get("error") if last else None

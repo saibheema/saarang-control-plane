@@ -90,11 +90,18 @@ def installation_token(repository, writable, exchange, app_id):
     return token, app["id"]
 
 
-def lookup(request, repository, branch):
+def lookup(request, repository, branch, linked_url=None):
     base = "repos/" + repository
     owner = repository.split("/")[0]
     query = urlencode({"state": "all", "head": owner + ":" + branch})
-    pulls = request(f"{base}/pulls?{query}")
+    if linked_url:
+        match = re.fullmatch(r"https://github.com/" + re.escape(repository) + r"/pull/([1-9][0-9]*)",
+                             linked_url, flags=re.IGNORECASE)
+        if not match:
+            raise PublicationError("Check the recorded pull request URL")
+        pulls = [request(f"{base}/pulls/{match[1]}")]
+    else:
+        pulls = request(f"{base}/pulls?{query}")
     refs = request(f"{base}/git/matching-refs/heads/{branch}")
     if (not isinstance(pulls, list) or not isinstance(refs, list)
             or any(not isinstance(item, dict) or not item for item in pulls)
@@ -224,7 +231,7 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             raise PublicationError("The approved branch head changed before publication")
 
     head = prior.get("head")
-    pull, remote_head = lookup(request, repository, branch)
+    pull, remote_head = lookup(request, repository, branch, prior["pr"] if linked else None)
     if pull:
         if not prior.get("pr_sent") or not head:
             raise PublicationError("An unrelated draft exists for the selected branch")

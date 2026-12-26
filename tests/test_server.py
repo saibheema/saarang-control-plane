@@ -42,6 +42,18 @@ class Desktop(unittest.TestCase):
         with urlopen(request, timeout=4) as response:
             return json.load(response)
 
+    def test_first_launch_reports_overrides_without_saving_them(self):
+        path = self.server.runner.store.path.with_name("launch.sqlite")
+        with patch.dict("os.environ", {"SAARANG_REPOSITORY": "owner/project"}, clear=True):
+            runner = Runner(path, cloud_enabled=True, desktop=True)
+            try:
+                data = runner.snapshot()
+                self.assertEqual(data["overrides"], ["SAARANG_REPOSITORY", "--cloud"])
+                self.assertEqual(data["settings"], {})
+                self.assertTrue(data["cloud_enabled"])
+            finally:
+                runner.close()
+
     def test_saved_workspace_activates_on_next_desktop_launch(self):
         path = self.server.runner.store.path.with_name("settings.sqlite")
         team = "11111111-1111-4111-8111-111111111111"
@@ -58,9 +70,14 @@ class Desktop(unittest.TestCase):
                                 "node verify.js --clientSecret=example", "node verify.js --accessToken=example",
                                 'node verify.js "--clientSecret=example"', "node verify.js '--token' sample",
                                 "node verify.js --auth=example", "curl -u user:example https://example.org",
+                                "curl -H 'Authorization: Basic example' https://example.org",
+                                "curl -su user:example https://example.org", "curl --user :example https://example.org",
+                                "python3 verify.py --token:example",
                                 "python3 verify.py --key=sample", "python3 verify.py lin_api_123456789abcdef"):
                     with self.assertRaises(ValueError):
                         runner.request("/settings", {**request, "settings": {**settings, "command": command}})
+                with self.assertRaises(ValueError):
+                    runner.request("/settings", {**request, "settings": {**settings, "files": "ghp_1234567890"}})
                 result = runner.request("/settings", request)
                 self.assertIsNone(result["repository"])
                 self.assertFalse(result["cloud_enabled"])

@@ -80,6 +80,8 @@ class Draft(unittest.TestCase):
             self.writes.append(path)
         if "/pulls?" in path:
             return [self.pull] if self.pull else []
+        if path.endswith("/pulls/1"):
+            return self.pull
         if path.endswith("/commits/main"):
             return {"sha": self.base, "commit": {"tree": {"sha": "c"*40}}}
         if path.endswith("/git/commits/" + self.head):
@@ -150,7 +152,7 @@ class Draft(unittest.TestCase):
         self.assertEqual(len(self.writes), 4)
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
 
-    def test_retire_changed_issue_with_branch_and_no_draft(self):
+    def test_preserve_pending_draft_after_changed_issue(self):
         def before_send(token, url, body=None):
             if body and url.endswith("/pulls"):
                 raise publish.PublicationError("Interrupted before send")
@@ -164,8 +166,10 @@ class Draft(unittest.TestCase):
         self.assertTrue(result["can_continue"])
         self.assertTrue(result["draft_sent"])
         with patch.object(linear, "read_current", return_value=None):
-            self.store.act(self.job, "retire_branch", result["approval"])
-        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+            with self.assertRaises(Conflict):
+                self.store.act(self.job, "retire_branch", result["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
+        self.assertFalse(result["can_retire"])
 
     def test_retire_branch_only_after_change(self):
         def before_send(token, url, body=None):

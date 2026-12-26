@@ -183,7 +183,9 @@ function detail() {
     if (data.publishing_enabled && data.mode === "on") act("Create draft PR", "publish");
     act("Reject", "reject");
   }
-  if (job.state === "publication_pending" && job.draft_sent) act("Reconcile PR", "reconcile");
+  if (job.state === "publication_pending" && job.draft_sent && data.publishing_enabled) {
+    act("Reconcile PR", "reconcile");
+  }
   if (job.pr && job.linear && data.publishing_enabled) act("Refresh PR", "refresh_pr");
   if (job.state === "publication_pending" && job.can_continue && data.mode === "on") {
     act("Continue draft", "continue_draft");
@@ -200,7 +202,7 @@ function detail() {
       id: job.id, action: "confirm_missing", approval: job.approval
     })));
     if (job.can_retire) {
-      check.append(element("p", "If the issue or base changed, retire this attempt locally and replan. The GitHub branch stays in place."));
+      check.append(element("p", "For a changed issue, changed base or older draft without an App ID, retire this attempt locally and replan. The GitHub branch stays in place."));
       check.append(button("Retire attempt", () => request("/act", {
         id: job.id, action: "retire_branch", approval: job.approval
       })));
@@ -535,7 +537,8 @@ function repositories() {
     };
     form.append(group("row", save, notice));
     if (data.overrides?.length) {
-      form.append(element("p", "Launch overrides in effect · " + data.overrides.join(", "), "muted"));
+      form.append(element("p", "Launch overrides take precedence over saved settings · " +
+        data.overrides.join(", "), "muted"));
     }
   }
   panel.append(form);

@@ -106,6 +106,22 @@ with patch("subprocess.check_output", return_value="private-key"), patch("urllib
             self.assertEqual(ticket.id, uid)
             grant.assert_called_once_with()
 
+    def test_writer_distinguishes_preflight_expiry_from_lost_response(self):
+        launch = subprocess.Popen
+        def worker(args, **kwargs):
+            source = """import sys, json
+sys.stdout.buffer.write(b"!")
+sys.stdout.buffer.flush()
+payload = sys.stdin.buffer.read()
+assert len(payload) < 32768
+assert len(json.loads(payload)[2]) == 3000
+print(json.dumps({"preflight": "Expired"}))
+"""
+            return launch([sys.executable, "-c", source], **kwargs)
+        with patch.object(subprocess, "Popen", side_effect=worker):
+            with self.assertRaisesRegex(linear.PreflightError, "Expired"):
+                linear.write_issue("team", "id", "title", "😀" * 3000, lambda: None)
+
     def test_absence_requires_complete_exact_lookup_including_archived_issues(self):
         with patch.object(linear, "graphql", return_value=page([])) as call:
             self.assertTrue(linear.check_absence("team", "alpha"))

@@ -24,6 +24,11 @@ def validate(values, check_files=True):
            for key in FIELDS):
         raise ValueError("Check workspace settings")
     config = {key: values[key].strip() for key in FIELDS}
+    try:
+        for value in config.values():
+            project.validate_command(value)
+    except project.PlanningError as error:
+        raise ValueError(str(error)) from error
     config["cloud"] = values["cloud"]
     if config["repository"]:
         repository = linear.configured_repository(config["repository"])
