@@ -172,6 +172,17 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
         self.assertEqual(Store(self.store.path).pending_cloud()["run"], 123)
 
+    def test_malformed_later_page_preserves_valid_target(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.run_info.update(display_title="Saarang abc", status="in_progress", conclusion=None)
+        pages = json.dumps([{"workflow_runs": [self.run_info]}, {"workflow_runs": None}])
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api") as api:
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            self.assertTrue(api.call_args.args[0].endswith("/123/cancel"))
+        self.assertEqual(self.store.pending_cloud()["run"], 123)
+
     def test_conflicting_listing_entries_do_not_confirm_stop(self):
         self.run_info.update(display_title="Saarang abc")
         record = {"run": 123, "head": self.head, "request": "abc", "sent": 1}
@@ -255,6 +266,7 @@ class HostedFixture(unittest.TestCase):
             self.assertFalse(fixture.advance(self.store, self.generation))
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")
         record = self.store.pending_cloud()
+        self.assertEqual(Store(self.store.path).cloud_candidate(record["request"]), 123)
         self.run_info["status"] = "in_progress"
         record["run"] = 123
         with patch.object(cloud, "api", side_effect=[self.run_info, {}]) as api:
@@ -651,7 +663,7 @@ class HostedFixture(unittest.TestCase):
         record = self.store.pending_cloud()
         self.assertIsNone(record["run"])
         with patch.object(cloud, "gh", return_value=json.dumps([{"workflow_runs": [self.run_info]}])), \
-                patch.object(cloud, "api", self.api):
+                patch.object(cloud, "api", misroute):
             self.assertEqual(cloud.cancel(record, self.store), "success")
         self.assertEqual(self.store.pending_cloud()["run"], 123)
 

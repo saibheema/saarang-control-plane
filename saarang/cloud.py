@@ -117,12 +117,12 @@ def matching_runs(record, absence_check=False):
     branch = "" if ref == "legacy" else "&branch=" + ref
     pages = json.loads(gh("api", "--paginate", "--slurp",
                           f"{WORKFLOW}/runs?event=workflow_dispatch{branch}&per_page=100"))
-    if not isinstance(pages, list) or not pages or any(
-            not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list)
-            for page in pages):
+    if not isinstance(pages, list) or not pages:
         raise CloudError("Invalid workflow list")
-    entries = [run for page in pages for run in page["workflow_runs"]]
-    incomplete = any("total_count" in page and page["total_count"] != len(entries) for page in pages)
+    valid = [page for page in pages if isinstance(page, dict) and isinstance(page.get("workflow_runs"), list)]
+    entries = [run for page in valid for run in page["workflow_runs"]]
+    incomplete = len(valid) != len(pages) or any(
+        "total_count" in page and page["total_count"] != len(entries) for page in valid)
     ids = set()
     matches = []
     for entry in entries:
@@ -203,16 +203,17 @@ def cancel(record, store=None):
     known = set(store.duplicate_ids(record["request"])) if store else set()
     if record["run"]:
         known.add(record["run"])
+    candidate = store.cloud_candidate(record["request"]) if store else None
     pending = False
     try:
         matches = matching_runs({**record, "run": None})
     except PartialListing as error:
-        if not known and not error.matches:
+        if not known and not candidate and not error.matches:
             raise
         pending = True
         matches = error.matches
     except (CloudError, OSError, ValueError, TypeError, KeyError):
-        if not known:
+        if not known and not candidate:
             raise
         pending = True
         matches = []
@@ -225,6 +226,16 @@ def cancel(record, store=None):
                 continue
         listed[item["id"]] = item
     ids = known | listed.keys()
+    if candidate and candidate not in ids:
+        try:
+            observed = find_run({**record, "run": candidate})
+        except IdentityMismatch:
+            pass
+        except (CloudError, OSError, KeyError, TypeError, ValueError):
+            pending = True
+        else:
+            listed[candidate] = observed
+            ids.add(candidate)
     if not ids:
         return None
     if store and len(ids) == 1 and not record["run"]:
@@ -307,6 +318,7 @@ def dispatch(store, token, active, lock_fd):
                      lock_fd=lock_fd)
     if "workflow_run_id" in result:
         record["run"] = check_run_id(result["workflow_run_id"])
+        store.record_candidate(request_id, record["run"])
         if not active():
             raise CloudError("Claim revoked")
         find_run(record)

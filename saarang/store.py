@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS dispatch_refs (
 CREATE TABLE IF NOT EXISTS duplicate_runs (
     request TEXT REFERENCES dispatches(request), run INTEGER NOT NULL, PRIMARY KEY(request,run)
 );
+CREATE TABLE IF NOT EXISTS dispatch_candidates (
+    request TEXT PRIMARY KEY REFERENCES dispatches(request), run INTEGER NOT NULL
+);
 """
 
 class Conflict(ValueError):
@@ -351,6 +354,16 @@ class Store:
             row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
             event(db, row["job"], "cloud started", {"run": run})
 
+    def record_candidate(self, request, run):
+        cloud.check_run_id(run)
+        with self.transaction() as db:
+            db.execute("INSERT INTO dispatch_candidates VALUES (?,?)", (request, run))
+
+    def cloud_candidate(self, request):
+        with self.transaction() as db:
+            row = db.execute("SELECT run FROM dispatch_candidates WHERE request=?", (request,)).fetchone()
+            return row["run"] if row else None
+
     def mark_sent(self, token, request):
         with self.transaction() as db:
             self._machine(db)
@@ -436,6 +449,8 @@ class Store:
                 raise Conflict("Only unresolved dispatches without a run ID can be acknowledged")
             if db.execute("SELECT 1 FROM duplicate_runs WHERE request=?", (request,)).fetchone():
                 raise Conflict("Previously discovered runs require terminal confirmation")
+            if db.execute("SELECT 1 FROM dispatch_candidates WHERE request=?", (request,)).fetchone():
+                raise Conflict("The provider returned a run ID. Verify it before reconciliation.")
             db.execute("UPDATE dispatches SET conclusion='operator confirmed absent' WHERE request=?",
                        (request,))
             event(db, row["job"], "operator confirmed absent", {"request": request})
