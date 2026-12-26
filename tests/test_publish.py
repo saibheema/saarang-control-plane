@@ -1,0 +1,134 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from saarang import linear, publish
+from saarang.store import Conflict, Store
+
+
+class Draft(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.path = Path(root.name) / "jobs.sqlite"
+        self.store = Store(self.path)
+        team = "11111111-1111-4111-8111-111111111111"
+        self.repository = "owner/project"
+        self.image = "sha256:" + "f"*64
+        settings = patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY=self.repository,
+                              SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest",
+                              SAARANG_TEST_IMAGE=self.image, SAARANG_PUBLISH="1")
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.ticket = linear.Ticket(team, "alpha", "TEST-1", "Normalize labels", "Trim whitespace",
+                                    "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        self.job = self.store.import_linear(self.ticket, self.repository)
+        self.base = "a"*40
+        self.head = "b"*40
+        self.plan = {"repository": self.repository, "branch": "main", "commit": self.base,
+                     "scope": ["labels.py"], "files": ["labels.py"], "image": self.image,
+                     "test_command": "python3 -m unittest"}
+        changes = {"labels.py": "def normalize(label):\n    return label.strip()\n"}
+        self.evidence = {"passed": True, "base": self.base, "image": self.image, "changes": changes,
+                         "test_command": self.plan["test_command"], "review": "Verified",
+                         "before": {"exit": 1}, "after": {"exit": 0},
+                         "candidate": hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()}
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET state='review',plan=?,evidence=? WHERE id=?",
+                       (json.dumps(self.plan), json.dumps(self.evidence), self.job))
+        self.generation = self.store.power("on")
+        self.writes = []
+        self.pull = None
+        self.ref = None
+        self.response_lost = False
+        for replacement in (patch.object(linear, "read_current", return_value=self.ticket),
+                            patch("saarang.project.context", return_value=("main", self.base, {})),
+                            patch.object(publish, "installation_token", return_value="test-key"),
+                            patch.object(publish, "api", self.provider)):
+            replacement.start()
+            self.addCleanup(replacement.stop)
+
+    def provider(self, token, path, body=None):
+        self.assertEqual(token, "test-key")
+        if body:
+            self.writes.append(path)
+        if path.startswith("installation/repositories"):
+            return {"repositories": [{"full_name": self.repository}]}
+        if "/pulls?" in path:
+            return [self.pull] if self.pull else []
+        if path.endswith("/commits/main"):
+            return {"sha": self.base, "commit": {"tree": {"sha": "c"*40}}}
+        if "/git/matching-refs/" in path:
+            return [self.ref] if self.ref else []
+        if path.endswith("/git/trees"):
+            self.assertEqual(body["base_tree"], "c"*40)
+            return {"sha": "d"*40}
+        if path.endswith("/git/commits"):
+            self.assertEqual(body["parents"], [self.base])
+            return {"sha": self.head}
+        if path.endswith("/git/refs"):
+            self.ref = {"ref": body["ref"], "object": {"sha": body["sha"]}}
+            return self.ref
+        if path.endswith("/pulls"):
+            self.assertTrue(body["draft"])
+            self.pull = {"draft": True, "state": "open", "html_url": "https://github.com/owner/project/pull/1",
+                         "head": {"ref": body["head"], "sha": self.head},
+                         "base": {"ref": "main", "repo": {"full_name": self.repository}}}
+            if self.response_lost:
+                raise publish.PublicationError("Response lost")
+            return self.pull
+        raise AssertionError(path)
+
+    def run_draft(self, action="publish"):
+        approval = self.store.snapshot()["jobs"][0]["approval"]
+        self.store.act(self.job, action, approval)
+        self.store.run_claim(self.store.claim(self.generation, "repository"))
+        return self.store.snapshot()["jobs"][0]
+
+    def test_approved_candidate_creates_one_verified_draft(self):
+        result = self.run_draft()
+        self.assertEqual(result["state"], "draft")
+        self.assertEqual(result["pr"], self.pull["html_url"])
+        self.assertEqual(len(self.writes), 4)
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "publish", result["approval"])
+
+    def test_lost_response_reconciles_without_duplicate_write(self):
+        self.response_lost = True
+        self.assertEqual(self.run_draft()["state"], "publication_pending")
+        self.store = Store(self.path)
+        self.assertEqual(self.run_draft("reconcile")["state"], "draft")
+        self.assertEqual(len(self.writes), 4)
+
+    def test_approval_rejects_tampered_candidate(self):
+        self.evidence["changes"]["labels.py"] = "changed"
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET evidence=?", (json.dumps(self.evidence),))
+        with self.assertRaises(publish.PublicationError):
+            self.run_draft()
+        self.assertFalse(self.writes)
+
+    def test_off_prevents_publication(self):
+        self.store.power("off")
+        with self.assertRaises(Conflict):
+            self.run_draft()
+        self.assertFalse(self.writes)
+
+    def test_off_during_approval_fences_late_confirmation(self):
+        def stop(*args):
+            self.store.power("off")
+            return self.ticket
+        with patch.object(linear, "read_current", stop):
+            with self.assertRaises(Conflict):
+                self.run_draft()
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+        self.assertFalse(self.writes)
+
+    def test_stale_head_prevents_publication(self):
+        with patch("saarang.project.context", return_value=("main", "9"*40, {})):
+            with self.assertRaises(Conflict):
+                self.run_draft()
+        self.assertFalse(self.writes)

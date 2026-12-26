@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cloud, fixture, linear
+from . import cloud, fixture, linear, project, publish
 from .store import Conflict, Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -34,6 +34,7 @@ class Runner:
             raise RuntimeError("Saarang is already running for this database")
         self.store.power("off")
         self.wait_worker()
+        self.cleanup_workers()
         self.generation = None
         self.fault = None
         self.stopping = False
@@ -98,8 +99,14 @@ class Runner:
             if not self.idle.wait(remaining):
                 raise RuntimeError("Worker stop unconfirmed")
             self.wait_worker()
+            self.cleanup_workers()
             self.stopping = False
         self.wake.set()
+
+    def cleanup_workers(self):
+        for name in self.store.pending_workers():
+            project.cleanup(name)
+            self.store.track_worker(name, False)
 
     def wait_worker(self):
         path = self.store.path.with_name(self.store.path.name + ".worker.lock")
@@ -216,11 +223,12 @@ class Runner:
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["repository"] = linear.configured_repository()
+        data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
         data["fault"] = self.fault
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
-        if data["mode"] == "off" and self.store.pending_cloud():
+        if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):
             data["mode"] = "stopping"
         return data
 
@@ -320,7 +328,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
-            if self.path == "/act" and payload.get("action") == "approve":
+            if self.path == "/act" and payload.get("action") in ("approve", "publish"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)
             else:

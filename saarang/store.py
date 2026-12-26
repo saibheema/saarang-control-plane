@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 
-from . import cloud, fixture, linear, project
+from . import cloud, fixture, linear, project, publish
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
@@ -37,6 +37,13 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE TABLE IF NOT EXISTS publications (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), digest TEXT NOT NULL, pr TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS draft_intents (
+    job INTEGER PRIMARY KEY REFERENCES jobs(id), revision INTEGER NOT NULL,
+    digest TEXT NOT NULL, branch TEXT NOT NULL, head TEXT, pr_sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS docker_workers (
+    name TEXT PRIMARY KEY
 );
 CREATE TABLE IF NOT EXISTS cloud_jobs (
     job INTEGER PRIMARY KEY REFERENCES jobs(id)
@@ -186,6 +193,8 @@ class Store:
             current = db.execute("SELECT * FROM jobs WHERE ticket=?", ("linear:" + identity,)).fetchone()
             revision = 1
             if current:
+                if db.execute("SELECT 1 FROM draft_intents WHERE job=?", (current["id"],)).fetchone():
+                    raise Conflict("Reconcile the existing draft before importing a revision")
                 prior = self.linear_input(db, current)
                 if not prior or prior["repository"] != repository:
                     raise Conflict("The issue is already mapped to another repository")
@@ -291,7 +300,7 @@ class Store:
             if row["state"] == "queued":
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 continue
-            previous = "queued" if row["state"] == "planning" else "approved"
+            previous = {"planning": "queued", "publishing": "publish_pending"}.get(row["state"], "approved")
             db.execute("""UPDATE jobs SET state='interrupted',previous=?,claim=NULL,nonce=?
                           WHERE id=?""", (previous, uuid.uuid4().hex, row["id"]))
             event(db, row["id"], "interrupted", reason)
@@ -350,7 +359,7 @@ class Store:
                 return None
             if db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
                 return None
-            row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued')
+            row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued','publish_pending')
                                 AND (ticket LIKE 'linear:%') = ?
                                 AND (state='queued' OR ticket NOT LIKE 'linear:%'
                                      OR COALESCE(json_extract(plan, '$.image'), '') <> '')
@@ -358,7 +367,7 @@ class Store:
                                 ORDER BY state,id LIMIT 1""", (queue == "repository", self.cloud_enabled)).fetchone()
             if not row:
                 return None
-            state = "planning" if row["state"] == "queued" else "building"
+            state = {"queued": "planning", "publish_pending": "publishing"}.get(row["state"], "building")
             token = uuid.uuid4().hex
             db.execute("""UPDATE jobs SET state=?,claim=?,generation=?,expires=?,executing=0,
                           attempt=attempt+? WHERE id=?""",
@@ -405,7 +414,7 @@ class Store:
             machine = self._machine(db, now)
             if self.stop_requested.is_set() or machine["mode"] == "off":
                 return False
-            count = db.execute("UPDATE jobs SET expires=? WHERE claim=? AND state IN ('planning','building')",
+            count = db.execute("UPDATE jobs SET expires=? WHERE claim=? AND state IN ('planning','building','publishing')",
                                (now+30, token)).rowcount
             if count:
                 db.execute("UPDATE machine SET expires=?", (now+30,))
@@ -645,13 +654,48 @@ class Store:
                        (request,))
             event(db, row["job"], "operator confirmed absent", {"request": request})
 
+    def _publish(self, row, ticket, repository, active):
+        if not publish.enabled():
+            raise Conflict("Enable GitHub App publication before reconciling")
+        plan = json.loads(row["plan"])
+        evidence = json.loads(row["evidence"])
+        publish.validate(plan, evidence, repository)
+        with self.transaction() as db:
+            intent = dict(db.execute("SELECT * FROM draft_intents WHERE job=?", (row["id"],)).fetchone())
+        if intent["revision"] != row["revision"] or intent["digest"] != digest([plan, evidence]):
+            raise Conflict("The publication no longer matches the approved candidate")
+
+        def checkpoint(head, pr_sent):
+            if not active():
+                raise Conflict("Publication stopped")
+            with self.transaction() as db:
+                if self.stop_requested.is_set() or find(db, row["id"])["claim"] != row["claim"]:
+                    raise Conflict("Publication stopped")
+                db.execute("UPDATE draft_intents SET head=?,pr_sent=? WHERE job=?",
+                           (head, pr_sent, row["id"]))
+                event(db, row["id"], "draft requested" if pr_sent else "branch requested", {"head": head})
+
+        url = publish.draft(ticket, plan, evidence, intent["branch"], active, checkpoint, intent)
+        return {"pr": url, "digest": intent["digest"]}
+
+    def track_worker(self, name, started):
+        with self.transaction() as db:
+            if started:
+                db.execute("INSERT INTO docker_workers VALUES (?)", (name,))
+            else:
+                db.execute("DELETE FROM docker_workers WHERE name=?", (name,))
+
+    def pending_workers(self):
+        with self.transaction() as db:
+            return [row["name"] for row in db.execute("SELECT name FROM docker_workers")]
+
     def _execute(self, token, lock_fd):
         with self.transaction() as db:
             machine = self._machine(db)
             row = db.execute("SELECT * FROM jobs WHERE claim=?", (token,)).fetchone()
             if self.stop_requested.is_set() or not row or row["generation"] != machine["generation"]:
                 return False
-            if row["state"] not in ("planning", "building"):
+            if row["state"] not in ("planning", "building", "publishing"):
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 return False
             remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
@@ -668,11 +712,14 @@ class Store:
                     raise Conflict("Restore the original Linear team and repository mapping")
                 if linear.read_current(ticket.id, active) != ticket:
                     raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
-                if row["state"] == "planning":
+                if row["state"] == "publishing":
+                    result = self._publish(row, ticket, imported["repository"], active)
+                    state = "draft"
+                elif row["state"] == "planning":
                     result = project.plan(ticket, imported["repository"], active, lock_fd)
                     state = "blocked" if "question" in result else "design"
                 else:
-                    result = project.build(ticket, json.loads(row["plan"]), active, lock_fd)
+                    result = project.build(ticket, json.loads(row["plan"]), active, lock_fd, self.track_worker)
                     state = "review" if result["passed"] else "failed"
             elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
@@ -693,7 +740,7 @@ class Store:
             detail = encode(result)
         except Exception as error:
             result = {"error": str(error)}
-            state = "failed"
+            state = "publication_pending" if row["state"] == "publishing" else "failed"
             detail = encode(result)
         with self.transaction() as db:
             self._machine(db)
@@ -704,7 +751,13 @@ class Store:
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 event(db, row["id"], "superseded", row["revision"])
                 return False
-            if row["state"] == "planning":
+            if row["state"] == "publishing":
+                if state == "draft":
+                    db.execute("INSERT INTO publications VALUES (?,?,?)",
+                               (row["id"], result["digest"], result["pr"]))
+                    db.execute("UPDATE jobs SET pr=? WHERE id=?", (result["pr"], row["id"]))
+                    db.execute("DELETE FROM draft_intents WHERE job=?", (row["id"],))
+            elif row["state"] == "planning":
                 db.execute("UPDATE jobs SET plan=? WHERE id=?", (detail, row["id"]))
             else:
                 db.execute("UPDATE jobs SET evidence=? WHERE id=?", (detail, row["id"]))
@@ -713,26 +766,50 @@ class Store:
             return True
 
     def act(self, job_id, action, expected, task=None):
-        if action == "approve":
+        generation = None
+        if action in ("approve", "publish"):
             with self.transaction() as db:
-                self._machine(db)
+                machine = self._machine(db)
                 row = find(db, job_id)
                 if approval(row) != expected:
                     raise Conflict("Job changed. Refresh before acting.")
                 imported = self.linear_input(db, row)
             if imported:
+                if machine["mode"] != "on" or self.stop_requested.is_set():
+                    raise Conflict("Turn On before approving a repository job")
+                generation = machine["generation"]
+                deadline = time.monotonic() + 12
+                def active():
+                    if self.stop_requested.is_set() or time.monotonic() >= deadline:
+                        return False
+                    with self.transaction() as db:
+                        current = self._machine(db)
+                        return current["generation"] == generation and current["mode"] == "on"
                 ticket = imported["ticket"]
                 if ticket.team != linear.configured_team() or imported["repository"] != linear.configured_repository():
                     raise Conflict("Check the original Linear team and repository before approval")
-                if linear.read_current(ticket.id) != ticket:
+                if linear.read_current(ticket.id, active) != ticket:
                     raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
+                plan = json.loads(row["plan"])
+                config = project.settings()
+                if not config or (config["files"], config["test_command"], config["image"]) != (
+                        plan["scope"], plan["test_command"], plan["image"]):
+                    raise Conflict("The repository configuration changed. Replan before approving.")
+                branch, sha, _ = project.context(imported["repository"], [], active)
+                if branch != plan["branch"] or sha != plan["commit"]:
+                    raise Conflict("The repository changed. Replan before approving.")
+                if not active():
+                    raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
-            return self._act(job_id, action, expected, task)
+            return self._act(job_id, action, expected, task, generation)
 
-    def _act(self, job_id, action, expected, task):
+    def _act(self, job_id, action, expected, task, generation=None):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)
+            if generation is not None and (self.stop_requested.is_set() or machine["mode"] != "on"
+                                           or machine["generation"] != generation):
+                raise Conflict("Runner stopped during approval")
             if expected != approval(row):
                 raise Conflict("Job changed. Refresh before acting.")
             state = row["state"]
@@ -744,7 +821,22 @@ class Store:
             if action in ("resume", "handback") and db.execute(
                     "SELECT 1 FROM dispatches WHERE job=? AND conclusion IS NULL", (job_id,)).fetchone():
                 raise Conflict("Confirm cloud termination before resuming")
-            if action == "approve" and state == "design":
+            if action == "publish" and state == "review" and row["ticket"].startswith("linear:"):
+                if not publish.enabled() or self.stop_requested.is_set() or machine["mode"] != "on":
+                    raise Conflict("Enable publication and turn On before requesting a draft")
+                source = self.linear_input(db, row)
+                if not source:
+                    raise Conflict("Missing Linear revision metadata")
+                plan, evidence = json.loads(row["plan"]), json.loads(row["evidence"])
+                publish.validate(plan, evidence, source["repository"])
+                approved = digest([plan, evidence])
+                branch = "saarang/" + digest([row["ticket"], row["revision"], approved])[:24]
+                db.execute("INSERT INTO draft_intents(job,revision,digest,branch) VALUES (?,?,?,?)",
+                           (job_id, row["revision"], approved, branch))
+                target = "publish_pending"
+            elif action == "reconcile" and state == "publication_pending":
+                target = "publish_pending"
+            elif action == "approve" and state == "design":
                 target = "approved"
             elif action == "approve" and state == "review":
                 if self.stop_requested.is_set() or machine["mode"] != "on":
@@ -777,7 +869,7 @@ class Store:
                 db.execute("""UPDATE jobs SET revision=revision+1,plan=NULL,evidence=NULL
                               WHERE id=?""", (job_id,))
                 event(db, job_id, "revised", {"task": row["task"], "revision": row["revision"]+1})
-            elif action == "replan" and state == "approved" and row["ticket"].startswith("linear:"):
+            elif action == "replan" and state in ("approved", "design", "review") and row["ticket"].startswith("linear:"):
                 target = "queued"
                 db.execute("UPDATE jobs SET plan=NULL,evidence=NULL WHERE id=?", (job_id,))
             elif action == "retry" and (state in ("failed", "rejected") or
@@ -827,6 +919,10 @@ class Store:
                 if imported:
                     job["repository"] = imported["repository"]
                     job["linear"] = vars(imported["ticket"])
+                if row["state"] == "publication_pending":
+                    job["publication_error"] = json.loads(db.execute(
+                        "SELECT detail FROM events WHERE job=? AND kind='publication_pending' ORDER BY id DESC",
+                        (row["id"],)).fetchone()["detail"])["error"]
                 dispatch = db.execute("SELECT run,conclusion FROM dispatches WHERE job=? ORDER BY rowid DESC",
                                       (row["id"],)).fetchone()
                 if dispatch:

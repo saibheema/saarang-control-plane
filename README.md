@@ -36,7 +36,11 @@ For import, set `SAARANG_REPOSITORY` to the GitHub owner and repository, such as
 
 For the first planning pilot, sign in to GitHub CLI and Codex CLI. Set `SAARANG_PLAN_FILES` to a comma-separated list of up to five repository-relative text paths, and `SAARANG_TEST_COMMAND` to the intended verification command. Turning On rechecks the issue, reads those files at one GitHub commit, and sends the selected text and issue requirements to Codex for a plan. The job shows the pinned commit, scope, acceptance checks and test command. Review the proposal before approving. The planner records token usage and has a 90-second deadline.
 
-For builds, start Docker Desktop and set `SAARANG_TEST_IMAGE` to a local image ID in `sha256:…` form before planning. The image must already contain the required tools. The test command runs directly without a shell. Include all required project files in the configured scope. The runner mounts only that scope read-only in a fresh network-disabled container for each test. The approved command must exit 1 on the original code and 0 on the candidate. The model may change only approved files. An independent reviewer must accept the diff before it appears in the review inbox. Publication is a future milestone.
+For builds, start Docker Desktop and set `SAARANG_TEST_IMAGE` to a local image ID in `sha256:…` form before planning. The image must already contain the required tools. The test command runs directly without a shell. Include all required project files in the configured scope. The runner mounts only that scope read-only in a fresh network-disabled container for each test. The approved command must exit 1 on the original code and 0 on the candidate. The model may change only approved files. An independent reviewer must accept the diff before it appears in the review inbox.
+
+## Draft PR pilot
+
+Set `SAARANG_PUBLISH=1` and supply a short-lived GitHub App installation token in Keychain under `Saarang GitHub App`, account `installation`. The installation needs repository contents and pull request write permissions. **Create draft PR** checks the current ticket, approved evidence, mapped repository and base commit before queuing a draft. The runner records intent before creating the branch and PR. If a response is lost, **Reconcile draft** looks up the exact branch and PR. The publisher is tested with simulated GitHub responses. Linear access remains read-only.
 
 ## GitHub-hosted fixture
 

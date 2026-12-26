@@ -56,7 +56,8 @@ class RepositoryWorkflow(unittest.TestCase):
         with patch.object(linear, "read_current", return_value=replace(self.ticket, description="Changed")):
             with self.assertRaises(Conflict):
                 self.store.act(self.job, "approve", job["approval"])
-        with patch.object(linear, "read_current", return_value=self.ticket):
+        with patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "context", return_value=("main", self.sha, {})):
             self.store.act(self.job, "approve", job["approval"])
         self.assertIsNone(self.store.claim(generation, "repository"))
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "approved")
@@ -133,6 +134,28 @@ class RepositoryWorkflow(unittest.TestCase):
             self.assertNotIn("SAARANG_PRIVATE_TEST", execute.call_args.kwargs["env"])
             self.assertIn("shell_tool", execute.call_args.args[0])
             self.assertIn("unified_exec", execute.call_args.args[0])
+
+    def test_output_limit_stops_flooding_process(self):
+        with self.assertRaisesRegex(project.PlanningError, "output limit"):
+            project.run([sys.executable, "-c", "print('x'*2000000)"], lambda: True, 4)
+
+    def test_protected_tests_and_case_collisions(self):
+        with patch.dict("os.environ", SAARANG_PLAN_FILES="Labels.py,labels.py"):
+            with self.assertRaises(project.PlanningError):
+                project.settings()
+        with patch.dict("os.environ", SAARANG_PLAN_FILES="labels.py,tests/test_labels.py"):
+            self.assertEqual(project.settings()["protected"], ["tests/test_labels.py"])
+
+    def test_worker_cleanup_failure_stays_durable(self):
+        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64}
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "run", side_effect=project.PlanningError("Cancelled")), \
+                patch.object(project, "cleanup", side_effect=project.PlanningError("Docker unavailable")):
+            with self.assertRaisesRegex(project.PlanningError, "unavailable"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0, self.store.track_worker)
+        workers = Store(self.store.path).pending_workers()
+        self.assertEqual(len(workers), 1)
+        self.assertTrue(workers[0].startswith("saarang-"))
 
     def test_cancel_during_github_read(self):
         started = threading.Event()

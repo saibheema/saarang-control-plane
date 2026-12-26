@@ -20,11 +20,12 @@ const states = {
   queued: "Queued", planning: "Planning", design: "Approve plan",
   approved: "Ready to build", building: "Building", review: "Review candidate",
   draft: "Demo draft", interrupted: "Interrupted", failed: "Failed",
+  publish_pending: "Draft queued", publishing: "Creating draft", publication_pending: "Check GitHub",
   blocked: "Needs clarification", rejected: "Rejected", held: "Taken over"
 };
 const lanes = {
-  Queued: ["queued", "approved"], Working: ["planning", "building"],
-  "Needs you": ["design", "review", "blocked", "failed", "interrupted", "held"],
+  Queued: ["queued", "approved", "publish_pending"], Working: ["planning", "building", "publishing"],
+  "Needs you": ["design", "review", "blocked", "failed", "interrupted", "held", "publication_pending"],
   Draft: ["draft"], Rejected: ["rejected"]
 };
 const inbox = job => lanes["Needs you"].includes(job.state);
@@ -178,21 +179,29 @@ function detail() {
     act("Take over", "takeover");
   }
   if (["failed", "rejected"].includes(job.state) || (job.linear && job.state === "blocked")) act("Retry", "retry");
-  if (job.linear && job.state === "review") act("Reject", "reject");
+  if (job.linear && job.state === "review") {
+    if (data.publishing_enabled && data.mode === "on") act("Create draft PR", "publish");
+    act("Reject", "reject");
+  }
+  if (job.state === "publication_pending") act("Reconcile draft", "reconcile");
   if (job.state === "failed" && job.cloud?.conclusion === "success") {
     act("Start fresh run", "fresh");
   }
-  const plan = group("panel", element("h2", states[job.state]),
+  const plan = group("panel", element("h2", job.linear && job.state === "draft" ? "Draft PR" : states[job.state]),
     element("small", "Revision " + job.revision + " · Attempt " + job.attempt));
   if (job.plan) {
     plan.append(element("p", job.plan.change || job.plan.question || job.plan.error));
     if (job.plan.commit) {
       plan.append(element("p", job.plan.branch + " · " + job.plan.commit, "muted"),
-                  element("p", job.plan.files.join(", ")), element("pre", job.plan.test_command));
+                  element("p", "Edits · " + job.plan.files.join(", ")),
+                  element("p", "Scope · " + job.plan.scope.join(", ")),
+                  element("p", job.plan.image || "Planning only", "muted"),
+                  element("pre", job.plan.test_command));
     }
     for (const check of job.plan.checks || []) plan.append(element("p", check, "muted"));
   }
   if (job.linear) {
+    if (job.state === "design" || job.state === "review") act("Replan", "replan");
     plan.append(element("p", job.linear.identifier + " · " + job.repository),
                 element("p", job.linear.url, "muted"));
     if (job.state === "approved" && !job.plan?.image) {
@@ -200,6 +209,7 @@ function detail() {
       act("Replan", "replan");
     }
     if (job.evidence?.review) plan.append(element("p", job.evidence.review));
+    if (job.publication_error) plan.append(element("p", job.publication_error));
   }
   if (job.pr) plan.append(element("p", job.pr, "good"));
   if (job.executor === "cloud") {
