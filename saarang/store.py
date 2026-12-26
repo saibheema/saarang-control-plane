@@ -388,6 +388,16 @@ class Store:
             row = db.execute("SELECT ref FROM observed_refs WHERE run=?", (run_id,)).fetchone()
             return row["ref"] if row else None
 
+    def record_unresolved(self, request, run):
+        """A missing title prevents cancellation, but an ID still identifies a newer attempt."""
+        identifier = cloud.check_run_id(run["id"])
+        attempt = run.get("run_attempt")
+        with self.transaction() as db:
+            db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
+            if type(attempt) is int and 1 <= attempt < 2**63:
+                db.execute("""UPDATE observed_attempts SET attempt=? WHERE run=? AND attempt<?""",
+                           (attempt, identifier, attempt))
+
     def observe_matches(self, request, matches, unresolved=()):
         """Persist all verified identities and attempts in one transaction before any further I/O."""
         with self.transaction() as db:
@@ -435,6 +445,10 @@ class Store:
                 raise Conflict("Dispatch changed before repair")
             # An unverified historical link can be retired after the CLI disproves it.
             # Never discard an independently verified observation.
+            db.execute("""INSERT OR IGNORE INTO duplicate_runs
+                          SELECT ?,? WHERE EXISTS (SELECT 1 FROM observed_refs WHERE run=?)
+                          OR EXISTS (SELECT 1 FROM observed_attempts WHERE run=?)""",
+                       (record["request"], record["run"], record["run"], record["run"]))
             db.execute("""DELETE FROM duplicate_runs WHERE request=? AND run=?
                           AND NOT EXISTS (SELECT 1 FROM observed_refs WHERE run=?)
                           AND NOT EXISTS (SELECT 1 FROM observed_attempts WHERE run=?)""",

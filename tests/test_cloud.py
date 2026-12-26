@@ -681,7 +681,6 @@ class HostedFixture(unittest.TestCase):
         self.store.reserve_cloud(token, "abc", self.head)
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 456)
-        self.store.observe_matches("abc", [], [456])
         with self.store.transaction() as db:
             db.execute("INSERT INTO observed_attempts VALUES (456,2)")
         self.run_info.update(display_title="Saarang abc")
@@ -1198,19 +1197,36 @@ class HostedFixture(unittest.TestCase):
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
         self.assertIsNotNone(self.store.pending_cloud())
 
+    def test_missing_title_retains_known_attempt(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        self.store.observe_matches("abc", [self.run_info])
+        malformed = dict(self.run_info, run_attempt=2, display_title=None)
+        pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        reopened = Store(self.store.path)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
     def test_orphaned_dispatch_cli_retains_worker_lock(self):
         root = self.store.path.parent
         script = root / "fake-gh"
         script.write_text("#!" + sys.executable + "\nimport time\nfrom pathlib import Path\n"
-                          "Path(__file__).with_name('ready').touch()\ntime.sleep(1)\n")
+                          "Path(__file__).with_name('ready').touch()\ntime.sleep(60)\n")
         script.chmod(0o700)
         lock = self.store.path.with_name(self.store.path.name + ".worker.lock")
         host = """
 import fcntl, sys
+import time
 from saarang import cloud
 from unittest.mock import patch
 with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", return_value=sys.argv[2]):
     fcntl.flock(handle, fcntl.LOCK_EX)
+    cloud.shutdown_deadline.set(time.monotonic() + 2)
     cloud.api("test", {}, lock_fd=handle.fileno())
 """
         process = subprocess.Popen([sys.executable, "-c", host, str(lock), str(script)])
@@ -1225,7 +1241,14 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
         with lock.open("a") as handle:
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            deadline = time.monotonic() + 4
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
 
     def test_shutdown_cancels_until_confirmed(self):
         token = self.store.claim(self.generation)
@@ -1323,21 +1346,28 @@ from saarang import server
 import sys, subprocess
 run = subprocess.run
 def launch(command, **kwargs):
-    if command[0] == "fixture-gh":
-        command = [sys.executable, sys.argv[2], *command[1:]]
+    if "fixture-gh" in command:
+        index = command.index("fixture-gh")
+        command[index:index+1] = [sys.executable, sys.argv[2]]
     return run(command, **kwargs)
 server.Runner.shutdown_timeout = 0.5
 start = server.create_server
 def create(*args):
     instance = start(*args)
     if sys.argv[3] == "on":
+        store = instance.runner.store
+        job = store.file(server.fixture.TASK, executor="cloud")
+        generation = store.power("on")
+        server.fixture.advance(store, generation)
+        store.act(job, "approve", store.snapshot()["jobs"][0]["approval"])
         instance.runner.power("on")
     return instance
 with patch.object(server, "create_server", create), patch("shutil.which", return_value="fixture-gh"), \
         patch("subprocess.run", launch):
     server.serve(Path(sys.argv[1]), desktop=True, cloud_enabled=True)
 """
-        command = [sys.executable, "-c", host, str(self.store.path), str(fixture_cli)]
+        journal = root / "desktop.sqlite"
+        command = [sys.executable, "-c", host, str(journal), str(fixture_cli)]
         with subprocess.Popen([*command, "on"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as process:
             try:
@@ -1347,13 +1377,13 @@ with patch.object(server, "create_server", create), patch("shutil.which", return
                         self.fail(process.stderr.read().decode())
                     time.sleep(0.02)
                 if not (root / "requests").exists():
-                    job = self.store.snapshot()["jobs"][0]
+                    job = Store(journal).snapshot()["jobs"][0]
                     self.fail(f"Dispatch did not start. State {job['state']}, evidence {job['evidence']}")
                 process.stdin.close()
                 self.assertNotEqual(process.wait(4), 0)
                 self.assertIn(b"unconfirmed", process.stderr.read())
-                self.assertIsNotNone(self.store.pending_cloud())
-                lock_path = self.store.path.with_name(self.store.path.name + ".worker.lock")
+                self.assertIsNotNone(Store(journal).pending_cloud())
+                lock_path = journal.with_name(journal.name + ".worker.lock")
                 with lock_path.open("a") as lock:
                     with self.assertRaises(BlockingIOError):
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1363,8 +1393,8 @@ with patch.object(server, "create_server", create), patch("shutil.which", return
                     process.kill()
         subprocess.run([*command, "off"], input=b"", capture_output=True, timeout=10, check=True)
         self.assertEqual(len((root / "requests").read_text().splitlines()), 1)
-        self.assertIsNone(self.store.pending_cloud())
-        self.assertEqual(self.store.snapshot()["mode"], "off")
+        self.assertIsNone(Store(journal).pending_cloud())
+        self.assertEqual(Store(journal).snapshot()["mode"], "off")
 
     def test_restart_after_shutdown_during_dispatch(self):
         submitted, release = threading.Event(), threading.Event()

@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -54,6 +55,10 @@ def gh(*args, payload=None, lock_fd=None):
     timeout = min(15, deadline-time.monotonic()) if deadline is not None else 15
     if timeout <= 0:
         raise CloudError("Shutdown deadline reached")
+    if lock_fd is not None:
+        # The supervisor shares the lock and enforces its own deadline after a host crash.
+        supervisor = Path(__file__).with_name("locked_cli.py")
+        command = [sys.executable, "-I", str(supervisor), str(timeout), str(lock_fd), *command]
     try:
         result = subprocess.run(command, input=json.dumps(payload) if payload is not None else "",
                                 text=True, capture_output=True, timeout=timeout, env=env,
@@ -207,6 +212,8 @@ def matching_runs(record, absence_check=False, store=None):
                 incomplete = True
                 if identifier not in excluded:
                     unresolved.append(identifier)
+                    if store:
+                        store.record_unresolved(record["request"], entry)
                 continue
             if entry["display_title"] == "Saarang " + record["request"]:
                 try:
@@ -235,6 +242,8 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
             run = checked_run(record, raw, verify_head)
         except CloudError:
             if store and isinstance(raw, dict):
+                if raw.get("id") == record["run"] and not str(raw.get("display_title") or "").strip():
+                    store.record_unresolved(record["request"], raw)
                 verified = observed_identity(record, raw)
                 store.observe_matches(record["request"], [verified])
             raise
@@ -281,7 +290,7 @@ def recover(record, active=None, store=None):
     run = find_run(record, store=store)
     if store and not store.observe_attempt(run):
         raise CloudError("Workflow attempt regressed")
-    if store and record.get("ref") == "legacy":
+    if store:
         candidate = store.cloud_candidate(record["request"])
         if candidate and candidate != run["id"]:
             try:
@@ -290,7 +299,8 @@ def recover(record, active=None, store=None):
                 pass
             else:
                 store.observe_matches(record["request"], [related])
-                raise CloudError("Historical candidate requires reconciliation")
+                raise CloudError("Additional candidate requires reconciliation")
+    if store and record.get("ref") == "legacy":
         store.bind_legacy_ref(record["request"], run["head_branch"])
         record = {**record, "ref": run["head_branch"]}
     if run["status"] != "completed" or run["conclusion"] != "success" or run.get("run_attempt") != 1:
@@ -439,6 +449,8 @@ def cancel(record, store=None):
                     run = checked_run(identity, raw)
                 except CloudError:
                     if store and isinstance(raw, dict):
+                        if raw.get("id") == run_id and not str(raw.get("display_title") or "").strip():
+                            store.record_unresolved(record["request"], raw)
                         verified = observed_identity(identity, raw)
                         store.observe_matches(record["request"], [verified])
                     raise
