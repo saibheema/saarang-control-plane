@@ -184,17 +184,26 @@ function detail() {
     act("Reject", "reject");
   }
   if (job.state === "publication_pending" && job.draft_sent) act("Reconcile draft", "reconcile");
-  if (job.state === "publication_pending" && job.branch_sent && !job.draft_sent && data.mode === "on") {
+  if (job.state === "publication_pending" && job.can_continue && data.mode === "on") {
     act("Continue draft", "continue_draft");
   }
   if (job.state === "publication_pending" && !job.branch_sent) act("Return to review", "abandon");
   if (job.state === "publication_pending" && job.branch_sent) {
     const check = element("details");
+    check.open = Boolean(prior?.dataset.recovery === String(job.id));
+    check.dataset.recovery = String(job.id);
     check.append(element("summary", "Missing branch or draft?"),
+      element("p", job.draft_branch + " · " + job.draft_head),
       element("p", "Check GitHub first. Saarang will look for the branch and pull request before allowing another approval."));
     check.append(button("Confirm absence", () => request("/act", {
       id: job.id, action: "confirm_missing", approval: job.approval
     })));
+    if (job.can_continue) {
+      check.append(element("p", "If the issue or base changed, retire this attempt locally and replan. The GitHub branch stays in place."));
+      check.append(button("Retire attempt", () => request("/act", {
+        id: job.id, action: "retire_branch", approval: job.approval
+      })));
+    }
     actions.append(check);
   }
   if (job.state === "failed" && job.cloud?.conclusion === "success") {
@@ -393,7 +402,6 @@ function linearPreview() {
     const description = element("textarea");
     description.setAttribute("aria-label", "Acceptance criteria");
     description.placeholder = "Describe the change and acceptance criteria";
-    const id = crypto.randomUUID();
     const status = element("p");
     const create = button("Create Linear issue", async () => {
       if (!title.value.trim() || !description.value.trim()) {
@@ -403,7 +411,13 @@ function linearPreview() {
       create.disabled = true;
       const epoch = stopEpoch;
       try {
-        const result = await linearRequest("/linear/create", {id, title: title.value, description: description.value});
+        const fields = {title: title.value.trim(), description: description.value.trim()};
+        const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
+        const key = "linear:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
+        const id = sessionStorage.getItem(key) || crypto.randomUUID();
+        sessionStorage.setItem(key, id);
+        const result = await linearRequest("/linear/create", {id, ...fields});
+        sessionStorage.removeItem(key);
         if (epoch === stopEpoch && view.contains(form)) {
           data = result.snapshot;
           openJob(result.job);

@@ -25,15 +25,15 @@ def bot_login():
     return login if re.fullmatch(r"[a-z0-9-]{1,39}\[bot\]", login) else None
 
 
-def installation_token():
+def app_jwt():
     try:
         token = subprocess.check_output(
-            ["/usr/bin/security", "find-generic-password", "-s", "Saarang GitHub App", "-a", "installation", "-w"],
+            ["/usr/bin/security", "find-generic-password", "-s", "Saarang GitHub App", "-a", "jwt", "-w"],
             text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise PublicationError("Provide a GitHub App installation token in Keychain") from error
+        raise PublicationError("Provide a short-lived GitHub App JWT in Keychain") from error
     if not token or not token.isascii() or not token.isprintable():
-        raise PublicationError("Invalid GitHub App installation token")
+        raise PublicationError("Invalid GitHub App JWT")
     return token
 
 
@@ -52,14 +52,33 @@ def api(token, path, body=None):
         os.close(writer)
 
 
-def verify_installation(request, repository):
-    for page in range(1, 11):
-        result = request(f"installation/repositories?per_page=100&page={page}")
-        if any(item["full_name"].lower() == repository for item in result["repositories"]):
-            return
-        if len(result["repositories"]) < 100:
-            break
-    raise PublicationError("This installation cannot publish to the selected repository")
+def installation_token(repository, writable, exchange=None):
+    """Mint the scoped token from the same JWT whose identity GitHub has verified."""
+    exchange = exchange or api
+    jwt = app_jwt()
+    app = exchange(jwt, "app")
+    if (type(app.get("id")) is not int or app["id"] <= 0 or
+            not isinstance(app.get("slug"), str) or app["slug"].lower() + "[bot]" != bot_login()):
+        raise PublicationError("The authenticated GitHub App differs from the configured bot")
+    installation = exchange(jwt, f"repos/{repository}/installation")
+    owner, name = repository.split("/")
+    if (type(installation.get("app_id")) is not int or installation["app_id"] != app["id"]
+            or installation.get("app_slug") != app["slug"]
+            or installation["account"]["login"].lower() != owner or installation.get("suspended_at")
+            or type(installation.get("id")) is not int or installation["id"] <= 0):
+        raise PublicationError("Check the GitHub App installation for this repository")
+    level = "write" if writable else "read"
+    permissions = {"contents": level, "pull_requests": level}
+    result = exchange(jwt, f"app/installations/{installation['id']}/access_tokens",
+                      {"repositories": [name], "permissions": permissions})
+    token = result.get("token")
+    if (not isinstance(token, str) or not token or not token.isascii() or not token.isprintable()
+            or any(result["permissions"].get(key) != level for key in permissions)
+            or any(key not in permissions and key != "metadata" for key in result["permissions"])
+            or result["permissions"].get("metadata", "read") != "read"
+            or [item["full_name"].lower() for item in result["repositories"]] != [repository]):
+        raise PublicationError("GitHub returned unexpected repository access or permissions")
+    return token
 
 
 def lookup(request, repository, branch):
@@ -68,22 +87,27 @@ def lookup(request, repository, branch):
     query = urlencode({"state": "all", "head": owner + ":" + branch})
     pulls = request(f"{base}/pulls?{query}")
     refs = request(f"{base}/git/matching-refs/heads/{branch}")
-    if not isinstance(pulls, list) or not isinstance(refs, list):
+    if (not isinstance(pulls, list) or not isinstance(refs, list)
+            or any(not isinstance(item, dict) or not item for item in pulls)
+            or any(not isinstance(item, dict) or not isinstance(item.get("ref"), str)
+                   or not item["ref"].startswith(f"refs/heads/{branch}") for item in refs)):
         raise PublicationError("Incomplete GitHub lookup")
     matches = [item for item in refs if item["ref"] == f"refs/heads/{branch}"]
     if len(pulls) > 1 or len(matches) > 1:
         raise PublicationError("Multiple matching GitHub objects. Check GitHub.")
     if pulls and not matches:
         raise PublicationError("A draft exists without a matching branch")
-    return (pulls[0] if pulls else None, matches[0]["object"]["sha"] if matches else None)
+    head = matches[0]["object"]["sha"] if matches else None
+    if matches and (not isinstance(head, str) or not re.fullmatch("[0-9a-f]{40}", head)):
+        raise PublicationError("Incomplete GitHub branch head")
+    return (pulls[0] if pulls else None, head)
 
 
 def confirm_absence(repository, intent):
     """Read-only recovery for an operator who has checked the branch and draft on GitHub."""
-    token = installation_token()
+    token = installation_token(repository, writable=False)
     def request(path):
         return api(token, path)
-    verify_installation(request, repository)
     pull, head = lookup(request, repository, intent["branch"])
     if pull:
         raise PublicationError("A pull request exists. Reconcile it before continuing.")
@@ -156,24 +180,27 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
     """
     repository = plan["repository"]
     base = "repos/" + repository
-    token = installation_token()
     if not bot_login():
         raise PublicationError("Configure the GitHub App bot login")
     title = f"{ticket.identifier} {ticket.title}"
     description = (f"{ticket.url}\n\nVerified against {plan['commit']} with the configured test command. "
                    f"Candidate {evidence['candidate']}.\n\nSaarang intent {branch}")
 
-    def request(path, data=None):
+    def exchange(credential, path, data=None):
         if data is not None:
             with write_lock:
                 if not active():
                     raise PublicationError("Publication stopped")
-                return api(token, path, data)
+                return api(credential, path, data)
         if not active():
             raise PublicationError("Publication stopped")
-        return api(token, path, data)
+        return api(credential, path, data)
 
-    verify_installation(request, repository)
+    token = installation_token(repository, writable=not reconcile, exchange=exchange)
+
+    def request(path, data=None):
+        return exchange(token, path, data)
+
     head = prior.get("head")
     pull, remote_head = lookup(request, repository, branch)
     if pull:
@@ -185,7 +212,7 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
     else:
         if reconcile:
             raise PublicationError("No matching draft found. Check GitHub before continuing.")
-        if prior.get("pr_sent"):
+        if prior.get("pr_sent") == 1:
             raise PublicationError("The draft request is unconfirmed. Check GitHub before reconciling.")
         current = request(f"{base}/commits/{quote(plan['branch'], safe='')}")
         if current["sha"] != plan["commit"]:
@@ -214,8 +241,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
                 raise PublicationError("Unconfirmed branch head")
         if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
             raise PublicationError("Base branch changed before draft creation")
-        refs = request(f"{base}/git/matching-refs/heads/{branch}")
-        if not any(item["ref"] == f"refs/heads/{branch}" and item["object"]["sha"] == head for item in refs):
+        existing, remote_head = lookup(request, repository, branch)
+        if existing or remote_head != head:
             raise PublicationError("The approved branch head changed before draft creation")
         checkpoint(head, True)
         pull = request(f"{base}/pulls", {"title": title, "draft": True, "head": branch,

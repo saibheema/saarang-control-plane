@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from unittest.mock import patch
+from unittest.mock import patch, ANY
 
 from saarang import fixture, linear
 from saarang.server import Runner, create_server, serve
@@ -65,11 +65,14 @@ class Desktop(unittest.TestCase):
         uid = "22222222-2222-4222-8222-222222222222"
         data = {"id": uid, "title": "Fix names", "description": "Trim whitespace"}
         ticket = linear.Ticket(team, uid, "TEST-2", data["title"], data["description"],
-                               "https://linear.app/test/issue/TEST-2", "2026-12-01T12:00:00Z")
+                               "https://linear.app/test/issue/TEST-2", "2026-12-01T12:00:00Z", team, uid)
         store = self.server.runner.store
+        def lose_response(team, uid, title, description, authorize):
+            authorize()
+            raise linear.IntakeError("Response lost")
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
                         SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="0"), \
-                patch.object(linear, "write_issue", side_effect=linear.IntakeError("Response lost")) as write, \
+                patch.object(linear, "write_issue", side_effect=lose_response) as write, \
                 patch.object(linear, "read_current", return_value=replace(ticket, title="Other")) as read:
             with self.assertRaises(HTTPError):
                 self.request("/linear/create", data)
@@ -81,20 +84,59 @@ class Desktop(unittest.TestCase):
                     self.request("/linear/create", data)
                 self.assertEqual(lost.exception.code, 502)
                 self.assertEqual(store.snapshot()["pending_creations"], [uid])
+                with self.assertRaises(HTTPError) as duplicate:
+                    self.request("/linear/create", {**data, "id": team})
+                self.assertEqual(duplicate.exception.code, 409)
                 with self.assertRaises(HTTPError):
                     self.request("/linear/create", {**data, "title": "Other"})
                 with self.assertRaises(HTTPError):
                     self.request("/linear/recover", {"id": uid})
                 self.assertFalse(store.snapshot()["jobs"])
+                read.return_value = replace(ticket, label_id=team)
+                with self.assertRaises(HTTPError):
+                    self.request("/linear/recover", {"id": uid})
                 read.return_value = ticket
                 reopened = type(store)(store.path)
                 job = reopened.recover_creation(uid)
                 self.assertEqual(self.request("/linear/create", data)["job"], job)
+                self.assertEqual(self.request("/linear/create", {**data, "id": team})["job"], job)
                 result = self.request("/linear/recover", {"id": uid})["snapshot"]
                 self.assertEqual(result["mode"], "off")
                 self.assertEqual(result["pending_creations"], [])
                 self.assertEqual([item["state"] for item in result["jobs"]], ["queued"])
-                write.assert_called_once_with(team, uid, data["title"], data["description"])
+                write.assert_called_once_with(team, uid, data["title"], data["description"], ANY)
+
+    def test_preflight_retry_and_atomic_creation(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        uid = "22222222-2222-4222-8222-222222222222"
+        ticket = linear.Ticket(team, uid, "TEST-2", "Fix names", "Trim whitespace",
+                               "https://linear.app/test/issue/TEST-2", "2026-12-01T12:00:00Z", team, uid)
+        store = self.server.runner.store
+        def create(team, uid, title, description, authorize):
+            authorize()
+            return ticket
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
+                        SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
+                patch.object(linear, "write_issue", side_effect=linear.PreflightError("No key")) as write, \
+                patch.object(linear, "read_current", return_value=ticket):
+            with self.assertRaises(linear.PreflightError):
+                store.create_linear(uid, ticket.title, ticket.description)
+            self.assertEqual(store.snapshot()["pending_creations"], [])
+            write.side_effect = SystemExit("Interrupted before launch")
+            with self.assertRaises(SystemExit):
+                store.create_linear(uid, ticket.title, ticket.description)
+            store = type(store)(store.path)
+            write.side_effect = create
+            with store.transaction() as db:
+                db.execute("""CREATE TRIGGER interrupt BEFORE UPDATE OF job ON linear_creations
+                              BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+            with self.assertRaises(sqlite3.IntegrityError):
+                store.create_linear(uid, ticket.title, ticket.description)
+            self.assertFalse(store.snapshot()["jobs"])
+            with store.transaction() as db:
+                db.execute("DROP TRIGGER interrupt")
+            self.assertEqual(store.recover_creation(uid), 1)
+            self.assertEqual(store.snapshot()["pending_creations"], [])
 
     def test_linear_preview_is_private_and_does_not_enqueue(self):
         ticket = linear.Ticket("11111111-1111-4111-8111-111111111111", "id", "TEST-1", "Fix labels", "Description",

@@ -115,13 +115,20 @@ def require_active(active):
         raise PlanningError("The job claim was revoked")
 
 
+class NotLaunched(PlanningError):
+    """The command was never started."""
+
+
 def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=None, include_errors=False):
     deadline = time.monotonic() + timeout
-    require_active(active)
-    with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if include_errors else subprocess.DEVNULL,
-                          start_new_session=True,
-                          pass_fds=() if lock_fd is None else (lock_fd,)) as process:
+    try:
+        require_active(active)
+        child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT if include_errors else subprocess.DEVNULL,
+                                 start_new_session=True, pass_fds=() if lock_fd is None else (lock_fd,))
+    except (PlanningError, OSError) as error:
+        raise NotLaunched("Repository command did not start") from error
+    with child as process:
         try:
             output = bytearray()
             pending = memoryview((payload or "").encode())
@@ -312,27 +319,41 @@ def verify(files, plan, active, lock_fd, track=None):
         Path(root).chmod(0o755)
         for label, case in examples.items():
             name = "saarang-" + uuid.uuid4().hex
-            command = [*prefix, "create", "--interactive", "--name", name, "--pull", "never",
+            labels = []
+            if track:
+                check_daemon(docker, target)
+                reservation = {**target, "owner": uuid.uuid4().hex}
+                labels = ["--label", "saarang.worker=" + reservation["owner"]]
+                track(name, True, reservation)
+            command = [*prefix, "create", *labels, "--log-driver", "none", "--interactive", "--name", name, "--pull", "never",
                        "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                        "--user", "65534:65534", "--read-only", "--pids-limit", "64",
                        "--memory", "512m", "--cpus", "1", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
                        "--mount", f"type=bind,src={root},dst=/work,readonly", "--workdir", "/work",
                        "--env", "PYTHONDONTWRITEBYTECODE=1", plan["image"], *shlex.split(plan["test_command"])]
+            try:
+                identifier = create_worker(command, active, lock_fd)
+            except NotLaunched:
+                if track:
+                    track(name, False)
+                raise
             if track:
-                track(name, True, target)
-            identifier = create_worker(command, active, lock_fd)
-            if track:
-                worker = {**target, "container": identifier}
+                if owned_worker(docker, name, reservation) != identifier:
+                    raise PlanningError("Cannot confirm Docker creation on the selected daemon")
+                worker = {**reservation, "container": identifier}
                 track(name, True, worker)
             try:
+                if track:
+                    check_daemon(docker, target)
                 result = run([*prefix, "start", "--attach", "--interactive", identifier],
-                             active, 30, lock_fd=lock_fd, payload=json.dumps(case["input"]), env=docker_env())
+                             active, 30, lock_fd=lock_fd, payload=json.dumps(case["input"], sort_keys=True),
+                             env=docker_env())
             finally:
                 if track:
                     cleanup(name, worker)
                     track(name, False)
                 else:
-                    subprocess.run([*prefix, "rm", "-f", identifier], capture_output=True, timeout=5)
+                    subprocess.run([*prefix, "rm", "-fv", identifier], capture_output=True, timeout=5)
             if result.returncode:
                 raise PlanningError(f"Case {label} exited before returning a result")
             try:
@@ -374,32 +395,76 @@ def docker_target(docker, host=None):
     return {"host": host, "daemon": daemon}
 
 
-def cleanup(name, target):
-    docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
-    if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
-        raise PlanningError("Cannot confirm Docker worker termination")
+def check_daemon(docker, target):
     identity = docker_target(docker, target["host"])
     if identity["daemon"] != target["daemon"]:
         raise PlanningError("Docker daemon changed. Worker termination is unconfirmed.")
+    return identity
+
+
+def owned_worker(docker, name, target):
+    owner = target.get("owner", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", owner):
+        raise PlanningError("Docker creation unconfirmed. Check worker ownership.")
+    check_daemon(docker, target)
+    command = [docker, "--host", target["host"], "ps", "-a", "--no-trunc",
+               "--filter", "name=^/" + name + "$", "--filter", "label=saarang.worker=" + owner,
+               "--format", "{{.ID}}"]
+    result = subprocess.run(command, capture_output=True, timeout=5, env=docker_env())
+    check_daemon(docker, target)
+    identifier = result.stdout.decode().strip()
+    if result.returncode or (identifier and not re.fullmatch("[0-9a-f]{64}", identifier)):
+        raise PlanningError("Docker worker identity is unconfirmed")
+    return identifier
+
+
+def cleanup(name, target, track=None, confirm_absent=False):
+    docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
+    if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
+        raise PlanningError("Cannot confirm Docker worker termination")
+    identity = check_daemon(docker, target)
     prefix = [docker, "--host", target["host"]]
     identifier = target.get("container")
     if not identifier:
         # A missing ID means creation is ambiguous. A missing listing is not proof of absence.
-        result = subprocess.run([*prefix, "ps", "-a", "--no-trunc", "--filter", "name=^/" + name + "$",
-                                 "--format", "{{.ID}}"], capture_output=True, timeout=5, env=docker_env())
-        identifier = result.stdout.decode().strip()
-        if result.returncode:
-            raise PlanningError("Docker creation unconfirmed")
+        owner = target.get("owner", "")
+        if not track or not re.fullmatch(r"[0-9a-f]{32}", owner):
+            raise PlanningError("Docker creation unconfirmed. Check worker ownership.")
+        if confirm_absent:
+            # Only an operator may retire a missing create. No start was issued without a recorded ID.
+            for selector in ("name=^/" + name + "$", "label=saarang.worker=" + owner):
+                found = subprocess.run([*prefix, "ps", "-a", "--filter", selector, "--format", "{{.ID}}"],
+                                       capture_output=True, timeout=5, env=docker_env())
+                if found.returncode or found.stdout.strip():
+                    raise PlanningError("Check the recorded Docker name and ownership label")
+            check_daemon(docker, target)
+            return
+        identifier = owned_worker(docker, name, target)
     if not re.fullmatch(r"[0-9a-f]{64}", identifier):
-        raise PlanningError("Docker creation unconfirmed")
-    removed = subprocess.run([*prefix, "rm", "-f", identifier], capture_output=True, timeout=5, env=docker_env())
-    if removed.returncode and target.get("container"):
-        listing = subprocess.run([*prefix, "ps", "-a", "--no-trunc", "--filter", f"id={identifier}",
-                                  "--format", "{{.ID}}"], capture_output=True, timeout=5, env=docker_env())
-        if not listing.returncode and not listing.stdout.strip() and docker_target(docker, target["host"]) == identity:
+        raise PlanningError("Docker creation unconfirmed for " + name)
+    if confirm_absent:
+        raise PlanningError("Use normal cleanup for a known Docker worker")
+    if not target.get("container"):
+        check_daemon(docker, target)
+        track(name, True, {**target, "container": identifier})
+    elif target.get("owner"):
+        current = owned_worker(docker, name, target)
+        if current != identifier:
+            if current or not worker_absent(prefix, identifier, identity, docker):
+                raise PlanningError("Docker worker ownership changed")
+            return
+    removed = subprocess.run([*prefix, "rm", "-fv", identifier], capture_output=True, timeout=5, env=docker_env())
+    if removed.returncode:
+        if worker_absent(prefix, identifier, identity, docker):
             return
     if removed.returncode or docker_target(docker, target["host"]) != identity:
         raise PlanningError("Docker worker stop unconfirmed")
+
+
+def worker_absent(prefix, identifier, identity, docker):
+    listing = subprocess.run([*prefix, "ps", "-a", "--no-trunc", "--filter", f"id={identifier}",
+                              "--format", "{{.ID}}"], capture_output=True, timeout=5, env=docker_env())
+    return not listing.returncode and not listing.stdout.strip() and docker_target(docker, identity["host"]) == identity
 
 
 def build(ticket, plan, active, lock_fd, track=None):

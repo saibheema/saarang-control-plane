@@ -19,8 +19,8 @@ from uuid import UUID
 FIELDS = """
     id identifier title description url updatedAt archivedAt
     team { id }
-    state { type }
-    labels(first: 250) { nodes { name } pageInfo { hasNextPage } }
+    state { id type }
+    labels(first: 250) { nodes { id name } pageInfo { hasNextPage } }
 """
 QUERY = """
 query SaarangIntake($team: String!, $after: String) {
@@ -57,6 +57,10 @@ class IntakeError(RuntimeError):
     pass
 
 
+class PreflightError(IntakeError):
+    """The writer stopped before attempting a mutation."""
+
+
 @dataclass(frozen=True)
 class Ticket:
     team: str
@@ -66,6 +70,8 @@ class Ticket:
     description: Optional[str]
     url: str
     updated_at: str
+    state_id: Optional[str] = None
+    label_id: Optional[str] = None
 
     def fingerprint(self):
         return hashlib.sha256(json.dumps(vars(self), sort_keys=True).encode()).hexdigest()
@@ -116,7 +122,8 @@ def parse_ticket(node, team):
     labels = node["labels"]["nodes"]
     if not isinstance(labels, list):
         raise IntakeError("Invalid Linear labels")
-    if not any(label["name"] == "saarang" for label in labels):
+    matching = [label for label in labels if label["name"] == "saarang"]
+    if not matching:
         if node["labels"]["pageInfo"]["hasNextPage"] is not False:
             raise IntakeError("Incomplete Linear label list")
         return None
@@ -132,8 +139,10 @@ def parse_ticket(node, team):
     description = node["description"]
     if description is not None and not isinstance(description, str):
         raise IntakeError("Invalid Linear description")
+    if len(matching) != 1:
+        raise IntakeError("Ambiguous Saarang labels")
     return Ticket(team, node["id"], node["identifier"], node["title"],
-                  description, node["url"], node["updatedAt"])
+                  description, node["url"], node["updatedAt"], node["state"].get("id"), matching[0].get("id"))
 
 
 preview_lock = threading.Lock()
@@ -271,15 +280,20 @@ def writer_mapping():
 def create_issue(team, issue_id, title, description):
     mapping = writer_mapping()
     if not mapping or team != configured_team():
-        raise IntakeError("Configure the Linear team, label and unstarted state")
-    key = api_key(writer=True)
+        raise PreflightError("Configure the Linear team, label and unstarted state")
     try:
+        key = api_key(writer=True)
         result = graphql(MAPPING_QUERY, mapping, key, 5)
         state, label = result["data"]["workflowState"], result["data"]["issueLabel"]
         if (result.get("errors") or state["id"] != mapping["state"] or state["team"]["id"] != team
                 or state["type"] != "unstarted" or label["id"] != mapping["label"]
-                or label["name"] != "saarang" or (label["team"] and label["team"]["id"] != team)):
-            raise IntakeError("Check the configured Linear label and unstarted state")
+                or label["name"] != "saarang" or (label["team"] is not None and label["team"]["id"] != team)):
+            raise PreflightError("Check the configured Linear label and unstarted state")
+    except IntakeError as error:
+        raise PreflightError(str(error)) from error
+    except (KeyError, ValueError, TypeError, AttributeError) as error:
+        raise PreflightError("Invalid Linear team, label or state mapping") from error
+    try:
         fields = {"teamId": team, "id": issue_id, "title": title, "description": description,
                   "stateId": mapping["state"], "labelIds": [mapping["label"]]}
         result = graphql(CREATE_QUERY, {"input": fields}, key, 8)
@@ -287,7 +301,8 @@ def create_issue(team, issue_id, title, description):
         if result.get("errors") or created["success"] is not True:
             raise IntakeError("Issue creation unconfirmed")
         ticket = parse_ticket(created["issue"], team)
-        if not ticket or ticket.id != issue_id or ticket.title != title or ticket.description != description:
+        if (not ticket or ticket.id != issue_id or ticket.title != title or ticket.description != description
+                or ticket.state_id != mapping["state"] or ticket.label_id != mapping["label"]):
             raise IntakeError("Check the newly created issue in Linear")
         if any(value and key in value for value in vars(ticket).values()):
             raise IntakeError("Linear returned sensitive credential data")
@@ -296,14 +311,31 @@ def create_issue(team, issue_id, title, description):
         raise IntakeError("Issue creation unconfirmed") from error
 
 
-def write_issue(team, issue_id, title, description):
+def write_issue(team, issue_id, title, description, authorize):
     """Use the same isolated process and host lifetime pipe as issue reads."""
-    reader, writer = os.pipe()
+    try:
+        reader, writer = os.pipe()
+    except OSError as error:
+        raise PreflightError("Unable to start the Linear writer") from error
     try:
         command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), "--create"]
-        result = subprocess.run(command, input=json.dumps([issue_id, title, description]).encode(),
-                                pass_fds=(reader,), capture_output=True, timeout=19, check=True)
-        payload = json.loads(result.stdout)
+        try:
+            process = subprocess.Popen(command, pass_fds=(reader,), stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise PreflightError("Unable to start the Linear writer") from error
+        with process:
+            try:
+                authorize()
+                output, _ = process.communicate(json.dumps([issue_id, title, description]).encode(), timeout=19)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        if process.returncode:
+            raise IntakeError("Creation unconfirmed. Check the issue before retrying.")
+        payload = json.loads(output)
+        if "preflight" in payload:
+            raise PreflightError(payload["preflight"])
         if "error" in payload:
             raise IntakeError(payload["error"])
         return Ticket(**payload["ticket"])
@@ -335,5 +367,7 @@ if __name__ == "__main__":
             print(json.dumps({"ticket": vars(create_issue(sys.argv[1], *json.load(sys.stdin)))}))
         else:
             print(json.dumps({"tickets": [vars(ticket) for ticket in read_issues(sys.argv[1], *sys.argv[3:])]}))
+    except PreflightError as error:
+        print(json.dumps({"preflight": str(error)}))
     except IntakeError as error:
         print(json.dumps({"error": str(error)}))

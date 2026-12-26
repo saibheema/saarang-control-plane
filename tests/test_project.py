@@ -29,6 +29,11 @@ class RepositoryWorkflow(unittest.TestCase):
         daemon = patch.object(project, "docker_target", return_value=self.target)
         daemon.start()
         self.addCleanup(daemon.stop)
+        self.create_worker = project.create_worker
+        self.owned_worker = project.owned_worker
+        owner = patch.object(project, "owned_worker", return_value="b"*64)
+        owner.start()
+        self.addCleanup(owner.stop)
         worker = patch.object(project, "create_worker", return_value="b"*64)
         worker.start()
         self.addCleanup(worker.stop)
@@ -205,7 +210,9 @@ class RepositoryWorkflow(unittest.TestCase):
         workers = Store(self.store.path).pending_workers()
         self.assertEqual(len(workers), 1)
         self.assertTrue(workers[0].startswith("saarang-"))
-        self.assertEqual(Store(self.store.path).worker_target(workers[0]), {**self.target, "container": "b"*64})
+        worker = Store(self.store.path).worker_target(workers[0])
+        self.assertRegex(worker.pop("owner"), "[0-9a-f]{32}")
+        self.assertEqual(worker, {**self.target, "container": "b"*64})
         with self.assertRaises(Conflict):
             self.store.power("on")
 
@@ -271,7 +278,8 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaisesRegex(project.PlanningError, "Lost"):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0, lambda *args: records.append(args))
             self.assertEqual(records[1][2]["container"], "b"*64)
-            self.assertEqual(records[-1][2], self.target)
+            self.assertNotEqual(records[0][2]["owner"], records[-1][2]["owner"])
+            self.assertNotIn("container", records[-1][2])
             cleanup.assert_called_once()
 
     def test_reject_symlink_target_before_reading_contents(self):
@@ -303,6 +311,54 @@ class RepositoryWorkflow(unittest.TestCase):
             self.case_file.write_text(content)
             with self.assertRaises(project.PlanningError):
                 project.cases()
+
+    def test_cancel_before_launch_clears_record_without_starting_docker(self):
+        plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"], "case_digest": self.case_digest}
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "create_worker", self.create_worker), \
+                patch.object(subprocess, "Popen") as launch:
+            with self.assertRaises(project.NotLaunched):
+                project.verify({"labels.py": "test"}, plan, lambda: False, 0, self.store.track_worker)
+            launch.assert_not_called()
+        self.assertFalse(self.store.pending_workers())
+
+    def test_ambiguous_create_requires_label_then_persists_id_before_removal(self):
+        name = "saarang-" + "a"*32
+        target = {**self.target, "owner": "b"*32}
+        self.store.track_worker(name, True, target)
+        found = subprocess.CompletedProcess([], 0, b"c"*64, b"")
+        missing = subprocess.CompletedProcess([], 0, b"", b"")
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "owned_worker", self.owned_worker), \
+                patch.object(subprocess, "run", side_effect=[missing, found, subprocess.TimeoutExpired("rm", 5),
+                                                            found, subprocess.CompletedProcess([], 1), missing]) as docker:
+            with self.assertRaises(project.PlanningError):
+                project.cleanup(name, target, self.store.track_worker)
+            self.assertIn("label=saarang.worker=" + target["owner"], docker.call_args.args[0])
+            self.assertEqual(docker.call_count, 1)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                project.cleanup(name, target, self.store.track_worker)
+            self.assertEqual(self.store.worker_target(name)["container"], "c"*64)
+            project.cleanup(name, self.store.worker_target(name), self.store.track_worker)
+            self.assertIn("-fv", docker.call_args_list[2].args[0])
+
+    def test_acknowledge_worker_requires_both_independent_absence_checks(self):
+        from saarang.__main__ import main
+        name = "saarang-" + "a"*32
+        self.store.track_worker(name, True, {**self.target, "owner": "b"*32})
+        missing = subprocess.CompletedProcess([], 0, b"", b"")
+        found = subprocess.CompletedProcess([], 0, b"c"*64, b"")
+        args = ["saarang", "acknowledge-worker", "--request", name, "--db", str(self.store.path)]
+        with patch.object(sys, "argv", args), patch.object(project.shutil, "which", return_value="docker"), \
+                patch("saarang.store.boot_id", return_value=self.store.boot), \
+                patch.object(subprocess, "run", side_effect=[found, missing, found, missing, missing]):
+            for _ in range(2):
+                with self.assertRaises(project.PlanningError):
+                    main()
+                self.assertEqual(self.store.pending_workers(), [name])
+            main()
+            self.assertFalse(self.store.pending_workers())
 
     def test_ambiguous_docker_creation_cannot_be_cleared_by_empty_listing(self):
         result = subprocess.CompletedProcess([], 0, b"", b"")

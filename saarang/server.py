@@ -33,6 +33,11 @@ class Runner:
             self.owner.close()
             raise RuntimeError("Saarang is already running for this database")
         self.store.power("off")
+        # An attached Docker CLI can hold the worker lock until its container is removed.
+        for name in self.store.pending_workers():
+            target = self.store.worker_target(name)
+            if target and target.get("container"):
+                project.cleanup(name, target, self.store.track_worker)
         self.wait_worker()
         self.cleanup_workers()
         self.generation = None
@@ -107,7 +112,7 @@ class Runner:
 
     def cleanup_workers(self):
         for name in self.store.pending_workers():
-            project.cleanup(name, self.store.worker_target(name))
+            project.cleanup(name, self.store.worker_target(name), self.store.track_worker)
             self.store.track_worker(name, False)
 
     def wait_worker(self):
@@ -341,7 +346,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"job": job_id, "snapshot": runner.snapshot()})
             if self.path == "/power" and payload.get("mode") == "off":
                 self.server.runner.store.stop_requested.set()
-            if self.path == "/act" and payload.get("action") in ("approve", "publish", "continue_draft", "confirm_missing"):
+            if self.path == "/act" and payload.get("action") in (
+                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)
             else:

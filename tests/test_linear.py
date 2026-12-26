@@ -28,7 +28,7 @@ class Intake(unittest.TestCase):
         state = {"id": team, "type": "unstarted", "team": {"id": team}}
         label = {"id": uid, "name": "saarang", "team": None}
         mapping = {"data": {"workflowState": state, "issueLabel": label}}
-        node = issue(team={"id": team}, id=uid, description="Check names")
+        node = issue(team={"id": team}, id=uid, description="Check names", state=state, labels={"nodes": [label]})
         created = {"data": {"issueCreate": {"success": True, "issue": node}}}
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
                         SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
@@ -46,6 +46,17 @@ class Intake(unittest.TestCase):
             with self.assertRaises(linear.IntakeError):
                 linear.create_issue(team, uid, node["title"], node["description"])
             self.assertEqual(call.call_count, 1)
+            state["type"] = "unstarted"
+            label["team"] = False
+            call.side_effect = [mapping]
+            with self.assertRaises(linear.PreflightError):
+                linear.create_issue(team, uid, node["title"], node["description"])
+            label["team"] = None
+            node["state"] = {"type": "unstarted", "id": uid}
+            call.side_effect = [mapping, created]
+            with self.assertRaises(linear.IntakeError) as failure:
+                linear.create_issue(team, uid, node["title"], node["description"])
+            self.assertNotIsInstance(failure.exception, linear.PreflightError)
 
     def setUp(self):
         keychain = patch("subprocess.check_output", return_value="test-key\n")
@@ -55,6 +66,11 @@ class Intake(unittest.TestCase):
         provider = patch.object(linear, "run_preview", linear.read_issues)
         provider.start()
         self.addCleanup(provider.stop)
+
+    def test_writer_launch_failure_is_preflight(self):
+        with patch("subprocess.Popen", side_effect=PermissionError):
+            with self.assertRaises(linear.PreflightError):
+                linear.write_issue("team", "id", "title", "description", lambda: None)
 
     def test_read_only_request(self):
         with patch("urllib.request.build_opener") as opener:

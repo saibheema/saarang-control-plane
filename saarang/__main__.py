@@ -24,7 +24,8 @@ def demo():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["demo", "serve", "acknowledge-missing", "link-legacy", "repair-run", "exclude-unrelated"])
+    recovery = ("acknowledge-missing", "link-legacy", "repair-run", "exclude-unrelated", "acknowledge-worker")
+    parser.add_argument("command", choices=["demo", "serve", *recovery])
     parser.add_argument("--run", type=int)
     parser.add_argument("--request")
     parser.add_argument("--desktop", action="store_true")
@@ -33,16 +34,25 @@ def main():
     args = parser.parse_args()
     if args.command == "demo":
         demo()
-    elif args.command in ("acknowledge-missing", "link-legacy", "repair-run", "exclude-unrelated"):
+    elif args.command in recovery:
         import fcntl
         from . import cloud
         if not args.request:
-            parser.error("Specify the missing correlation ID with --request")
+            parser.error("Specify a request ID or Docker worker name with --request")
         store = Store(args.db, cloud_enabled=True)
         worker_path = store.path.with_name(store.path.name + ".worker.lock")
         with store.path.with_suffix(".runner.lock").open("a") as lock, worker_path.open("a") as worker:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.command == "acknowledge-worker":
+                from . import project
+                if args.request not in store.pending_workers():
+                    parser.error("No unresolved Docker worker with that name")
+                target = store.worker_target(args.request)
+                project.cleanup(args.request, target, store.track_worker, confirm_absent=True)
+                store.power("off")
+                store.track_worker(args.request, False)
+                return
             record = store.pending_cloud()
             if not record or record["request"] != args.request:
                 parser.error("No unresolved dispatch with that ID")

@@ -59,17 +59,24 @@ class Draft(unittest.TestCase):
         self.response_lost = False
         for replacement in (patch.object(linear, "read_current", return_value=self.ticket),
                             patch("saarang.project.context", return_value=("main", self.base, self.sources)),
-                            patch.object(publish, "installation_token", return_value="test-key"),
+                            patch.object(publish, "app_jwt", return_value="test-jwt"),
                             patch.object(publish, "api", self.provider)):
             replacement.start()
             self.addCleanup(replacement.stop)
 
     def provider(self, token, path, body=None):
+        if token == "test-jwt":
+            if path == "app":
+                return {"id": 1, "slug": "saarang"}
+            if path == "repos/owner/project/installation":
+                return {"id": 2, "app_id": 1, "app_slug": "saarang", "account": {"login": "owner"}}
+            self.assertEqual(path, "app/installations/2/access_tokens")
+            self.assertEqual(body["repositories"], ["project"])
+            return {"token": "test-key", "permissions": body["permissions"],
+                    "repositories": [{"full_name": self.repository}]}
         self.assertEqual(token, "test-key")
         if body:
             self.writes.append(path)
-        if path.startswith("installation/repositories"):
-            return {"repositories": [{"full_name": self.repository}]}
         if "/pulls?" in path:
             return [self.pull] if self.pull else []
         if path.endswith("/commits/main"):
@@ -113,6 +120,55 @@ class Draft(unittest.TestCase):
         self.store.run_claim(self.store.claim(self.generation, "repository"))
         return self.store.snapshot()["jobs"][0]
 
+    def test_app_identity_checked_before_issuing_installation_token(self):
+        with patch.object(publish, "api", return_value={"id": 1, "slug": "other"}) as api:
+            self.assertEqual(self.run_draft()["state"], "publication_pending")
+            api.assert_called_once_with("test-jwt", "app", None)
+        self.assertEqual(self.writes, [])
+
+    def test_reconcile_approval_cannot_turn_into_a_write(self):
+        self.response_lost = True
+        result = self.run_draft()
+        self.store.act(self.job, "reconcile", result["approval"])
+        self.pull = None
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET pr_sent=0")
+        self.store.run_claim(self.store.claim(self.generation, "repository"))
+        self.assertEqual(len(self.writes), 4)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
+
+    def test_retire_changed_issue_with_branch_and_no_draft(self):
+        def before_send(token, url, body=None):
+            if body and url.endswith("/pulls"):
+                raise publish.PublicationError("Interrupted before send")
+            return self.provider(token, url, body)
+        with patch.object(publish, "api", before_send):
+            result = self.run_draft()
+        self.assertTrue(result["draft_sent"])
+        self.assertFalse(result["can_continue"])
+        self.store.act(self.job, "confirm_missing", result["approval"])
+        result = self.store.snapshot()["jobs"][0]
+        self.assertTrue(result["can_continue"])
+        self.assertTrue(result["draft_sent"])
+        with patch.object(linear, "read_current", return_value=None):
+            self.store.act(self.job, "retire_branch", result["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+
+    def test_retire_branch_only_after_change(self):
+        def before_send(token, url, body=None):
+            if body and url.endswith("/git/refs"):
+                self.provider(token, url, body)
+                raise publish.PublicationError("Reference response lost")
+            return self.provider(token, url, body)
+        with patch.object(publish, "api", before_send):
+            result = self.run_draft()
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "retire_branch", result["approval"])
+        with patch.object(linear, "read_current", return_value=None):
+            self.store.act(self.job, "retire_branch", result["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+        self.assertEqual(len(self.writes), 3)
+
     def test_approved_candidate_creates_one_verified_draft(self):
         result = self.run_draft()
         self.assertEqual(result["state"], "draft")
@@ -153,7 +209,9 @@ class Draft(unittest.TestCase):
                 self.assertEqual(self.writes.count("repos/owner/project/pulls"), 1)
 
     def test_incomplete_lookup_is_not_evidence_of_absence(self):
-        for responses in (({}, []), ([], {}), ([{"id": 1}], [])):
+        ref = {"ref": "refs/heads/saarang/branch", "object": {"sha": self.head}}
+        for responses in (({}, []), ([], {}), ([{"id": 1}], []), ([None], [ref]),
+                          ([], [ref, ref]), ([], [{**ref, "object": {"sha": None}}])):
             items = iter(responses)
             with self.assertRaises(publish.PublicationError):
                 publish.lookup(lambda path: next(items), self.repository, "saarang/branch")
