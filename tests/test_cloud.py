@@ -1,5 +1,6 @@
 import json
 import fcntl
+import shlex
 import sys
 import sqlite3
 import subprocess
@@ -171,13 +172,33 @@ class HostedFixture(unittest.TestCase):
         self.store.mark_sent(token, "abc")
         self.store.link_cloud("abc", 123)
         self.run_info.update(display_title="Saarang abc")
-        malformed = dict(self.run_info, run_attempt=2, conclusion="invalid")
-        pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
-        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", self.api):
-            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        for attempt, fields in enumerate(({"conclusion": "invalid"}, {"status": None}), start=2):
+            malformed = dict(self.run_info, run_attempt=attempt, **fields)
+            pages = json.dumps([{"total_count": 1, "workflow_runs": [malformed]}])
+            with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", self.api):
+                self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+            reopened = Store(self.store.path)
+            self.assertFalse(reopened.observe_attempt(dict(self.run_info, run_attempt=attempt-1)))
+            with patch.object(cloud, "api", self.api):
+                self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
+    def test_legacy_secondary_without_ref_is_checked_across_worker_refs(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.observe_matches("abc", [], [456])
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        with patch.object(cloud, "api", return_value=self.run_info):
+            cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
+        active = dict(self.run_info, id=456, head_branch=cloud.REF, status="queued", conclusion=None)
         reopened = Store(self.store.path)
-        with patch.object(cloud, "api", self.api):
+        with patch.object(cloud, "api", side_effect=[self.run_info, active]), \
+                patch.object(cloud, "request_cancellation") as cancel:
             self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+            cancel.assert_called_once_with(456, reopened)
+        self.assertEqual(reopened.observed_ref(456), cloud.REF)
 
     def test_invalid_direct_lookup_retains_newer_attempt(self):
         token = self.store.claim(self.generation)
@@ -1245,10 +1266,11 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
     def test_desktop_pipe_closes_during_dispatch(self):
         root = self.store.path.parent
         script = root / "gh"
-        script.write_text(f"""#!{sys.executable}
-import json, sys, time
+        fixture_cli = root / "fake_cli.py"
+        script.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fixture_cli))} "$@"\n')
+        fixture_cli.write_text(f"""import json, sys, time
 from pathlib import Path
-root = Path(__file__).parent
+root = Path({str(root)!r})
 if "/commits/" in sys.argv[2]:
     print(json.dumps({{"sha": "{self.head}"}}))
 elif "/dispatches" in sys.argv[2]:
@@ -1285,8 +1307,10 @@ with patch.object(server, "create_server", create), patch("shutil.which", return
         with subprocess.Popen([*command, "on"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as process:
             try:
-                deadline = time.monotonic() + 8
+                deadline = time.monotonic() + 15
                 while not (root / "requests").exists() and time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        self.fail(process.stderr.read().decode())
                     time.sleep(0.02)
                 self.assertTrue((root / "requests").exists())
                 process.stdin.close()

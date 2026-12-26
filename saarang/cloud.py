@@ -109,6 +109,11 @@ def checked_run(record, run, verify_head=True):
     return run
 
 
+def observed_identity(record, run):
+    """Validate the run and attempt independently of the provider's status fields."""
+    return checked_run(record, {**run, "status": "unknown", "conclusion": None})
+
+
 def download(record):
     with tempfile.TemporaryDirectory() as root:
         gh("run", "download", str(record["run"]), "--repo", REPO,
@@ -214,13 +219,10 @@ def matching_runs(record, absence_check=False, store=None):
             if (isinstance(entry, dict) and entry.get("display_title") == "Saarang " + record["request"]
                     and type(entry.get("id")) is int and 1 <= entry["id"] < 2**63):
                 unresolved.append(entry["id"])
-                # A malformed conclusion does not invalidate an independently verified attempt.
-                if entry.get("status") == "completed":
-                    try:
-                        identity = checked_run(record, {**entry, "status": "unknown", "conclusion": None})
-                    except (CloudError, KeyError, TypeError):
-                        continue
-                    matches.append(identity)
+                try:
+                    matches.append(observed_identity(record, entry))
+                except (CloudError, KeyError, TypeError):
+                    continue
     if incomplete:
         raise PartialListing(matches, unresolved)
     return matches
@@ -232,8 +234,8 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
         try:
             run = checked_run(record, raw, verify_head)
         except CloudError:
-            if store and isinstance(raw, dict) and raw.get("status") == "completed":
-                verified = checked_run(record, {**raw, "status": "unknown", "conclusion": None})
+            if store and isinstance(raw, dict):
+                verified = observed_identity(record, raw)
                 store.observe_matches(record["request"], [verified])
             raise
         if store:
@@ -427,13 +429,15 @@ def cancel(record, store=None):
                 run = observed
             else:
                 ref = store.observed_ref(run_id) if store else None
-                identity = {**record, "run": run_id, "ref": ref or record.get("ref", REF)}
+                # Older journals may lack the ref of a secondary run.
+                fallback = record.get("ref", REF) if run_id == record["run"] else "legacy"
+                identity = {**record, "run": run_id, "ref": ref or fallback}
                 raw = api(f"{RUNS}/{run_id}")
                 try:
                     run = checked_run(identity, raw)
                 except CloudError:
-                    if store and isinstance(raw, dict) and raw.get("status") == "completed":
-                        verified = checked_run(identity, {**raw, "status": "unknown", "conclusion": None})
+                    if store and isinstance(raw, dict):
+                        verified = observed_identity(identity, raw)
                         store.observe_matches(record["request"], [verified])
                     raise
                 if observed and not same_status(observed, run):
