@@ -1,0 +1,32 @@
+name: Saarang fixture
+run-name: Saarang ${{ inputs.request }}
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Public correlation ID (32 lowercase hexadecimal characters)
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run acceptance checks
+        env:
+          REQUEST_ID: ${{ inputs.request }}
+        run: python -m saarang.cloud_worker
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixture-evidence
+          path: evidence.json
+          retention-days: 1
+          if-no-files-found: error

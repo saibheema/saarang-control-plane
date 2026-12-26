@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Saarang</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <aside>
+    <div class="brand"><span class="mark">S</span> Saarang</div>
+    <nav aria-label="Workspace">
+      <button data-page="Home">Home</button>
+      <button data-page="Inbox">Inbox <span id="count"></span></button>
+      <button data-page="Jobs">Jobs</button>
+      <button data-page="Activity">Activity</button>
+      <button data-page="Spend">Spend</button>
+      <button data-page="Health">Health</button>
+      <button data-page="Repositories">Repositories</button>
+    </nav>
+    <div class="machine"><span id="status">Connecting</span>
+      <div class="switch" aria-label="Runner">
+        <button data-power="on">On</button>
+        <button data-power="pause">Pause</button>
+        <button data-power="off">Off</button>
+      </div>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <strong id="title">Home</strong>
+      <input id="search" type="search" placeholder="Find jobs  ⌘K" aria-label="Find jobs">
+      <button class="primary" data-page="Home">New job</button>
+    </header>
+    <div id="error" role="alert" hidden></div>
+    <section id="view" aria-live="polite"></section>
+  </main>
+</body>
+</html>

@@ -307,6 +307,28 @@ class Workflow(unittest.TestCase):
             results = list(pool.map(self.store.run_claim, [token, token]))
         self.assertEqual(sum(results), 1)
 
+    def test_takeover_and_handback(self):
+        generation = self.store.power("on")
+        token = self.store.claim(generation)
+        self.store.act(self.job, "takeover", self.current()["approval"])
+        self.assertFalse(self.store.run_claim(token))
+        self.assertIsNone(self.store.claim(generation))
+        self.store.act(self.job, "handback", self.current()["approval"])
+        self.assertTrue(fixture.advance(self.store, generation))
+        self.assertEqual(self.current()["state"], "design")
+
+    def test_revision_after_takeover(self):
+        generation = self.store.power("on")
+        fixture.advance(self.store, generation)
+        old = self.current()["approval"]
+        self.store.act(self.job, "takeover", old)
+        self.store.act(self.job, "revise", self.current()["approval"], "new task")
+        self.assertEqual(self.current()["revision"], 2)
+        self.assertEqual(self.current()["state"], "held")
+        self.assertIsNone(self.store.claim(generation))
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "approve", old)
+
     def test_abandoned_claim_recovery(self):
         self.store.claim(self.store.power("on"))
         self.store = Store(self.path)
@@ -384,6 +406,12 @@ class Workflow(unittest.TestCase):
         self.store.power("off")
         with self.assertRaises(Conflict):
             self.store.act(self.job, "resume", old)
+
+    def test_new_revision_preserves_interruption(self):
+        self.store.act(self.job, "interrupt", self.current()["approval"])
+        self.store.file("changed", "ABC-1", 2)
+        self.assertEqual(self.current()["state"], "interrupted")
+        self.assertIsNone(self.store.claim(self.store.power("on")))
 
     def test_wall_clock_rollback_cannot_extend_lease(self):
         with patch("saarang.store.lease_time", return_value=100):

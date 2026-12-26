@@ -8,6 +8,7 @@ __pycache__/
 !.env.example
 *.sqlite*
 *.worker.lock
+*.runner.lock
 *.db*
 *.log
 *.pem

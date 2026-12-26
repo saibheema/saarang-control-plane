@@ -1,0 +1,260 @@
+import json
+import fcntl
+import signal
+import sqlite3
+import socket
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from unittest.mock import patch
+
+from saarang import fixture
+from saarang.server import Runner, create_server, serve
+
+
+class Desktop(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.server = create_server(Path(directory.name) / "demo.sqlite")
+        self.thread = threading.Thread(target=self.server.serve_forever)
+        self.thread.start()
+        self.addCleanup(self.close)
+
+    def close(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.server.runner.close()
+
+    def request(self, path, data=None, **headers):
+        if path == "/power" and data["mode"] != "off" and "generation" not in data:
+            data = {**data, "generation": self.server.runner.snapshot()["generation"]}
+        headers.setdefault("Authorization", "Bearer " + self.server.token)
+        headers["Content-Type"] = "application/json"
+        raw = None if data is None else json.dumps(data).encode()
+        request = Request(self.server.origin + path, raw, headers)
+        with urlopen(request, timeout=4) as response:
+            return json.load(response)
+
+    def test_private_controls(self):
+        for headers in ({"Authorization": ""}, {"Origin": "https://other.example"},
+                        {"Host": "other.example"}):
+            with self.assertRaises(HTTPError) as failure:
+                self.request("/power", {"mode": "on"}, **headers)
+            self.assertEqual(failure.exception.code, 403)
+        self.assertEqual(self.request("/snapshot")["mode"], "off")
+        for path in ("/file", "/act", "/snapshot"):
+            with self.assertRaises(HTTPError) as failure:
+                self.request(path, None if path == "/snapshot" else {}, Authorization="Bearer bad")
+            self.assertEqual(failure.exception.code, 403)
+
+    def test_duplicate_file_request(self):
+        payload = {"task": fixture.TASK, "ticket": "ABC-1", "delivery": "request-1"}
+        self.request("/file", payload)
+        self.assertEqual(len(self.request("/file", payload)["jobs"]), 1)
+
+    def test_assets(self):
+        for path in ("/", "/app.js", "/app.css"):
+            with urlopen(self.server.origin + path, timeout=4) as response:
+                self.assertTrue(response.read())
+
+    def test_single_runner(self):
+        with self.assertRaises(RuntimeError):
+            create_server(self.server.runner.store.path)
+
+    def test_off_fences_stale_on(self):
+        generation = self.request("/snapshot")["generation"]
+        self.request("/power", {"mode": "off"})
+        with self.assertRaises(HTTPError):
+            self.request("/power", {"mode": "on", "generation": generation})
+        self.assertEqual(self.request("/snapshot")["mode"], "off")
+        with self.assertRaises(HTTPError):
+            self.request("/power", {"mode": "on", "generation": None})
+
+    def test_off_lock_timeout(self):
+        runner = self.server.runner
+        with patch.object(runner, "wait_worker", side_effect=RuntimeError("Busy")):
+            with self.assertRaises(HTTPError):
+                self.request("/power", {"mode": "off"})
+            self.assertEqual(self.request("/snapshot")["mode"], "stopping")
+        self.request("/power", {"mode": "off"})
+        self.assertEqual(self.request("/snapshot")["mode"], "off")
+
+    def test_offline_rejects_cloud(self):
+        with self.assertRaises(HTTPError):
+            self.request("/file", {"task": fixture.TASK, "executor": "cloud"})
+        self.assertEqual(self.request("/snapshot")["jobs"], [])
+
+    def test_incomplete_body_denied(self):
+        payload = b'{"mode":"on","generation":1}'
+        with socket.create_connection(self.server.server_address) as connection:
+            headers = (f"POST /power HTTP/1.1\r\nHost: {self.server.host}\r\n"
+                       f"Authorization: Bearer {self.server.token}\r\n"
+                       f"Content-Type: application/json\r\nContent-Length: {len(payload)+1}\r\n\r\n")
+            connection.sendall(headers.encode() + payload)
+            connection.shutdown(socket.SHUT_WR)
+            self.assertIn(b"400", connection.recv(1024))
+        self.assertEqual(self.request("/snapshot")["mode"], "off")
+
+    def test_relaunch_waits_for_orphan(self):
+        path = self.server.runner.store.path.with_name("recovery.sqlite")
+        ready = threading.Event()
+        def launch():
+            runner = Runner(path)
+            ready.set()
+            runner.close()
+        with path.with_name(path.name + ".worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            thread = threading.Thread(target=launch)
+            thread.start()
+            self.assertFalse(ready.wait(0.15))
+        self.assertTrue(ready.wait(2))
+        thread.join()
+
+    def test_new_delivery_preserves_takeover(self):
+        task = {"task": fixture.TASK, "ticket": "ABC-1"}
+        job = self.request("/file", task)["jobs"][0]
+        self.request("/act", {"action": "takeover", "id": job["id"], "approval": job["approval"]})
+        self.request("/power", {"mode": "on"})
+        revised = self.request("/file", {**task, "revision": 2})["jobs"][0]
+        self.assertEqual(revised["state"], "held")
+        self.assertNotEqual(job["approval"], revised["approval"])
+
+    def test_failed_off_revokes_generation(self):
+        runner = self.server.runner
+        self.request("/power", {"mode": "on"})
+        with patch.object(runner.store, "power", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(HTTPError):
+                self.request("/power", {"mode": "off"})
+            self.assertIsNone(runner.generation)
+            self.assertFalse(runner.store.heartbeat(0))
+        self.request("/file", {"task": fixture.TASK})
+        for _ in range(20):
+            result = self.request("/snapshot")
+            if result["mode"] == "off":
+                self.assertEqual(result["jobs"][0]["state"], "queued")
+                return
+            threading.Event().wait(0.1)
+        self.fail("Off was not retried")
+
+    def test_failed_off_blocks_publication(self):
+        runner = self.server.runner
+        store = runner.store
+        generation = store.power("on")
+        job_id = store.file(fixture.TASK)
+        fixture.advance(store, generation)
+        store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"])
+        fixture.advance(store, generation)
+        approval = store.snapshot()["jobs"][0]["approval"]
+        with patch.object(store, "power", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                runner.power("off")
+            with self.assertRaises(ValueError):
+                store.act(job_id, "approve", approval)
+
+    def test_expiry_reports_stopping_until_idle(self):
+        runner = self.server.runner
+        runner.idle.clear()
+        try:
+            runner.store.power("on")
+            with patch("saarang.store.lease_time", return_value=10**12):
+                self.assertEqual(runner.snapshot()["mode"], "stopping")
+        finally:
+            runner.idle.set()
+        self.assertEqual(runner.snapshot()["mode"], "off")
+
+    def test_close_on_database_failure(self):
+        runner = self.server.runner
+        with patch.object(runner.store, "power", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                runner.close()
+        self.assertFalse(runner.thread.is_alive())
+        self.assertTrue(runner.owner.closed)
+
+    def test_partial_request_times_out(self):
+        self.request("/power", {"mode": "on"})
+        with socket.create_connection(self.server.server_address) as connection:
+            connection.sendall(b"GET / HTTP/1.1\r\n")
+            self.assertEqual(self.request("/power", {"mode": "off"})["mode"], "off")
+
+    def test_slow_connection_cannot_block_off(self):
+        self.request("/power", {"mode": "on"})
+        with socket.create_connection(self.server.server_address) as connection:
+            connection.sendall(b"GET / HTTP/1.1\r\nX-Test: ")
+            stopped = threading.Event()
+            def drip():
+                while not stopped.wait(0.2):
+                    try:
+                        connection.sendall(b"x")
+                    except OSError:
+                        return
+            thread = threading.Thread(target=drip)
+            thread.start()
+            try:
+                self.assertEqual(self.request("/power", {"mode": "off"})["mode"], "off")
+            finally:
+                stopped.set()
+                thread.join()
+
+    def test_backlog_cannot_block_off(self):
+        from contextlib import ExitStack
+        self.request("/power", {"mode": "on"})
+        with ExitStack() as sockets:
+            for _ in range(8):
+                connection = sockets.enter_context(socket.create_connection(self.server.server_address))
+                connection.sendall(b"GET / HTTP/1.1\r\n")
+            self.assertEqual(self.request("/power", {"mode": "off"})["mode"], "off")
+
+    def test_quit_during_startup(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        path = self.server.runner.store.path.with_name("startup.sqlite")
+        with patch("builtins.print", side_effect=lambda *a, **kw: signal.raise_signal(signal.SIGTERM)):
+            serve(path)
+        replacement = Runner(path)
+        replacement.close()
+
+    def test_transient_database_error(self):
+        runner = self.server.runner
+        failed = threading.Event()
+        def busy(_):
+            failed.set()
+            raise sqlite3.OperationalError("database is locked")
+        with patch.object(runner.store, "heartbeat", side_effect=busy):
+            self.request("/power", {"mode": "on"})
+            self.assertTrue(failed.wait(2))
+        self.request("/file", {"task": fixture.TASK})
+        self.assertTrue(runner.thread.is_alive())
+        for _ in range(20):
+            if self.request("/snapshot")["jobs"][0]["state"] == "design":
+                return
+            threading.Event().wait(0.1)
+        self.fail("Runner did not recover")
+
+    def test_stop_waits_for_worker(self):
+        started, release, stopped = threading.Event(), threading.Event(), threading.Event()
+        real_plan = fixture.plan
+        def slow_plan(task):
+            started.set()
+            release.wait(3)
+            return real_plan(task)
+        def off():
+            self.request("/power", {"mode": "off"})
+            stopped.set()
+        with patch.object(fixture, "plan", slow_plan):
+            self.request("/file", {"task": fixture.TASK})
+            self.request("/power", {"mode": "on"})
+            self.assertTrue(started.wait(2))
+            thread = threading.Thread(target=off)
+            thread.start()
+            self.assertFalse(stopped.wait(0.1))
+            release.set()
+            thread.join(4)
+        self.assertTrue(stopped.is_set())
+        result = self.request("/snapshot")
+        self.assertEqual(result["mode"], "off")
+        self.assertEqual(result["jobs"][0]["state"], "interrupted")

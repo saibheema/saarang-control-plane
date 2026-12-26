@@ -1,0 +1,338 @@
+const view = document.querySelector("#view");
+const search = document.querySelector("#search");
+const error = document.querySelector("#error");
+const secret = location.hash.slice(1) || sessionStorage.getItem("session");
+if (location.hash) {
+  sessionStorage.setItem("session", secret);
+  history.replaceState(null, "", "/");
+}
+let data = {jobs: [], events: []};
+let page = "Home";
+let selected = null;
+let tab = "Timeline";
+let layout = "Board";
+let pending = Promise.resolve();
+let polling = false;
+let stopEpoch = 0;
+let stopping = false;
+let connected = false;
+const states = {
+  queued: "Queued", planning: "Planning", design: "Approve plan",
+  approved: "Ready to build", building: "Building", review: "Review candidate",
+  draft: "Demo draft", interrupted: "Interrupted", failed: "Failed",
+  blocked: "Needs clarification", rejected: "Rejected", held: "Taken over"
+};
+const lanes = {
+  Queued: ["queued", "approved"], Working: ["planning", "building"],
+  "Needs you": ["design", "review", "blocked", "failed", "interrupted", "held"],
+  Draft: ["draft"], Rejected: ["rejected"]
+};
+const inbox = job => lanes["Needs you"].includes(job.state);
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function group(className, ...children) {
+  const node = element("div", undefined, className);
+  node.append(...children);
+  return node;
+}
+
+function button(label, click, className) {
+  const node = element("button", label, className);
+  node.onclick = click;
+  return node;
+}
+
+function navigate(destination, id = null) {
+  page = destination;
+  selected = id;
+  tab = "Timeline";
+  if (page !== "Jobs") search.value = "";
+  render();
+}
+
+function openJob(id) {
+  navigate("Job", id);
+}
+
+function card(job) {
+  const node = button("", () => openJob(job.id), "card");
+  node.append(element("small", "Job " + job.id),
+              element("strong", job.task),
+              group("row", element("span", states[job.state]),
+                    element("small", "Rev " + job.revision, "push")));
+  return node;
+}
+
+function home() {
+  if (view.querySelector(".composer")) return;
+  const task = element("textarea");
+  const delivery = crypto.randomUUID();
+  const execution = element("select");
+  execution.setAttribute("aria-label", "Execution");
+  execution.append(new Option("Local", "local"));
+  if (data.cloud_enabled) execution.append(new Option("GitHub Actions", "cloud"));
+  let submitting = false;
+  task.placeholder = "Describe the change you want to make";
+  task.setAttribute("aria-label", "Task");
+  task.maxLength = 4000;
+  const submit = async () => {
+    if (submitting) return;
+    if (!task.value.trim()) {
+      task.focus();
+      return;
+    }
+    submitting = true;
+    const result = await request("/file", {task: task.value, ticket: delivery, delivery,
+                                           executor: execution.value});
+    submitting = false;
+    if (result) openJob(result.jobs.find(job => job.ticket === "demo:" + delivery).id);
+  };
+  task.onkeydown = event => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      submit();
+    }
+  };
+  const composer = group("panel composer", task,
+    group("row", element("small", "Demo repository · labels.py"), execution,
+          button("Create job", submit, "primary push")));
+  const sample = button("Use sample task", () => {
+    task.value = data.sample;
+    task.focus();
+  });
+  view.replaceChildren(element("h1", "What should Saarang build?"), composer,
+    group("row space", sample, element("small", "⌘ Enter to create")));
+}
+
+function jobs() {
+  const query = search.value.toLowerCase().trim();
+  const matches = data.jobs.filter(job => [job.task, job.id, job.ticket, states[job.state]]
+    .some(value => String(value).toLowerCase().includes(query)));
+  const list = page === "Inbox" ? matches.filter(inbox) : matches;
+  const controls = group("row space", element("h2", list.length + (list.length === 1 ? " job" : " jobs")));
+  if (page === "Jobs") {
+    for (const option of ["Board", "List"]) {
+      const toggle = button(option, () => { layout = option; render(); });
+      toggle.setAttribute("aria-pressed", layout === option);
+      controls.append(toggle);
+    }
+  }
+  const board = page === "Jobs" && layout === "Board";
+  const body = group(board ? "board" : "list");
+  if (board) {
+    for (const [label, stages] of Object.entries(lanes)) {
+      const items = list.filter(job => stages.includes(job.state));
+      body.append(group("column", element("h2", label + " " + items.length), ...items.map(card)));
+    }
+  } else if (list.length) {
+    body.append(...list.map(card));
+  } else {
+    body.append(element("p", page === "Inbox" ? "No decisions waiting." : "No matching jobs."));
+  }
+  view.replaceChildren(controls, body);
+}
+
+function timeline(id) {
+  const events = data.events.filter(event => id === null || event.job === id);
+  const rows = events.map(event => {
+    const label = new Date(event.created * 1000).toLocaleTimeString() + "  ·  " +
+      (event.job ? "Job " + event.job + "  ·  " : "") + (states[event.kind] || event.kind);
+    return event.job ? button(label, () => openJob(event.job)) : element("p", label, "muted");
+  });
+  return group("timeline", ...rows);
+}
+
+function detail() {
+  const job = data.jobs.find(item => item.id === selected);
+  if (!job) return navigate("Jobs");
+  const prior = view.querySelector("details[open]");
+  const draft = prior?.dataset.job === String(selected) ? prior.querySelector("textarea").value : null;
+  const original = draft === null ? job.approval : prior.dataset.approval;
+  const editing = prior?.querySelector("textarea") === document.activeElement;
+  const cursor = editing ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+  const actions = group("row space");
+  const act = (label, action) => {
+    const control = button(label, () => request("/act", {
+      id: job.id, action, approval: job.approval
+    }), action === "approve" ? "primary" : "");
+    if (job.state === "review" && action === "approve" && data.mode !== "on") {
+      control.disabled = true;
+      control.title = "Turn on the runner to create the draft";
+    }
+    actions.append(control);
+  };
+  if (["design", "review"].includes(job.state)) {
+    act(job.state === "design" ? "Approve plan" : "Create demo draft", "approve");
+    act("Reject", "reject");
+  }
+  if (job.state === "interrupted") act("Resume", "resume");
+  if (job.state === "held") act("Hand back", "handback");
+  if (["queued", "planning", "approved", "building"].includes(job.state)) act("Interrupt", "interrupt");
+  if (["queued", "planning", "approved", "building", "design", "review", "blocked"].includes(job.state)) {
+    act("Take over", "takeover");
+  }
+  if (["failed", "rejected"].includes(job.state)) act("Retry", "retry");
+  const plan = group("panel", element("h2", states[job.state]),
+    element("small", "Revision " + job.revision + " · Attempt " + job.attempt));
+  if (job.plan) {
+    plan.append(element("p", job.plan.change || job.plan.question || job.plan.error));
+    for (const check of job.plan.checks || []) plan.append(element("p", check, "muted"));
+  }
+  if (job.pr) plan.append(element("p", job.pr, "good"));
+  if (job.executor === "cloud") {
+    plan.append(element("p", "GitHub Actions"));
+    if (job.cloud?.run) {
+      plan.append(element("p", "Run " + job.cloud.run + " · " + (job.cloud.conclusion || "Running")));
+    }
+  }
+  plan.append(actions);
+  if (["held", "blocked", "design", "review"].includes(job.state)) {
+    const edit = element("details");
+    edit.dataset.job = String(job.id);
+    edit.dataset.approval = original;
+    edit.open = draft !== null;
+    const revision = element("textarea");
+    revision.value = draft ?? job.task;
+    revision.setAttribute("aria-label", "Revised task");
+    const submit = button("Submit revision", async () => {
+      const result = await request("/act", {
+        id: job.id, action: "revise", approval: original, task: revision.value
+      });
+      if (result) {
+        view.replaceChildren();
+        render();
+      }
+    });
+    edit.append(element("summary", "Revise task and replan"), revision,
+      button("Use sample task", () => { revision.value = data.sample; }),
+      submit);
+    if (original !== job.approval) {
+      submit.disabled = true;
+      edit.append(element("p", "This job changed. Check the new task before revising."),
+        button("Load current task", () => { view.replaceChildren(); render(); }));
+    }
+    plan.append(edit);
+  }
+  const tabs = group("row");
+  for (const name of ["Timeline", "Diff", "Evidence", "History"]) {
+    const control = button(name, () => { tab = name; render(); });
+    control.setAttribute("aria-pressed", name === tab);
+    tabs.append(control);
+  }
+  const output = group("panel", tabs);
+  if (tab === "Timeline") output.append(timeline(job.id));
+  if (tab === "Diff") output.append(element("pre", job.evidence?.diff || "No candidate yet."));
+  if (tab === "Evidence") {
+    output.append(element("pre", job.evidence ? JSON.stringify(job.evidence, null, 2) : "No evidence yet."));
+  }
+  if (tab === "History") {
+    const history = data.events.filter(item => item.job === job.id);
+    output.append(element("pre", JSON.stringify(history, null, 2)));
+  }
+  view.replaceChildren(element("h1", job.task), group("detail", plan, output));
+  if (cursor && draft !== null) {
+    const editor = view.querySelector("textarea");
+    if (editor) {
+      editor.focus();
+      editor.setSelectionRange(...cursor);
+    }
+  }
+}
+
+function render() {
+  const status = stopping ? "stopping" : connected ? data.mode : "disconnected";
+  window.webkit?.messageHandlers?.status?.postMessage(status);
+  document.querySelector("#title").textContent = page === "Job" ? "Job " + selected : page;
+  document.querySelector("#count").textContent = data.jobs.filter(inbox).length || "";
+  document.querySelector("#status").textContent =
+    stopping ? "Stopping…" : !connected ? "Disconnected" : "Demo · " + (data.mode === "pause" ? "Paused" : data.mode);
+  for (const control of document.querySelectorAll("[data-power]")) {
+    control.setAttribute("aria-pressed", connected && control.dataset.power === data.mode);
+    control.disabled = stopping || (!connected && control.dataset.power !== "off") ||
+      (control.dataset.power === "pause" && data.mode === "off");
+  }
+  for (const control of document.querySelectorAll("nav button")) {
+    control.setAttribute("aria-current", control.dataset.page === page ? "page" : "false");
+  }
+  view.className = page === "Home" ? "home" : "";
+  if (page === "Home") return home();
+  if (page === "Job") return detail();
+  if (page === "Jobs" || page === "Inbox") return jobs();
+  const report = {
+    Activity: () => timeline(null),
+    Spend: () => element("p", "No model calls in demo mode. Local compute is unmetered."),
+    Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+      " · Local SQLite · Offline fixture"),
+    Repositories: () => element("p", "Label normalization · Local fixture · labels.py")
+  };
+  view.replaceChildren(group("panel", element("h2", page), report[page]()));
+}
+
+function request(route, payload) {
+  if (payload?.mode === "off") {
+    if (stopping) return;
+    stopEpoch++;
+    stopping = true;
+    render();
+    return send(route, payload, stopEpoch);
+  }
+  if (stopping) return;
+  const epoch = stopEpoch;
+  if (!payload && polling) return;
+  if (payload?.mode && payload.mode !== "off") payload.generation = data.generation;
+  if (!payload) polling = true;
+  pending = pending.then(() => epoch === stopEpoch && !stopping ? send(route, payload, epoch) : null).finally(() => {
+    if (!payload) polling = false;
+  });
+  return pending;
+}
+
+async function send(route, payload, epoch) {
+  const headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"};
+  try {
+    const response = await fetch(route, {
+      method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000)
+    });
+    const result = await response.json();
+    if (epoch !== stopEpoch) return;
+    if (!response.ok) throw new Error(result.error);
+    if (payload?.mode === "off") stopping = false;
+    const changed = !connected || JSON.stringify(data) !== JSON.stringify(result);
+    connected = true;
+    data = result;
+    if (payload) error.hidden = true;
+    if (changed || payload) render();
+    return result;
+  } catch (failure) {
+    if (epoch !== stopEpoch) return;
+    if (payload?.mode === "off") stopping = false;
+    error.textContent = failure.message;
+    error.hidden = false;
+    if (!payload || payload.mode) connected = false;
+    render();
+  }
+}
+
+for (const control of document.querySelectorAll("[data-page]")) {
+  control.onclick = () => navigate(control.dataset.page);
+}
+for (const control of document.querySelectorAll("[data-power]")) {
+  control.onclick = () => request("/power", {mode: control.dataset.power});
+}
+search.oninput = () => navigate("Jobs");
+document.onkeydown = event => {
+  if ((event.metaKey || event.ctrlKey) && event.key === "k") {
+    event.preventDefault();
+    navigate("Jobs");
+    search.focus();
+  }
+};
+request("/snapshot");
+setInterval(() => request("/snapshot"), 750);

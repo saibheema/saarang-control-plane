@@ -26,10 +26,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["demo", "serve"])
     parser.add_argument("--desktop", action="store_true")
+    parser.add_argument("--cloud", action="store_true")
     parser.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
     args = parser.parse_args()
     if args.command == "demo":
         demo()
     else:
         from .server import serve
-        serve(args.db, args.desktop)
+        serve(args.db, args.desktop, args.cloud)

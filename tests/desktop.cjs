@@ -1,0 +1,88 @@
+const { chromium } = require("playwright");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const assert = require("node:assert/strict");
+
+async function main() {
+  const root = mkdtempSync(join(tmpdir(), "saarang-ui-"));
+  const server = spawn("python3", ["-m", "saarang", "serve", "--db", join(root, "demo.sqlite")]);
+  let browser;
+  try {
+    const [line] = await once(server.stdout, "data");
+    browser = await chromium.launch();
+    const page = await browser.newPage({viewport: {width: 1200, height: 800}});
+    page.setDefaultTimeout(6000);
+    const errors = [];
+    page.on("pageerror", error => errors.push(error.message));
+    const click = name => page.getByRole("button", {name, exact: true}).click();
+    await page.goto(line.toString().trim());
+    await page.getByText("Demo · off").waitFor();
+    await click("Use sample task");
+    await page.getByRole("button", {name: "Create job"}).evaluate(button => {
+      button.click();
+      button.click();
+    });
+    await click("Take over");
+    await click("Hand back");
+    await click("On");
+    await click("Jobs");
+    await page.getByText("Needs you 1").waitFor();
+    await page.getByRole("button", {name: "Inbox 1"}).click();
+    await page.locator(".card").click();
+    await page.getByText("Revise task and replan").click();
+    await page.getByLabel("Revised task").fill("Preserve this revision while polling");
+    await page.getByLabel("Revised task").evaluate(input => input.setSelectionRange(4, 6));
+    await click("Pause");
+    await page.getByText("Demo · Paused").waitFor();
+    assert.equal(await page.getByLabel("Revised task").inputValue(), "Preserve this revision while polling");
+    await click("Submit revision");
+    await page.getByText(/Revision 2/).waitFor();
+    await click("On");
+    await page.getByText("Demo · on").waitFor();
+    await page.getByText("Needs clarification", {exact: true}).first().waitFor();
+    if (!(await page.locator("details").evaluate(item => item.open))) {
+      await page.getByText("Revise task and replan").click();
+    }
+    await page.getByRole("button", {name: "Use sample task"}).click();
+    await click("Submit revision");
+    await click("Approve plan");
+    await click("Diff");
+    await page.getByText("return label.strip().casefold()").waitFor();
+    if (process.env.SAARANG_SCREENSHOT) {
+      await page.screenshot({path: process.env.SAARANG_SCREENSHOT});
+    }
+    await click("Evidence");
+    await page.getByText('"passed": true').waitFor();
+    await click("Create demo draft");
+    await page.getByText("demo-pr/1").waitFor();
+    const response = page.waitForResponse(res => res.url().endsWith("/power"));
+    await click("Off");
+    const first = await (await response).json();
+    await page.getByText("Demo · off").waitFor();
+    const secondResponse = page.waitForResponse(res => res.url().endsWith("/power"));
+    await click("Off");
+    const second = await (await secondResponse).json();
+    assert.equal(second.generation, first.generation + 1);
+    await page.getByText("Demo · off").waitFor();
+    await click("Jobs");
+    await click("List");
+    await page.getByRole("searchbox").fill("normalize");
+    assert.equal(await page.locator(".card").count(), 1);
+    await click("Activity");
+    await page.getByText(/Job 1\s+·\s+Demo draft/).waitFor();
+    await page.reload();
+    await click("Jobs");
+    await page.getByText("Demo draft").waitFor();
+    assert.deepEqual(errors, []);
+    console.log("Desktop workflow passed");
+  } finally {
+    if (browser) await browser.close();
+    server.kill();
+    await once(server, "exit");
+    rmSync(root, {recursive: true, force: true});
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

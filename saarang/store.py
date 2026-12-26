@@ -4,12 +4,13 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
-from . import fixture
+from . import cloud, fixture
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
@@ -35,6 +36,13 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE TABLE IF NOT EXISTS publications (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), digest TEXT NOT NULL, pr TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cloud_jobs (
+    job INTEGER PRIMARY KEY REFERENCES jobs(id)
+);
+CREATE TABLE IF NOT EXISTS dispatches (
+    request TEXT PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
+    head TEXT NOT NULL, run INTEGER UNIQUE, conclusion TEXT
 );
 """
 
@@ -83,11 +91,14 @@ def find(db, job_id):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, cloud_enabled=False):
+        self.cloud_enabled = cloud_enabled
+        self.stop_requested = threading.Event()
         self.boot = boot_id()
         self.path = Path(path).resolve()
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with self.transaction() as db:
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
 
     @contextmanager
@@ -102,7 +113,7 @@ class Store:
         finally:
             db.close()
 
-    def file(self, task, ticket=None, revision=1, delivery=None, source="demo"):
+    def file(self, task, ticket=None, revision=1, delivery=None, source="demo", executor="local"):
         task = task.strip()
         if ticket is not None and (not isinstance(ticket, str) or not ticket.strip()):
             raise ValueError("Invalid ticket identifier")
@@ -114,9 +125,13 @@ class Store:
             raise ValueError("Invalid revision")
         if not task or len(task) > 4000:
             raise ValueError("Provide a task of 1–4000 characters and a positive revision")
+        if executor not in ("cloud", "local"):
+            raise ValueError("Unknown executor")
+        if executor == "cloud" and not self.cloud_enabled:
+            raise Conflict("Cloud execution is disabled")
         with self.transaction() as db:
             if delivery:
-                fingerprint = digest([ticket, revision, task])
+                fingerprint = digest([ticket, revision, task, executor])
                 seen = db.execute("SELECT job,fingerprint FROM deliveries WHERE source=? AND delivery=?",
                                   (source, delivery)).fetchone()
                 if seen:
@@ -130,14 +145,21 @@ class Store:
                     "INSERT INTO jobs(nonce,ticket,task,revision,state) VALUES (?,?,?,?,'queued')",
                     (uuid.uuid4().hex, key, task, revision)).lastrowid
                 event(db, job, "filed", {"task": task, "revision": revision})
+                if executor == "cloud":
+                    db.execute("INSERT INTO cloud_jobs VALUES (?)", (job,))
             else:
                 job = current["id"]
+                remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (job,)).fetchone()
+                if bool(remote) != (executor == "cloud"):
+                    raise Conflict("Execution target is fixed for this ticket")
                 if revision > current["revision"]:
                     if current["pr"]:
                         raise Conflict("Published ticket requires a follow-up")
-                    db.execute("""UPDATE jobs SET task=?,revision=?,state='queued',
-                                  plan=NULL,evidence=NULL,previous=NULL
-                                  WHERE id=?""", (task, revision, job))
+                    held = current["state"] in ("held", "interrupted")
+                    db.execute("""UPDATE jobs SET task=?,revision=?,state=?,
+                                  plan=NULL,evidence=NULL,previous=?
+                                  WHERE id=?""", (task, revision, current["state"] if held else "queued",
+                                                  "queued" if held else None, job))
                     event(db, job, "revised", {"task": task, "revision": revision})
                 elif revision == current["revision"] and task != current["task"]:
                     raise Conflict("Different task for the same revision")
@@ -171,18 +193,28 @@ class Store:
             event(db, row["id"], "interrupted", reason)
         event(db, None, reason)
 
-    def power(self, mode):
+    def power(self, mode, expected=None):
+        if mode == "off":
+            self.stop_requested.set()
         with self.transaction() as db:
             now = lease_time()
             machine = self._machine(db, now)
+            if mode != "off" and expected is not None and expected != machine["generation"]:
+                raise Conflict("Power state changed. Check status before retrying.")
             if mode == "off":
                 if machine["mode"] != "off":
                     self._stop(db, "off")
+                else:
+                    db.execute("UPDATE machine SET generation=generation+1")
                 return None
             if mode not in ("on", "pause"):
                 raise ValueError("Unknown machine mode")
+            if mode == "on" and db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
+                raise Conflict("Awaiting confirmation of cloud worker termination")
             if mode == "pause" and machine["mode"] == "off":
                 raise Conflict("Machine is off")
+            if mode == "on":
+                self.stop_requested.clear()
             if machine["mode"] != mode:
                 db.execute("UPDATE machine SET mode=?,expires=?,boot=?",
                            (mode, now+30, self.boot))
@@ -193,7 +225,7 @@ class Store:
         with self.transaction() as db:
             now = lease_time()
             machine = self._machine(db, now)
-            if machine["generation"] != generation or machine["mode"] == "off":
+            if self.stop_requested.is_set() or machine["generation"] != generation or machine["mode"] == "off":
                 return False
             db.execute("UPDATE machine SET expires=?", (now+30,))
             return True
@@ -202,10 +234,14 @@ class Store:
         with self.transaction() as db:
             now = lease_time()
             machine = self._machine(db, now)
-            if machine["mode"] != "on" or machine["generation"] != generation:
+            if self.stop_requested.is_set() or machine["mode"] != "on" or machine["generation"] != generation:
                 return None
             if db.execute("SELECT 1 FROM jobs WHERE claim IS NOT NULL").fetchone():
                 return None
+            if db.execute("SELECT 1 FROM dispatches WHERE conclusion IS NULL").fetchone():
+                return None
+            if not self.cloud_enabled and db.execute("SELECT 1 FROM cloud_jobs LIMIT 1").fetchone():
+                raise Conflict("Start the cloud-enabled app to use this database")
             row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued')
                                 ORDER BY state,id LIMIT 1""").fetchone()
             if not row:
@@ -244,26 +280,74 @@ class Store:
             return self._execute(token, lock.fileno())
 
     def _active(self, token):
+        if self.stop_requested.is_set():
+            return False
         with self.transaction() as db:
             self._machine(db)
             return db.execute("SELECT 1 FROM jobs WHERE claim=? AND state='building'",
                               (token,)).fetchone() is not None
 
+    def _cloud_active(self, token):
+        with self.transaction() as db:
+            now = lease_time()
+            machine = self._machine(db, now)
+            if self.stop_requested.is_set() or machine["mode"] == "off":
+                return False
+            count = db.execute("UPDATE jobs SET expires=? WHERE claim=? AND state='building'",
+                               (now+30, token)).rowcount
+            if count:
+                db.execute("UPDATE machine SET expires=?", (now+30,))
+            return bool(count)
+
+    def reserve_cloud(self, token, request, head):
+        with self.transaction() as db:
+            self._machine(db)
+            row = db.execute("SELECT id FROM jobs WHERE claim=? AND state='building'", (token,)).fetchone()
+            if not row:
+                raise Conflict("Cloud claim revoked")
+            db.execute("INSERT INTO dispatches(request,job,head) VALUES (?,?,?)",
+                       (request, row["id"], head))
+            event(db, row["id"], "dispatch", {"request": request, "head": head})
+            return {"request": request, "head": head, "run": None}
+
+    def link_cloud(self, request, run):
+        with self.transaction() as db:
+            db.execute("UPDATE dispatches SET run=? WHERE request=?", (run, request))
+            row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
+            event(db, row["job"], "cloud started", {"run": run})
+
+    def finish_cloud(self, request, conclusion):
+        with self.transaction() as db:
+            db.execute("UPDATE dispatches SET conclusion=? WHERE request=?", (conclusion, request))
+            row = db.execute("SELECT job FROM dispatches WHERE request=?", (request,)).fetchone()
+            event(db, row["job"], "cloud ended", {"conclusion": conclusion})
+
+    def pending_cloud(self):
+        with self.transaction() as db:
+            row = db.execute("SELECT * FROM dispatches WHERE conclusion IS NULL").fetchone()
+            return dict(row) if row else None
+
     def _execute(self, token, lock_fd):
         with self.transaction() as db:
             machine = self._machine(db)
             row = db.execute("SELECT * FROM jobs WHERE claim=?", (token,)).fetchone()
-            if not row or row["generation"] != machine["generation"]:
+            if self.stop_requested.is_set() or not row or row["generation"] != machine["generation"]:
                 return False
             if row["state"] not in ("planning", "building"):
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 return False
+            remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
         try:
             if row["state"] == "planning":
                 result = fixture.plan(row["task"])
                 state = "design" if row["task"] == fixture.TASK else "blocked"
             else:
-                result = fixture.build(lock_fd, lambda: self._active(token))
+                if remote and not self.cloud_enabled:
+                    raise Conflict("Cloud execution is disabled")
+                if remote:
+                    result = cloud.dispatch(self, token, lambda: self._cloud_active(token))
+                else:
+                    result = fixture.build(lock_fd, lambda: self._active(token))
                 passed = result.get("passed") is True and fixture.valid(result)
                 state = "review" if passed else "failed"
             detail = encode(result)
@@ -274,7 +358,7 @@ class Store:
         with self.transaction() as db:
             self._machine(db)
             current = find(db, row["id"])
-            if current["claim"] != token:
+            if self.stop_requested.is_set() or current["claim"] != token:
                 return False
             if current["revision"] != row["revision"] or current["state"] != row["state"]:
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
@@ -288,7 +372,7 @@ class Store:
             event(db, row["id"], state, result)
             return True
 
-    def act(self, job_id, action, expected):
+    def act(self, job_id, action, expected, task=None):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)
@@ -298,7 +382,7 @@ class Store:
             if action == "approve" and state == "design":
                 target = "approved"
             elif action == "approve" and state == "review":
-                if machine["mode"] != "on":
+                if self.stop_requested.is_set() or machine["mode"] != "on":
                     raise Conflict("Turn on the runner before publishing")
                 evidence = json.loads(row["evidence"])
                 if evidence.get("passed") is not True or not fixture.valid(evidence):
@@ -317,9 +401,29 @@ class Store:
                 db.execute("UPDATE jobs SET plan=NULL,evidence=NULL WHERE id=?", (job_id,))
             elif action == "resume" and state == "interrupted":
                 target = row["previous"]
+            elif action in ("interrupt", "takeover") and state in (
+                    "queued", "planning", "approved", "building", "design", "review", "blocked"):
+                previous = {"planning": "queued", "building": "approved"}.get(state, state)
+                target = "held" if action == "takeover" else "interrupted"
+                db.execute("""UPDATE jobs SET state=?,previous=?,claim=NULL,nonce=? WHERE id=?""",
+                           (target, previous, uuid.uuid4().hex, job_id))
+                event(db, job_id, target, {"action": action, "previous": previous})
+                return
+            elif action == "handback" and state == "held":
+                target = row["previous"]
+            elif action == "revise" and state in ("held", "blocked", "design", "review"):
+                if not isinstance(task, str) or not task.strip() or len(task) > 4000:
+                    raise Conflict("Enter a task of 1–4000 characters")
+                if row["revision"] == 2**63-1:
+                    raise Conflict("Revision limit reached")
+                db.execute("""UPDATE jobs SET task=?,revision=revision+1,plan=NULL,evidence=NULL
+                              WHERE id=?""", (task.strip(), job_id))
+                target = "held" if state == "held" else "queued"
+                event(db, job_id, "revised", {"task": task.strip(), "revision": row["revision"]+1})
             else:
                 raise Conflict(f"Cannot {action} a {state} job")
-            db.execute("UPDATE jobs SET state=?,previous=NULL WHERE id=?", (target, job_id))
+            db.execute("UPDATE jobs SET state=?,previous=?,nonce=? WHERE id=?",
+                       (target, "queued" if target == "held" else None, uuid.uuid4().hex, job_id))
             event(db, job_id, target, {"action": action, "approval": expected})
 
     def snapshot(self):
@@ -330,10 +434,17 @@ class Store:
                 job = {key: row[key] for key in ("id", "ticket", "task", "state",
                        "revision", "attempt", "pr")}
                 job["approval"] = approval(row)
+                remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
+                job["executor"] = "cloud" if remote else "local"
+                dispatch = db.execute("SELECT run,conclusion FROM dispatches WHERE job=? ORDER BY rowid DESC",
+                                      (row["id"],)).fetchone()
+                if dispatch:
+                    job["cloud"] = dict(dispatch)
                 for key in ("plan", "evidence"):
                     job[key] = json.loads(row[key]) if row[key] else None
                 jobs.append(job)
             events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC")]
             for item in events:
                 item["detail"] = json.loads(item["detail"])
-            return {"mode": machine["mode"], "jobs": jobs, "events": events}
+            return {"mode": machine["mode"], "generation": machine["generation"],
+                    "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events}
