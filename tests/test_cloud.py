@@ -898,6 +898,34 @@ class HostedFixture(unittest.TestCase):
         with patch.object(cloud, "api", self.api):
             self.assertEqual(cloud.cancel(reopened.pending_cloud(), reopened), "success")
 
+    def test_candidate_attempt_survives_wrong_title_and_restart(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 123)
+        self.run_info.update(display_title="Saarang abc")
+        wrong = dict(self.run_info, run_attempt=2, display_title="Other", status="queued", conclusion=None)
+        pages = json.dumps([{"total_count": 1, "workflow_runs": [wrong]}])
+        with patch.object(cloud, "gh", return_value=pages), patch.object(cloud, "api", return_value=wrong):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        reopened = Store(self.store.path)
+        with patch.object(cloud, "api", self.api):
+            self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
+
+    def test_unbound_legacy_cancels_verified_candidate_without_linking(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 123)
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        with patch.object(cloud, "api", self.api), patch.object(cloud, "request_cancellation") as cancel:
+            with self.assertRaises(cloud.CloudError):
+                cloud.cancel(self.store.pending_cloud(), self.store)
+            cancel.assert_called_once_with(123, self.store)
+        self.assertIsNone(self.store.pending_cloud()["run"])
+
     def test_missing_candidate_is_not_terminal(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
@@ -1257,6 +1285,24 @@ class HostedFixture(unittest.TestCase):
             with patch.object(cloud, "api", self.api):
                 self.assertIsNone(cloud.cancel(reopened.pending_cloud(), reopened))
 
+    def test_stopped_supervisor_cannot_leave_cli_holding_lock(self):
+        root = self.store.path.parent
+        script = root / "fake-gh"
+        script.write_text("#!" + sys.executable + "\nimport os, time, signal\n"
+                          "os.kill(os.getppid(), signal.SIGSTOP)\ntime.sleep(60)\n")
+        script.chmod(0o700)
+        lock = self.store.path.with_name(self.store.path.name + ".worker.lock")
+        with lock.open("a") as handle, patch.object(cloud.shutil, "which", return_value=str(script)):
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            token = cloud.shutdown_deadline.set(time.monotonic() + 1)
+            try:
+                with self.assertRaisesRegex(cloud.CloudError, "timed out"):
+                    cli("api", "test", payload={}, lock_fd=handle.fileno())
+            finally:
+                cloud.shutdown_deadline.reset(token)
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_orphaned_dispatch_cli_retains_worker_lock(self):
         root = self.store.path.parent
         script = root / "fake-gh"
@@ -1389,7 +1435,7 @@ import sys, subprocess
 from pathlib import Path
 from unittest.mock import patch
 from saarang import server
-run = subprocess.run
+run = subprocess.Popen
 def launch(command, **kwargs):
     if "fixture-gh" in command:
         index = command.index("fixture-gh")
@@ -1408,7 +1454,7 @@ def create(*args):
         instance.runner.power("on")
     return instance
 with patch.object(server, "create_server", create), patch("shutil.which", return_value="fixture-gh"), \
-        patch("subprocess.run", launch):
+        patch("subprocess.Popen", launch):
     server.serve(Path(sys.argv[1]), desktop=True, cloud_enabled=True)
 """
         journal = root / "desktop.sqlite"

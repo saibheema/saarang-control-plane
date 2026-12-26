@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,25 @@ class PartialListing(CloudError):
         self.unresolved = unresolved or []
 
 
+def locked_request(command, payload, env, lock_fd, timeout):
+    """The host bounds the entire process group. The supervisor covers host failure."""
+    supervisor = Path(__file__).with_name("locked_cli.py")
+    deadline = time.monotonic() + timeout
+    command = [sys.executable, "-I", str(supervisor), str(deadline), str(lock_fd), *command]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, env=env, pass_fds=(lock_fd,), start_new_session=True) as process:
+        try:
+            output, error = process.communicate(payload, timeout=max(0, deadline-time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        return subprocess.CompletedProcess(command, process.returncode, output, error)
+
+
 def gh(*args, payload=None, lock_fd=None):
     binary = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
     if not binary:
@@ -55,15 +75,13 @@ def gh(*args, payload=None, lock_fd=None):
     timeout = min(15, deadline-time.monotonic()) if deadline is not None else 15
     if timeout <= 0:
         raise CloudError("Shutdown deadline reached")
-    if lock_fd is not None:
-        # The supervisor shares the lock and enforces its own deadline after a host crash.
-        supervisor = Path(__file__).with_name("locked_cli.py")
-        command = [sys.executable, "-I", str(supervisor), str(max(0.01, timeout - 0.5)),
-                   str(lock_fd), *command]
+    body = json.dumps(payload) if payload is not None else ""
     try:
-        result = subprocess.run(command, input=json.dumps(payload) if payload is not None else "",
-                                text=True, capture_output=True, timeout=timeout, env=env,
-                                pass_fds=() if lock_fd is None else (lock_fd,))
+        if lock_fd is None:
+            result = subprocess.run(command, input=body, text=True, capture_output=True,
+                                    timeout=timeout, env=env)
+        else:
+            result = locked_request(command, body, env, lock_fd, timeout)
     except subprocess.TimeoutExpired as error:
         if "--slurp" in args and error.stdout:
             raise IncompletePages(error.stdout) from error
@@ -127,6 +145,8 @@ def preserve_observation(store, record, raw):
     if (not isinstance(title, str) or not title.strip() or title == "Saarang " + record["request"]
             or raw["id"] in store.duplicate_ids(record["request"])):
         store.record_unresolved(record["request"], raw)
+    elif raw["id"] == store.cloud_candidate(record["request"]):
+        store.record_observations(record["request"], [raw], associate=False)
     verified = observed_identity(record, raw)
     store.observe_matches(record["request"], [verified])
 
@@ -214,6 +234,7 @@ def matching_runs(record, absence_check=False, store=None):
     excluded = store.excluded_ids(record["request"]) if store else set()
     if store:
         known = set(store.duplicate_ids(record["request"])) | {record["run"]}
+        candidate = store.cloud_candidate(record["request"])
         observations = []
         for entry in entries:
             if not isinstance(entry, dict) or type(entry.get("id")) is not int or not 1 <= entry["id"] < 2**63:
@@ -222,6 +243,8 @@ def matching_runs(record, absence_check=False, store=None):
             if entry["id"] not in excluded and (entry["id"] in known or not isinstance(title, str)
                                                 or not title.strip() or title == "Saarang " + record["request"]):
                 observations.append(entry)
+            elif entry["id"] == candidate:
+                store.record_observations(record["request"], [entry], associate=False)
         store.record_observations(record["request"], observations)
     matches = []
     unresolved = []
@@ -492,10 +515,12 @@ def cancel(record, store=None):
 
 
 def cancel_verified_legacy_runs(record, store):
-    for run_id in store.duplicate_ids(record["request"]):
-        ref = store.observed_ref(run_id)
-        if not ref:
-            continue
+    ids = set(store.duplicate_ids(record["request"]))
+    candidate = store.cloud_candidate(record["request"])
+    if candidate:
+        ids.add(candidate)
+    for run_id in sorted(ids):
+        ref = store.observed_ref(run_id) or "legacy"
         try:
             run = find_run({**record, "run": run_id, "ref": ref}, store=store)
             store.observe_matches(record["request"], [run])

@@ -395,7 +395,7 @@ class Store:
     def record_unresolved(self, request, run):
         self.record_observations(request, [run])
 
-    def record_observations(self, request, entries):
+    def record_observations(self, request, entries, associate=True):
         """Journal a complete listing before handling any individual run."""
         if not entries:
             return
@@ -403,7 +403,8 @@ class Store:
             for run in entries:
                 identifier = cloud.check_run_id(run["id"])
                 attempt = run.get("run_attempt")
-                db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
+                if associate:
+                    db.execute("INSERT OR IGNORE INTO duplicate_runs VALUES (?,?)", (request, identifier))
                 if type(attempt) is int and 1 <= attempt < 2**63:
                     db.execute("""INSERT INTO unresolved_attempts VALUES (?,?)
                                   ON CONFLICT(run) DO UPDATE SET attempt=max(attempt,excluded.attempt)""",
