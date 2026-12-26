@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -93,8 +94,10 @@ def parse_ticket(node, team):
         if not isinstance(node[key], str) or not node[key].strip():
             raise IntakeError("Missing Linear issue fields")
     url = urlsplit(node["url"])
-    if url.scheme != "https" or url.netloc != "linear.app":
+    if url.scheme != "https" or url.netloc != "linear.app" or "/issue/" not in url.path:
         raise IntakeError("Unexpected Linear issue URL")
+    if datetime.fromisoformat(node["updatedAt"].replace("Z", "+00:00")).tzinfo is None:
+        raise IntakeError("Invalid Linear timestamp")
     description = node["description"]
     if description is not None and not isinstance(description, str):
         raise IntakeError("Invalid Linear description")
@@ -106,7 +109,7 @@ preview_lock = threading.Lock()
 
 
 def preview(team):
-    """Return a complete preview or fail without exposing partial results."""
+    """Read the current pages on demand. Linear pagination is not a point-in-time snapshot."""
     if not team or not team.strip():
         raise IntakeError("Specify a Linear team ID")
     if not preview_lock.acquire(blocking=False):
@@ -160,6 +163,8 @@ def read_issues(team):
                 raise IntakeError("Invalid Linear issue list")
             for node in issues["nodes"]:
                 ticket = parse_ticket(node, team)
+                if ticket and any(key in value for value in vars(ticket).values()):
+                    raise IntakeError("Linear returned sensitive credential data")
                 identifier = node["id"]
                 if not isinstance(identifier, str) or not identifier.strip():
                     raise IntakeError("Invalid Linear issue ID")

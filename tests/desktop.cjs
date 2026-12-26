@@ -15,7 +15,7 @@ from saarang import linear, server
 import sys
 issue = {"id": "alpha", "team": {"id": "test-team"}, "identifier": "TEST-1", "title": "Fix labels",
          "description": "<b>Untrusted text</b>", "url": "https://linear.app/test/issue/TEST-1",
-         "updatedAt": "2026-12-01", "archivedAt": None, "state": {"type": "unstarted"},
+         "updatedAt": "2026-12-01T12:00:00Z", "archivedAt": None, "state": {"type": "unstarted"},
          "labels": {"nodes": [{"name": "saarang"}]}}
 response = {"data": {"team": {"id": "test-team", "issues": {
     "nodes": [issue], "pageInfo": {"hasNextPage": False}}}}}
@@ -41,6 +41,7 @@ with patch.object(linear, "fetch", return_value=response), patch.object(linear, 
     await page.getByText("TEST-1 · Fix labels").click();
     await page.getByText("<b>Untrusted text</b>").waitFor();
     await page.getByText("Updated 2026-12-01").waitFor();
+    await page.getByText("https://linear.app/test/issue/TEST-1").waitFor();
     await click("Home");
     await click("Use sample task");
     await page.getByRole("button", {name: "Create job"}).evaluate(button => {

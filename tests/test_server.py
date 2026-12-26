@@ -61,7 +61,7 @@ class Desktop(unittest.TestCase):
 
     def test_linear_preview_is_private_and_does_not_enqueue(self):
         ticket = linear.Ticket("team", "id", "TEST-1", "Fix labels", "Description",
-                               "https://linear.app/test/issue/TEST-1", "2026-12-01")
+                               "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
         node = {"id": ticket.id, "identifier": ticket.identifier, "title": ticket.title,
                 "description": ticket.description, "url": ticket.url, "updatedAt": ticket.updated_at,
                 "team": {"id": "team"}, "archivedAt": None, "state": {"type": "unstarted"},
@@ -72,10 +72,12 @@ class Desktop(unittest.TestCase):
                 patch.object(linear, "run_preview", linear.read_issues), \
                 patch("subprocess.check_output", return_value="private-key"), \
                 patch("urllib.request.build_opener") as opener:
-            for headers in ({"Authorization": ""}, {"Origin": "https://other.example"}, {"Host": "other"}):
+            for headers in ({"Authorization": ""}, {"Authorization": "Bearer bad"},
+                            {"Origin": "https://other.example"}, {"Host": "other"}):
                 with self.assertRaises(HTTPError) as denied:
                     self.request("/linear/preview", {}, **headers)
                 self.assertEqual(denied.exception.code, 403)
+            opener.assert_not_called()
             opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
             result = self.request("/linear/preview", {"team": "other"})
             request = opener.return_value.open.call_args.args[0]

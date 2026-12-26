@@ -69,6 +69,14 @@ class Intake(unittest.TestCase):
                     linear.preview("team")
                 self.assertNotIn("private", str(failure.exception))
 
+    def test_response_cannot_echo_credentials(self):
+        for fields in ({"description": "test-key"}, {"url": "https://linear.app/"},
+                       {"updatedAt": "not-a-date"}):
+            with patch.object(linear, "fetch", return_value=page([issue(**fields)])):
+                with self.assertRaises(linear.IntakeError) as failure:
+                    linear.preview("team")
+                self.assertNotIn("test-key", str(failure.exception))
+
     def test_missing_or_invalid_key(self):
         for value in ("", "private\nheader", "x"*1025):
             self.keychain.return_value = value
