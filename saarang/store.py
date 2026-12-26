@@ -513,7 +513,9 @@ class Store:
 
     def recoverable_cloud(self, job):
         with self.transaction() as db:
-            record = db.execute("""SELECT d.*,i.revision,r.ref FROM dispatches d
+            record = db.execute("""SELECT d.*,i.revision,r.ref,
+                                   d.request IN (SELECT request FROM legacy_dispatches) AS historical
+                                   FROM dispatches d
                                    JOIN dispatch_refs r ON d.request=r.request
                                    LEFT JOIN dispatch_inputs i
                                    ON d.request=i.request WHERE d.job=?

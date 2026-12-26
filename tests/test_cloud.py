@@ -879,6 +879,17 @@ class HostedFixture(unittest.TestCase):
                 patch.object(cloud, "api", self.api):
             self.assertIsNone(cloud.cancel(record, self.store))
 
+    def test_newly_observed_candidate_prevents_completion(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 456)
+        self.run_info.update(display_title="Saarang abc")
+        other = dict(self.run_info, id=456, head_sha="a"*40, run_attempt=2)
+        with patch.object(cloud, "api", side_effect=[other, self.run_info]):
+            self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
+        self.assertIn(456, Store(self.store.path).duplicate_ids("abc"))
+
     def test_missing_candidate_is_not_terminal(self):
         token = self.store.claim(self.generation)
         self.store.reserve_cloud(token, "abc", self.head)
@@ -1131,6 +1142,27 @@ class HostedFixture(unittest.TestCase):
         self.assertIsNone(self.store.pending_cloud())
         with self.store.transaction() as db:
             self.assertEqual(db.execute("SELECT ref FROM dispatch_refs").fetchone()[0], "main")
+
+    def test_historical_evidence_detects_other_ref(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        with patch.object(cloud, "api", return_value=self.run_info):
+            cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
+        self.store.finish_cloud("abc", "success")
+        reopened = Store(self.store.path)
+        record = reopened.recoverable_cloud(reopened.snapshot()["jobs"][0])
+        other = dict(self.run_info, id=456, head_branch=cloud.REF, status="queued", conclusion=None)
+        pages = [json.dumps([{"total_count": 1, "workflow_runs": [item]}]) for item in (self.run_info, other)]
+        with patch.object(cloud, "gh", side_effect=pages), patch.object(cloud, "api", self.api), \
+                patch.object(cloud, "download", return_value={}):
+            with self.assertRaises(cloud.CloudError):
+                cloud.recover(record, lambda: True, reopened)
+        self.assertIsNotNone(reopened.pending_cloud())
+        self.assertIn(456, reopened.duplicate_ids("abc"))
 
     def test_recover_main_evidence_uses_persisted_ref(self):
         token = self.store.claim(self.generation)

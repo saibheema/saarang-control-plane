@@ -220,11 +220,12 @@ def matching_runs(record, absence_check=False, store=None):
                 incomplete = True
             ids.add(identifier)
             if not isinstance(entry.get("display_title"), str) or not entry["display_title"].strip():
+                if identifier in excluded:
+                    continue
                 incomplete = True
-                if identifier not in excluded:
-                    unresolved.append(identifier)
-                    if store:
-                        store.record_unresolved(record["request"], entry)
+                unresolved.append(identifier)
+                if store:
+                    store.record_unresolved(record["request"], entry)
                 continue
             if entry["display_title"] == "Saarang " + record["request"]:
                 try:
@@ -312,7 +313,7 @@ def recover(record, active=None, store=None):
                 raise CloudError("Additional candidate requires reconciliation")
     if store and record.get("ref") == "legacy":
         store.bind_legacy_ref(record["request"], run["head_branch"])
-        record = {**record, "ref": run["head_branch"]}
+        record = {**record, "ref": run["head_branch"], "historical": True}
     if run["status"] != "completed" or run["conclusion"] != "success" or run.get("run_attempt") != 1:
         raise CloudError("Previous run is no longer a successful first attempt")
     if active and not active():
@@ -475,6 +476,8 @@ def cancel(record, store=None):
                 results.append(run["conclusion"])
         except (CloudError, OSError, ValueError, KeyError, TypeError):
             pending = True
+    if store and set(store.duplicate_ids(record["request"])) - ids:
+        pending = True
     if pending:
         return None
     return results[0] if len(ids) == 1 else "duplicate runs terminated"
@@ -518,16 +521,20 @@ def confirm_completion(store, record, active):
         raise CloudError("Run is still active")
     if not active():
         raise CloudError("Claim revoked")
-    try:
-        matches = matching_runs({**record, "run": None}, store=store)
-    except PartialListing as error:
-        store.observe_matches(record["request"], error.matches, error.unresolved)
-        raise
+    matches = []
+    refs = ("main", REF) if record.get("historical") else (record.get("ref", REF),)
+    for ref in refs:
+        try:
+            batch = matching_runs({**record, "run": None, "ref": ref}, store=store)
+        except PartialListing as error:
+            store.observe_matches(record["request"], error.matches, error.unresolved)
+            raise
+        if not store.observe_matches(record["request"], batch):
+            raise CloudError("Workflow attempt regressed")
+        matches.extend(batch)
     if any(run["id"] != final["id"] for run in matches):
         store.record_duplicates(record["request"], [final, *matches])
         raise CloudError("Multiple matching runs require reconciliation")
-    for run in matches:
-        store.observe_attempt(run)
     if set(store.duplicate_ids(record["request"])) - {final["id"]}:
         raise CloudError("Previously observed duplicate requires reconciliation")
     if any(run["id"] == final["id"] and not same_status(run, final) for run in matches):
