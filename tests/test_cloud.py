@@ -443,6 +443,20 @@ class HostedFixture(unittest.TestCase):
             main()
         self.assertEqual(self.store.duplicate_ids("abc"), [])
         self.assertEqual(self.store.snapshot()["events"][0]["kind"], "unrelated workflow excluded")
+        self.assertEqual(Store(self.store.path).excluded_ids("abc"), {123})
+
+    def test_recovery_retains_malformed_attempt(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.link_cloud("abc", 123)
+        self.store.finish_cloud("abc", "success")
+        self.run_info.update(display_title="Saarang abc")
+        record = self.store.recoverable_cloud(self.store.snapshot()["jobs"][0])
+        with patch.object(cloud, "api", return_value=dict(self.run_info, run_attempt=2, conclusion="bad")):
+            with self.assertRaises(cloud.CloudError):
+                cloud.recover(record, store=self.store)
+        self.assertFalse(Store(self.store.path).observe_attempt(self.run_info))
 
     def test_prior_ref_survives_next_ref_failure(self):
         token = self.store.claim(self.generation)

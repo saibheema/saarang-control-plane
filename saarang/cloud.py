@@ -164,7 +164,7 @@ def partial_pages(output):
     return pages
 
 
-def matching_runs(record, absence_check=False):
+def matching_runs(record, absence_check=False, store=None):
     ref = record.get("ref", REF)
     if ref == "legacy" and not absence_check:
         raise CloudError("Unbound historical dispatch. Identify the run before recovery.")
@@ -189,6 +189,7 @@ def matching_runs(record, absence_check=False):
         type(page.get("total_count")) is not int or page["total_count"] != len(entries)
         for page in valid)
     ids = set()
+    excluded = store.excluded_ids(record["request"]) if store else set()
     matches = []
     unresolved = []
     for entry in entries:
@@ -201,7 +202,11 @@ def matching_runs(record, absence_check=False):
                 incomplete = True
                 continue
             if entry["display_title"] == "Saarang " + record["request"]:
-                matches.append(checked_run(record, entry))
+                try:
+                    matches.append(checked_run(record, entry))
+                except IdentityMismatch:
+                    if identifier not in excluded:
+                        raise
         except (CloudError, KeyError, TypeError):
             incomplete = True
             if (isinstance(entry, dict) and entry.get("display_title") == "Saarang " + record["request"]
@@ -221,9 +226,19 @@ def matching_runs(record, absence_check=False):
 
 def find_run(record, verify_head=True, absence_check=False, store=None):
     if record["run"]:
-        return checked_run(record, api(f"{RUNS}/{record['run']}"), verify_head)
+        raw = api(f"{RUNS}/{record['run']}")
+        try:
+            run = checked_run(record, raw, verify_head)
+        except CloudError:
+            if store and isinstance(raw, dict) and raw.get("status") == "completed":
+                verified = checked_run(record, {**raw, "status": "unknown", "conclusion": None})
+                store.observe_matches(record["request"], [verified])
+            raise
+        if store:
+            store.observe_matches(record["request"], [run])
+        return run
     try:
-        matches = matching_runs(record, absence_check)
+        matches = matching_runs(record, absence_check, store)
     except PartialListing as error:
         if store:
             store.observe_matches(record["request"], error.matches, error.unresolved)
@@ -240,13 +255,13 @@ def find_run(record, verify_head=True, absence_check=False, store=None):
 def resolve_legacy(store, record, run_id):
     if record["ref"] != "legacy" or record["run"]:
         raise CloudError("Expected an unbound historical dispatch")
-    run = find_run({**record, "run": check_run_id(run_id)})
+    run = find_run({**record, "run": check_run_id(run_id)}, store=store)
     if not store.observe_matches(record["request"], [run]):
         raise CloudError("Workflow attempt regressed")
     candidate = store.cloud_candidate(record["request"])
     if candidate and candidate != run_id:
         try:
-            observed = find_run({**record, "run": candidate})
+            observed = find_run({**record, "run": candidate}, store=store)
         except IdentityMismatch:
             pass
         else:
@@ -259,7 +274,7 @@ def recover(record, active=None, store=None):
         store.reopen_cloud(record["request"])
     if record["head"] != WORKER_SHA:
         raise CloudError("Evidence is from an obsolete worker commit")
-    run = find_run(record)
+    run = find_run(record, store=store)
     if store and not store.observe_attempt(run):
         raise CloudError("Workflow attempt regressed")
     if store and record.get("ref") == "legacy":
@@ -298,11 +313,12 @@ def cancel(record, store=None):
             cancel_verified_legacy_runs(record, store)
         raise CloudError("Use link-legacy to identify the historical run")
     candidate_error = False
+    identified = None
     if store and record.get("ref") == "legacy":
         candidate = store.cloud_candidate(record["request"])
         if candidate and not store.observed_ref(candidate):
             try:
-                verified = find_run({**record, "run": candidate})
+                verified = find_run({**record, "run": candidate}, store=store)
             except IdentityMismatch:
                 pass
             except (CloudError, OSError, ValueError, KeyError, TypeError):
@@ -311,7 +327,7 @@ def cancel(record, store=None):
                 store.observe_matches(record["request"], [verified])
     if record.get("ref") == "legacy" and record["run"] and store:
         try:
-            identified = find_run(record)
+            identified = find_run(record, store=store)
         except (CloudError, OSError, TypeError, KeyError, ValueError):
             # The primary identity is unresolved. Continue cancelling independently verified runs.
             for other in set(store.duplicate_ids(record["request"])) | {record["run"]}:
@@ -347,7 +363,7 @@ def cancel(record, store=None):
     matches = []
     for ref in sorted(refs):
         try:
-            batch = matching_runs({**record, "ref": ref, "run": None})
+            batch = matching_runs({**record, "ref": ref, "run": None}, store=store)
         except PartialListing as error:
             if store:
                 store.observe_matches(record["request"], error.matches, error.unresolved)
@@ -364,6 +380,9 @@ def cancel(record, store=None):
         if store and batch and not store.observe_matches(record["request"], batch):
             pending = True
         matches.extend(batch)
+    if identified and not any(item["id"] == identified["id"] and same_status(item, identified)
+                              for item in matches):
+        pending = True
     listed = {}
     discovered = {item["id"] for item in matches} | known
     if candidate:
@@ -380,7 +399,7 @@ def cancel(record, store=None):
     ids = known | listed.keys()
     if candidate and candidate not in ids:
         try:
-            observed = find_run({**record, "run": candidate})
+            observed = find_run({**record, "run": candidate}, store=store)
         except IdentityMismatch:
             pass
         except (CloudError, OSError, KeyError, TypeError, ValueError):
@@ -439,7 +458,7 @@ def cancel_verified_legacy_runs(record, store):
         if not ref:
             continue
         try:
-            run = find_run({**record, "run": run_id, "ref": ref})
+            run = find_run({**record, "run": run_id, "ref": ref}, store=store)
             store.observe_matches(record["request"], [run])
             if run["status"] != "completed":
                 request_cancellation(run_id, store)
@@ -464,7 +483,7 @@ def request_cancellation(run_id, store):
 def confirm_completion(store, record, active):
     if not active():
         raise CloudError("Claim revoked")
-    final = find_run(record)
+    final = find_run(record, store=store)
     if not store.observe_attempt(final):
         raise CloudError("Workflow attempt regressed")
     if final["status"] != "completed":
@@ -472,7 +491,7 @@ def confirm_completion(store, record, active):
     if not active():
         raise CloudError("Claim revoked")
     try:
-        matches = matching_runs({**record, "run": None})
+        matches = matching_runs({**record, "run": None}, store=store)
     except PartialListing as error:
         store.observe_matches(record["request"], error.matches, error.unresolved)
         raise
@@ -511,7 +530,7 @@ def dispatch(store, token, active, lock_fd):
         store.record_candidate(request_id, record["run"])
         if not active():
             raise CloudError("Claim revoked")
-        initial = find_run(record)
+        initial = find_run(record, store=store)
         store.observe_matches(record["request"], [initial])
         store.link_cloud(request_id, record["run"])
     deadline = time.monotonic() + 300

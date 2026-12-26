@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS dispatch_candidates (
 CREATE TABLE IF NOT EXISTS observed_attempts (
     run INTEGER PRIMARY KEY, attempt INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS excluded_runs (
+    request TEXT REFERENCES dispatches(request), run INTEGER NOT NULL, PRIMARY KEY(request,run)
+);
 CREATE TABLE IF NOT EXISTS observed_refs (
     run INTEGER PRIMARY KEY, ref TEXT NOT NULL
 );
@@ -460,6 +463,11 @@ class Store:
             return [row["run"] for row in db.execute(
                 "SELECT run FROM duplicate_runs WHERE request=?", (request,))]
 
+    def excluded_ids(self, request):
+        with self.transaction() as db:
+            return {row["run"] for row in db.execute(
+                "SELECT run FROM excluded_runs WHERE request=?", (request,))}
+
     def retire_unverified(self, request, run_id):
         with self.transaction() as db:
             job = db.execute("""SELECT job FROM dispatches WHERE request=? AND conclusion IS NULL
@@ -470,6 +478,7 @@ class Store:
                                  (request, run_id)).rowcount
             if not removed:
                 raise Conflict("Unverified ID was not recorded")
+            db.execute("INSERT OR IGNORE INTO excluded_runs VALUES (?,?)", (request, run_id))
             event(db, job["job"], "unrelated workflow excluded", {"request": request, "run": run_id})
 
     def pending_cloud(self):
