@@ -715,6 +715,7 @@ class Store:
     def act(self, job_id, action, expected, task=None):
         if action == "approve":
             with self.transaction() as db:
+                self._machine(db)
                 row = find(db, job_id)
                 if approval(row) != expected:
                     raise Conflict("Job changed. Refresh before acting.")
