@@ -121,6 +121,23 @@ class Draft(unittest.TestCase):
             self.run_draft()
         self.assertFalse(self.writes)
 
+    def test_off_cancels_queued_approval_before_worker_claim(self):
+        approval = self.store.snapshot()["jobs"][0]["approval"]
+        self.store.act(self.job, "publish", approval)
+        self.store.power("off")
+        reopened = Store(self.path)
+        self.assertIsNone(reopened.claim(reopened.power("on"), "repository"))
+        self.assertEqual(reopened.snapshot()["jobs"][0]["state"], "publication_pending")
+        self.assertFalse(self.writes)
+
+    def test_off_on_invalidates_previous_approval(self):
+        approval = self.store.snapshot()["jobs"][0]["approval"]
+        self.store.power("off")
+        self.store.power("on")
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "publish", approval)
+        self.assertFalse(self.writes)
+
     def test_off_during_approval_fences_late_confirmation(self):
         def stop(*args):
             self.store.power("off")

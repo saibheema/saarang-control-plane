@@ -136,6 +136,9 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
                 raise PublicationError("Unconfirmed branch head")
         if request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]:
             raise PublicationError("Base branch changed before draft creation")
+        refs = request(f"{base}/git/matching-refs/heads/{branch}")
+        if not any(item["ref"] == f"refs/heads/{branch}" and item["object"]["sha"] == head for item in refs):
+            raise PublicationError("The approved branch head changed before draft creation")
         checkpoint(head, True)
         pull = request(f"{base}/pulls", {"title": f"{ticket.identifier} {ticket.title}", "draft": True,
                                          "head": branch, "base": plan["branch"],

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import subprocess
 import sys
 import threading
@@ -29,12 +30,13 @@ class RepositoryWorkflow(unittest.TestCase):
         self.job = self.store.import_linear(self.ticket, self.repository)
         self.sha = "a"*40
         self.source = b"def normalize(label):\n    return label\n"
+        blob_id = hashlib.sha1(f"blob {len(self.source)}\0".encode() + self.source).hexdigest()
         self.responses = [{"full_name": self.repository, "default_branch": "main", "archived": False},
                           {"sha": self.sha, "commit": {"tree": {"sha": "b"*40}}},
                           {"truncated": False, "tree": [{"path": "labels.py", "type": "blob",
-                                                         "mode": "100644", "sha": "c"*40}]},
+                                                         "mode": "100644", "sha": blob_id}]},
                           {"type": "file", "path": "labels.py", "encoding": "base64",
-                           "sha": "c"*40,
+                           "sha": blob_id,
                            "size": len(self.source), "content": base64.b64encode(self.source).decode()}]
         self.plan = {"change": "Trim and case-fold labels", "checks": ["Mixed case", "Leading spaces"],
                      "files": ["labels.py"]}
@@ -164,6 +166,24 @@ class RepositoryWorkflow(unittest.TestCase):
         self.assertTrue(workers[0].startswith("saarang-"))
         with self.assertRaises(Conflict):
             self.store.power("on")
+
+    def test_unconfirmed_docker_exit_retains_durable_worker(self):
+        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64}
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                patch.object(project, "cleanup", side_effect=project.PlanningError("Docker unavailable")):
+            with self.assertRaisesRegex(project.PlanningError, "unavailable"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0, self.store.track_worker)
+        self.assertEqual(len(Store(self.store.path).pending_workers()), 1)
+
+    def test_duplicate_check_names_do_not_pass(self):
+        plan = {"test_command": "python3 -m unittest", "image": "sha256:" + "a"*64,
+                "expected_checks": ["labels"]}
+        result = subprocess.CompletedProcess([], 0, 'SAARANG_CHECKS {"labels":false,"labels":true}', "")
+        with patch.object(project.shutil, "which", return_value="docker"), \
+                patch.object(project, "run", return_value=result):
+            with self.assertRaisesRegex(project.PlanningError, "duplicate"):
+                project.verify({"labels.py": "test"}, plan, lambda: True, 0)
 
     def test_reject_symlink_target_before_reading_contents(self):
         self.responses[2]["tree"][0]["mode"] = "120000"

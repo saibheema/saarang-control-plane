@@ -299,11 +299,18 @@ class Store:
 
     def _stop(self, db, reason):
         db.execute("UPDATE machine SET mode='off',generation=generation+1,expires=0")
+        for row in db.execute("""SELECT id,state FROM jobs WHERE ticket LIKE 'linear:%'
+                                 AND state IN ('approved','publish_pending') AND claim IS NULL"""):
+            state = "design" if row["state"] == "approved" else "publication_pending"
+            db.execute("UPDATE jobs SET state=?,nonce=? WHERE id=?", (state, uuid.uuid4().hex, row["id"]))
+            event(db, row["id"], state, {"error": "Runner stopped. Review before continuing."})
         for row in db.execute("SELECT id,state FROM jobs WHERE claim IS NOT NULL"):
             if row["state"] == "queued":
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 continue
-            previous = {"planning": "queued", "publishing": "publish_pending"}.get(row["state"], "approved")
+            previous = {"planning": "queued", "publishing": "publication_pending"}.get(row["state"], "approved")
+            if row["state"] == "publishing":
+                event(db, row["id"], "publication_pending", {"error": "Check GitHub before continuing."})
             db.execute("""UPDATE jobs SET state='interrupted',previous=?,claim=NULL,nonce=?
                           WHERE id=?""", (previous, uuid.uuid4().hex, row["id"]))
             event(db, row["id"], "interrupted", reason)
