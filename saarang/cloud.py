@@ -139,6 +139,21 @@ def partial_pages(output):
         try:
             page, end = decoder.raw_decode(raw)
         except ValueError:
+            array = re.search(r'"workflow_runs"\s*:\s*\[', raw)
+            if array:
+                entries = []
+                items = raw[array.end():].lstrip()
+                while items:
+                    try:
+                        entry, end = decoder.raw_decode(items)
+                    except ValueError:
+                        break
+                    entries.append(entry)
+                    items = items[end:].lstrip()
+                    if not items.startswith(","):
+                        break
+                    items = items[1:].lstrip()
+                pages.append({"workflow_runs": entries})
             break
         pages.append(page)
         raw = raw[end:].lstrip()
@@ -214,6 +229,14 @@ def resolve_legacy(store, record, run_id):
     if record["ref"] != "legacy" or record["run"]:
         raise CloudError("Expected an unbound historical dispatch")
     run = find_run({**record, "run": check_run_id(run_id)})
+    candidate = store.cloud_candidate(record["request"])
+    if candidate and candidate != run_id:
+        try:
+            observed = find_run({**record, "run": candidate})
+        except IdentityMismatch:
+            pass
+        else:
+            store.observe_matches(record["request"], [observed])
     store.bind_legacy_run(record["request"], run)
 
 

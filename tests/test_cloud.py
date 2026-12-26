@@ -1166,3 +1166,25 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
                 patch.object(cloud, "api", side_effect=[other, self.run_info, self.run_info, {}]) as api:
             self.assertIsNone(cloud.cancel(self.store.pending_cloud(), self.store))
             self.assertTrue(api.call_args.args[0].endswith("/456/cancel"))
+
+    def test_link_legacy_preserves_candidate_on_other_ref(self):
+        token = self.store.claim(self.generation)
+        self.store.reserve_cloud(token, "abc", self.head)
+        self.store.mark_sent(token, "abc")
+        self.store.record_candidate("abc", 456)
+        with self.store.transaction() as db:
+            db.execute("UPDATE dispatch_refs SET ref='legacy'")
+        self.run_info.update(display_title="Saarang abc", head_branch="main")
+        other = dict(self.run_info, id=456, head_branch=cloud.REF, status="queued", conclusion=None)
+        with patch.object(cloud, "api", side_effect=[self.run_info, other]):
+            cloud.resolve_legacy(self.store, self.store.pending_cloud(), 123)
+        self.assertEqual(self.store.observed_ref(456), cloud.REF)
+        self.assertIn(456, Store(self.store.path).duplicate_ids("abc"))
+
+    def test_truncated_page_retains_complete_run(self):
+        self.run_info.update(display_title="Saarang abc", status="queued", conclusion=None)
+        raw = '[{"workflow_runs":[' + json.dumps(self.run_info) + ',{"id":'
+        with patch.object(cloud, "gh", return_value=raw):
+            with self.assertRaises(cloud.PartialListing) as failure:
+                cloud.matching_runs({"request": "abc", "run": None, "head": self.head})
+        self.assertEqual(failure.exception.matches, [self.run_info])

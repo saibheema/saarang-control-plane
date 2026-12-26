@@ -425,6 +425,9 @@ class Store:
                                  (run, record["request"], record["run"])).rowcount
             if not changed:
                 raise Conflict("Dispatch changed before repair")
+            if not db.execute("SELECT 1 FROM observed_attempts WHERE run=?", (record["run"],)).fetchone():
+                db.execute("DELETE FROM duplicate_runs WHERE request=? AND run=?",
+                           (record["request"], record["run"]))
             event(db, record["job"], "cloud link corrected", {"previous": record["run"], "run": run})
 
     def reopen_cloud(self, request):
