@@ -131,6 +131,7 @@ class HostedFixture(unittest.TestCase):
             self.artifact(*args)
         with patch("saarang.store.lease_time", side_effect=lambda: now[0]), \
                 patch.object(cloud, "api", lookup), patch.object(cloud, "gh", evidence):
+            self.store.heartbeat(self.generation)
             fixture.advance(self.store, self.generation)
         self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
 
@@ -277,6 +278,7 @@ class HostedFixture(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute("DROP TABLE sent_dispatches")
             db.execute("DROP TABLE dispatch_inputs")
+            db.execute("DROP TABLE dispatch_refs")
             db.execute("PRAGMA user_version=0")
         for _ in range(2):
             reopened = Store(self.store.path, cloud_enabled=True)
@@ -284,6 +286,15 @@ class HostedFixture(unittest.TestCase):
         reopened.finish_cloud("old", "success")
         with self.assertRaises(Conflict):
             reopened.recoverable_cloud(reopened.snapshot()["jobs"][0])
+        reopened.power("off")
+        job = reopened.snapshot()["jobs"][0]
+        reopened.act(job["id"], "resume", job["approval"])
+        generation = reopened.power("on")
+        fixture.advance(reopened, generation)
+        failed = reopened.snapshot()["jobs"][0]
+        self.assertEqual(failed["state"], "failed")
+        reopened.act(failed["id"], "fresh", failed["approval"])
+        self.assertIsNone(reopened.recoverable_cloud(reopened.snapshot()["jobs"][0]))
 
     def test_invalid_dispatch_id_retains_correlation_recovery(self):
         for identifier in (2**63, "invalid", True, -1):
@@ -476,3 +487,37 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
                 time.sleep(0.01)
             self.assertTrue(runner.owner.closed)
         self.assertIsNotNone(self.store.pending_cloud())
+
+    def test_restart_after_shutdown_during_dispatch(self):
+        submitted, release = threading.Event(), threading.Event()
+        calls = []
+        def delay(path, payload=None, lock_fd=None):
+            result = self.api(path, payload, lock_fd)
+            if payload:
+                calls.append(path)
+                submitted.set()
+                release.wait(3)
+            return result
+        with patch.object(cloud, "api", delay):
+            runner = Runner(self.store.path, cloud_enabled=True)
+            runner.shutdown_timeout = 0.2
+            runner.power("on")
+            self.assertTrue(submitted.wait(2))
+            try:
+                with self.assertRaises(RuntimeError):
+                    runner.close()
+                self.assertFalse(runner.owner.closed)
+                self.assertIsNotNone(self.store.pending_cloud())
+            finally:
+                release.set()
+                runner.thread.join(3)
+            deadline = time.monotonic() + 2
+            while not runner.owner.closed and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(runner.owner.closed)
+            recovered = Runner(self.store.path, cloud_enabled=True)
+            recovered.close()
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(self.store.pending_cloud())
+        self.assertEqual(self.store.snapshot()["mode"], "off")
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "interrupted")

@@ -474,11 +474,15 @@ class Store:
             elif action == "reject" and state in ("design", "review"):
                 target = "rejected"
             elif action == "fresh" and state == "failed":
-                prior = db.execute("""SELECT d.conclusion,i.revision FROM dispatches d
-                                      JOIN dispatch_inputs i ON i.request=d.request
+                prior = db.execute("""SELECT d.request,d.conclusion,i.revision FROM dispatches d
+                                      LEFT JOIN dispatch_inputs i ON i.request=d.request
                                       WHERE d.job=? ORDER BY d.rowid DESC LIMIT 1""", (job_id,)).fetchone()
-                if not prior or prior["conclusion"] != "success" or prior["revision"] != row["revision"]:
+                if not prior or prior["conclusion"] != "success" or prior["revision"] not in (None, row["revision"]):
                     raise Conflict("No completed run to replace")
+                if prior["revision"] is None:
+                    # Zero is reserved for explicitly abandoned evidence of unknown revision.
+                    db.execute("INSERT INTO dispatch_inputs VALUES (?,0)", (prior["request"],))
+                    event(db, job_id, "legacy evidence abandoned", {"request": prior["request"]})
                 if row["revision"] == 2**63-1:
                     raise Conflict("Revision limit reached")
                 target = "queued"

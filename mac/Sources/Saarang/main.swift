@@ -55,10 +55,17 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
         }
         runner.standardOutput = output
         runner.standardInput = Pipe()
-        runner.terminationHandler = { [weak self] _ in
+        runner.terminationHandler = { [weak self] process in
+            let code = process.terminationStatus
             DispatchQueue.main.async {
                 guard let self else { return }
                 if self.quitting {
+                    if code != 0 {
+                        let alert = NSAlert()
+                        alert.messageText = "Shutdown unconfirmed"
+                        alert.informativeText = "Check GitHub Actions for outstanding work. Reopen Saarang in cloud mode to reconcile the saved dispatch."
+                        alert.runModal()
+                    }
                     NSApp.reply(toApplicationShouldTerminate: true)
                 } else {
                     self.fail("The local runner stopped.")
