@@ -144,6 +144,36 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaises(project.PlanningError):
                 project.plan(self.ticket, self.repository, lambda: True, 0)
 
+    def test_direct_story_uses_repository_pipeline_and_requires_verified_approval(self):
+        story_id = "11111111-1111-4111-8111-111111111111"
+        self.store = Store(self.store.path.with_name("story.sqlite"))
+        with patch.dict("os.environ", SAARANG_TEST_IMAGE="sha256:" + "f"*64):
+            job = self.store.file_story(story_id, self.repository, "Trim labels", "Trim whitespace")
+            self.assertEqual(self.store.file_story(story_id, self.repository, "Trim labels", "Trim whitespace"), job)
+            with self.assertRaises(Conflict):
+                self.store.file_story(story_id, self.repository, "Different", "Trim whitespace")
+            generation = self.store.power("on")
+            def current():
+                return self.store.snapshot()["jobs"][0]
+            def advance():
+                self.assertTrue(self.store.run_claim(self.store.claim(generation, "repository")))
+            observations = [{"exit": code, "checks": {"labels": code == 0}, "case_digest": self.case_digest}
+                            for code in (1, 0)]
+            models = [(self.plan, {}), ({"labels.py": fixture.AFTER}, {}), ({"passed": True, "reason": "Verified"}, {})]
+            with patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                    patch.object(project, "model", side_effect=models), \
+                    patch.object(project, "verify", side_effect=observations), \
+                    patch.object(linear, "read_current") as tracker:
+                advance()
+                self.assertEqual(current()["state"], "design")
+                self.store.act(job, "approve", current()["approval"])
+                advance()
+                self.assertEqual(current()["state"], "review")
+                self.store.act(job, "accept_story", current()["approval"])
+                self.assertEqual(current()["state"], "complete")
+                self.assertIsNone(current()["pr"])
+                tracker.assert_not_called()
+
     def test_build_requires_red_baseline_green_candidate_and_independent_approval(self):
         image = "sha256:" + "f"*64
         plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",

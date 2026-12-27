@@ -28,9 +28,12 @@ def bot_login():
 
 def app_jwt():
     try:
-        token = subprocess.check_output(
-            ["/usr/bin/security", "find-generic-password", "-s", "Saarang GitHub App", "-a", "jwt", "-w"],
-            text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+        if os.environ.get("SAARANG_GITHUB_JWT_FILE"):
+            token = Path(os.environ["SAARANG_GITHUB_JWT_FILE"]).read_text().strip()
+        else:
+            token = subprocess.check_output(
+                ["/usr/bin/security", "find-generic-password", "-s", "Saarang GitHub App", "-a", "jwt", "-w"],
+                text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
     except (OSError, subprocess.SubprocessError) as error:
         raise PublicationError("Provide a short-lived GitHub App JWT in Keychain") from error
     if not token or not token.isascii() or not token.isprintable():

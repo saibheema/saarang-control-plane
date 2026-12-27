@@ -33,9 +33,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def exchange(item):
     origin = endpoint()
-    token = subprocess.check_output(
-        ["/usr/bin/security", "find-generic-password", "-s", "Saarang Intake", "-a", "device", "-w"],
-        timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
+    path = os.environ.get("SAARANG_INTAKE_TOKEN_FILE")
+    if path:
+        token = Path(path).read_text().strip()
+    else:
+        token = subprocess.check_output(
+            ["/usr/bin/security", "find-generic-password", "-s", "Saarang Intake", "-a", "device", "-w"],
+            timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
     if not re.fullmatch(r"[a-zA-Z0-9_-]{32,128}", token):
         raise ValueError("Invalid device token")
     ack = item and "receipt" in item

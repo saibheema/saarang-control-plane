@@ -1,6 +1,6 @@
 # Saarang Control Plane
 
-Saarang is a work in progress for managing ticket-driven development from a Mac. The [build plan](BUILD-PLAN.md) describes the target architecture and the release gates.
+Saarang is a software factory for ticket-driven development. The GKE control plane serves its UI, owns the queue and runs the agents. The [build plan](BUILD-PLAN.md) describes the target architecture and the release gates.
 
 ## Offline demo
 
@@ -13,24 +13,24 @@ python3 -m unittest discover -s tests -v
 
 The demo creates a temporary SQLite database, files a synthetic ticket, simulates both approvals, runs a failing baseline and a passing candidate in separate Python processes, and records a simulated draft PR. The JSON output includes the diff, acceptance evidence and ordered history. Only the built-in label fixture runs. The demo never submits a real PR.
 
-## Mac app
+## Local client and GKE factory
 
-From the repository root, use macOS 13 or newer with the Xcode command line tools and Python 3.9+. Build the local app and open it.
+Use the [GKE deployment guide](infra/gke/README.md) to run the factory. The client needs macOS 13 or newer and the Xcode command line tools. Build it from the repository root.
 
 ```sh
 sh mac/build.sh
 open mac/.build/Saarang.app
 ```
 
-The app starts Off. Choose **Use sample task**, **Create job**, then **On**. Approve the plan, inspect the diff and evidence, and create a demo draft. Use **Off** to stop processing. The app keeps the local queue in `~/.saarang/demo.sqlite`. The build is signed for local use.
+Enter the factory origin and its access token. The app renders the UI served by the factory. Closing the client leaves the factory running in its current mode. Use **Off** to stop processing. A new factory starts Off. Choose **Use sample task**, **Create job**, then **On** to exercise the demo. Approve the plan, inspect the diff and evidence, and create a demo draft.
 
-The desktop uses a private loopback API and a per-launch session. For browser development, use `python3 -m saarang serve` and open the printed local URL. Treat the URL as a credential. To run the UI test, install Playwright in a separate development environment and make its Node package available to `tests/desktop.cjs`.
+For offline browser development, use `python3 -m saarang serve` and open the printed local URL. Treat the URL as a credential. To run the UI test, install Playwright in a separate development environment and make its Node package available to `tests/desktop.cjs`.
 
-Open **Repositories** to enter a GitHub repository and use **Check GitHub access**. This read-only check uses GitHub CLI and shows the default branch. The Mac app can save the repository, team UUID, test configuration and GitHub Actions preference in the local journal. Save while Off, then quit and reopen Saarang. Explicit launch variables and the `--cloud` flag take precedence. Keep keys in Keychain and use GitHub CLI for authentication.
+Open **Repositories** to enter a GitHub repository and use **Check GitHub access**. This read-only check uses GitHub CLI and shows the default branch. For GKE, configure the repository, team UUID and test settings on the deployment. The offline development server also supports a local journal, Keychain and GitHub CLI.
 
 ## Linear preview
 
-Set `LINEAR_TEAM_ID` to the team UUID. In macOS Keychain Access, create a password item named `Saarang Linear` with account `api` and a read-only Linear API key as the password. Run `mac/.build/Saarang.app/Contents/MacOS/Saarang` from that environment or use `python3 -m saarang serve`. Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. The backend reads the key from Keychain on demand.
+Set `LINEAR_TEAM_ID` to the team UUID. In macOS Keychain Access, create a password item named `Saarang Linear` with account `api` and a read-only Linear API key as the password. Use `python3 -m saarang serve` for the offline development server. For the GKE factory, set the credential file paths on the deployment as described in the [GKE guide](infra/gke/README.md). Choose **Linear** and **Preview issues** to read unstarted issues with the `saarang` label. The preview runs on demand even with the runner Off. It keeps issue text in memory and creates no jobs. The backend reads the configured key on demand.
 
 For import, set `SAARANG_REPOSITORY` to the GitHub owner and repository, such as `owner/project`, in the same launch environment. Expand a previewed issue and click **Import issue**. The backend re-reads the issue, checks eligibility and compares the displayed revision before saving it. Reimporting the same version reuses the job. A newer version invalidates approvals. An imported issue can be queued while Off. Change the issue in Linear to revise its requirements. Real issue text is stored in the local SQLite journal. Preview, import and recovery use the read-only key.
 
@@ -40,13 +40,13 @@ If a creation was authorized and the issue is missing, first check the UUID in L
 
 ## Cloud inbox
 
-The optional [Linear inbox service](control-plane/README.md) accepts signed notifications while the Mac is closed. It stores issue IDs in PostgreSQL. With the service configured, **Sync inbox** rechecks eligible issues in Linear and queues them locally, including while Off. Turning On also starts periodic sync. The service has been tested locally using Docker and PostgreSQL with simulated Linear data.
+The optional [Linear inbox service](control-plane/README.md) accepts signed notifications while the client is closed. It stores issue IDs in PostgreSQL. With the service configured, **Sync inbox** rechecks eligible issues in Linear and queues them locally, including while Off. Turning On also starts periodic sync. The service has been tested locally using Docker and PostgreSQL with simulated Linear data.
 
 ## Repository planning
 
 For the first planning pilot, sign in to GitHub CLI and Codex CLI. Set `SAARANG_PLAN_FILES` to a comma-separated list of up to five repository-relative text paths, and `SAARANG_TEST_COMMAND` to the intended verification command. Turning On rechecks the issue, reads those files at one GitHub commit, and sends the selected text and issue requirements to Codex for a plan. The job shows the pinned commit, scope, acceptance checks and test command. Review the proposal before approving. The planner records token usage and has a 90-second deadline.
 
-For builds, start Docker Desktop and set `SAARANG_TEST_IMAGE` to a local image ID in `sha256:…` form before planning. The image must already contain the required tools. The test command runs directly without a shell. Include all required project files in the configured scope. The runner mounts only that scope read-only in a fresh network-disabled container for each test. The model may change only approved files. An independent reviewer must accept the diff before it appears in the review inbox.
+For GKE builds, use the pinned Kubernetes worker image in the [deployment guide](infra/gke/README.md). For offline builds, start Docker Desktop and set `SAARANG_TEST_IMAGE` to a local image ID in `sha256:…` form before planning. The image must already contain the required tools. The test command runs directly without a shell. Include all required project files in the configured scope. The runner mounts only that scope read-only in a fresh network-disabled container for each test. The model may change only approved files. An independent reviewer must accept the diff before it appears in the review inbox.
 
 Set `SAARANG_TEST_FILES` to the comma-separated paths of immutable helpers within the selected scope. Set `SAARANG_CASES_FILE` to an absolute path outside the checkout containing a JSON object with 1–20 named inputs and expected outputs. For example, `{"normalization":{"input":"  QA  ","expected":"qa"}}`. The optional `SAARANG_EXPECTED_CHECKS` list must match the case names. Each test command receives one JSON input on stdin, writes exactly one JSON result on stdout and exits zero. The host compares the result to the expected value. Expected values stay outside the worker and model prompts. The recorded baseline must have at least one mismatch and the candidate must match every case. A crash, malformed response or changed case file blocks verification. Saarang records the case digest, protected files, Docker image and test command. Replan older repository jobs to use this format.
 

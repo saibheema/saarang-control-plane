@@ -107,7 +107,8 @@ def settings(values=None):
             not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or
             any(part in ("", ".", "..") for part in name.split("/")) for name in paths):
         raise PlanningError("Check the configured project files and test command")
-    image = env.get("SAARANG_TEST_IMAGE", "").strip()
+    cluster_image = env.get("SAARANG_KUBE_IMAGE", "").strip()
+    image = cluster_image or env.get("SAARANG_TEST_IMAGE", "").strip()
     if len(set(name.casefold() for name in paths)) != len(paths) or not all(name.isascii() for name in paths):
         raise PlanningError("Project paths must be distinct on case-insensitive disks")
     prefixes = {}
@@ -116,13 +117,13 @@ def settings(values=None):
             name = str(prefix)
             if prefixes.setdefault(name.casefold(), name) != name:
                 raise PlanningError("Project directory casing is inconsistent")
-    if image and not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+    if not cluster_image and image and not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
         raise PlanningError("Use a pinned Docker image ID for verification")
     protected = [name for name in paths if any(
         item.lower() in ("test", "tests", "__tests__") or item.lower().startswith("test_")
         or ".test." in item.lower() or ".spec." in item.lower() for item in name.split("/"))]
     explicit = [name.strip() for name in env.get("SAARANG_TEST_FILES", "").split(",") if name.strip()]
-    explicit.extend(path for path in shlex.split(command) if path in paths)
+    explicit.extend(str(Path(path)) for path in shlex.split(command) if str(Path(path)) in paths)
     checks = [name.strip() for name in env.get("SAARANG_EXPECTED_CHECKS", "").split(",") if name.strip()]
     if len(set(checks)) != len(checks):
         raise PlanningError("Duplicate check names")
@@ -204,6 +205,8 @@ def github(path, active):
     environment = {key: os.environ[key] for key in ("HOME", "PATH", "GH_CONFIG_DIR", "GH_TOKEN")
                    if key in os.environ}
     environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+    if os.environ.get("SAARANG_GITHUB_READ_FILE"):
+        environment["GH_TOKEN"] = Path(os.environ["SAARANG_GITHUB_READ_FILE"]).read_text().strip()
     with tempfile.TemporaryDirectory() as directory:
         result = run([gh, "api", path], active, 15, cwd=directory, env=environment)
     if result.returncode:
@@ -264,6 +267,8 @@ def model(prompt, active, lock_fd):
                "--web-search", "disabled", "--json", "-"]
     environment = {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "TMPDIR", "CODEX_HOME")
                    if key in os.environ}
+    if os.environ.get("SAARANG_CODEX_KEY_FILE"):
+        environment["CODEX_API_KEY"] = Path(os.environ["SAARANG_CODEX_KEY_FILE"]).read_text().strip()
     with tempfile.TemporaryDirectory() as directory:
         result = run(command, active, 90, cwd=directory, env=environment, payload=prompt, lock_fd=lock_fd)
         if result.returncode:
@@ -290,7 +295,7 @@ def plan(ticket, repository, active, lock_fd):
     if not config:
         return {"question": "Set SAARANG_PLAN_FILES and SAARANG_TEST_COMMAND to enable planning."}
     if not ticket.description or not ticket.description.strip():
-        return {"question": "Add acceptance criteria in Linear and import the updated issue."}
+        return {"question": "Add acceptance criteria and submit the updated task."}
     try:
         branch, sha, sources = context(repository, config["files"], active)
         request = {"title": ticket.title, "requirements": ticket.description,
@@ -344,6 +349,17 @@ def verify(files, plan, active, lock_fd, track=None):
     examples = cases()
     if not examples or plan.get("case_digest") != case_digest(examples) or set(examples) != set(plan["expected_checks"]):
         raise PlanningError("Configure the approved host acceptance cases before building")
+    if os.environ.get("SAARANG_KUBE_IMAGE"):
+        from . import kube
+        if plan.get("image") != os.environ["SAARANG_KUBE_IMAGE"] or not track:
+            raise PlanningError("Check the approved Kubernetes worker image and journal")
+        checks = {}
+        for label, case in examples.items():
+            raw = kube.execute(files, plan["test_command"], case["input"], active, track)
+            checks[label] = same_value(observation(raw), observation(json.dumps(case["expected"])))
+        if case_digest(cases()) != plan["case_digest"]:
+            raise PlanningError("Acceptance cases changed during verification")
+        return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
     docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
     if not docker:
         raise PlanningError("Install Docker to verify a repository candidate")
@@ -467,6 +483,10 @@ def owned_worker(docker, name, target):
 
 
 def cleanup(name, target, track=None, confirm_absent=False):
+    if target and target.get("kind") == "kubernetes":
+        from . import kube
+        kube.cleanup(name, target, confirm_absent)
+        return
     docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
     if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
         raise PlanningError("Cannot confirm Docker worker termination")

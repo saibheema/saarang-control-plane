@@ -1,0 +1,47 @@
+# Saarang on GKE
+
+The factory serves the same UI to browsers and the local app. Its service owns the queue, power state, agent calls and approvals. The client only needs the service URL and an access token. The local build contains the native web view and menu controls.
+
+## Start a single-workspace pilot
+
+Use a dedicated namespace on a GKE cluster with enforced NetworkPolicy. The worker policy denies ingress and egress. Verify that this policy actually blocks connections before running repository code. The default networking in one local Kubernetes test cluster accepted the policy but still allowed connections. The same probe was blocked on a cluster using Calico.
+
+Build both images from the repository root. Push them to your registry and substitute their immutable digest references for the two `:local` values in [factory.yaml](factory.yaml). The local tags are for testing with kind. Use a compatible architecture for the target nodes.
+
+```sh
+docker build -t saarang-factory:local .
+docker build -t saarang-worker:local -f infra/gke/worker.Dockerfile .
+```
+
+Set the intended Kubernetes context explicitly. Create a namespace and a secret from a protected file containing a random URL-safe token of at least 32 characters. Use a distinct token for the Linear inbox. The factory service never prints its access token.
+
+```sh
+kubectl --context "$CONTEXT" create namespace saarang
+kubectl --context "$CONTEXT" -n saarang create secret generic saarang-factory --from-file=access="$TOKEN_FILE"
+kubectl --context "$CONTEXT" -n saarang apply -f infra/gke/factory.yaml
+kubectl --context "$CONTEXT" -n saarang rollout status deployment/saarang
+kubectl --context "$CONTEXT" -n saarang port-forward --address 127.0.0.1 service/saarang 8080:8080
+```
+
+Open `http://127.0.0.1:8080` in the client or browser and enter the token. For a private HTTPS gateway, use the matching `SAARANG_ORIGIN` and preserve the original Host header. The supplied service is ClusterIP. The URL and token are the only desktop connection settings. Use **Connect to factory** from the menu to switch addresses.
+
+## Work and recovery
+
+Use the built-in sample to exercise plan approval, baseline testing, candidate testing and review. The server creates a separate Kubernetes Job for each test. Closing the client leaves the current work running. Use **Off** to revoke work. A new factory process starts Off and reconciles outstanding workers. A single replica and persistent volume protect the SQLite journal across restarts.
+
+The deployment accepts an optional `saarang-workspace` ConfigMap of non-secret environment settings and an optional `saarang-cases` Secret containing the acceptance cases. Set `SAARANG_REPOSITORY`, `LINEAR_TEAM_ID`, `SAARANG_PLAN_FILES`, `SAARANG_TEST_COMMAND` and `SAARANG_CASES_FILE=/run/cases/cases.json` on the factory. For real issues, the agent calls use Codex and read pinned source through GitHub CLI. The factory checks raw test results against private expectations. The test pod receives only selected source files, the command and input for that case.
+
+Mount additional keys in the `saarang-factory` Secret and configure their file paths on the deployment.
+
+| Setting | Purpose |
+| --- | --- |
+| `SAARANG_GITHUB_READ_FILE` | Read-only GitHub access |
+| `SAARANG_CODEX_KEY_FILE` | Model access, supplied only to Codex subprocesses |
+| `SAARANG_LINEAR_READ_FILE` | Linear preview and revalidation |
+| `SAARANG_LINEAR_WRITE_FILE` | Optional issue creation, enabled separately |
+| `SAARANG_GITHUB_JWT_FILE` | Optional short-lived, refreshed GitHub App JWT for approved drafts |
+| `SAARANG_INTAKE_TOKEN_FILE` | Optional [Linear inbox](../../control-plane/README.md) device token |
+
+With a repository configured, Home accepts a story title and acceptance criteria directly. Review the plan, approve the build and inspect the diff and checks. **Accept change** records the approved candidate in the journal. Use the Linear workflow for a tracker-linked draft PR. Both workflows use the same planner, developer, isolated verification and independent reviewer.
+
+The pilot has one shared factory token, one journal and one active job at a time. The Kubernetes service account can launch Jobs and read pod logs in its namespace. Keep the namespace dedicated. The full [architecture plan](../../BUILD-PLAN.md) includes device pairing, PostgreSQL run storage, independent test evidence storage and additional providers.

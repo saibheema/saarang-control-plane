@@ -1,4 +1,4 @@
-"""Single-user desktop bridge. The Mac starts this process and owns its lifetime."""
+"""Shared factory API and web UI, also available as an offline local demo."""
 import fcntl
 import json
 import os
@@ -26,7 +26,8 @@ class Runner:
     shutdown_timeout = 45
     startup_timeout = 30
 
-    def __init__(self, path, cloud_enabled=False, desktop=False):
+    def __init__(self, path, cloud_enabled=False, desktop=False, factory=False):
+        self.factory = factory
         self.cleanup_lock = threading.Lock()
         budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
         try:
@@ -74,6 +75,7 @@ class Runner:
         self.generation = None
         self.fault = None
         self.stopping = False
+        self.stop_in_progress = False
         self.wake = threading.Event()
         self.closed = threading.Event()
         self.idle = threading.Event()
@@ -125,9 +127,11 @@ class Runner:
             self.wake.clear()
             try:
                 with self.lock:
-                    if self.stopping:
+                    if self.stopping and not self.stop_in_progress:
                         self.store.power("off")
                         self.wait_worker()
+                        self.cleanup_workers()
+                        self.off_generation = self.store.snapshot()["generation"]
                         self.stopping = False
                 record = self.store.pending_cloud()
                 with self.lock:
@@ -173,18 +177,29 @@ class Runner:
                 self.store.stop_requested.set()
             elif self.stopping:
                 raise ValueError("Stop is pending")
+            if mode == "off":
+                if self.stop_in_progress:
+                    raise Conflict("Worker stop is already in progress")
             self.generation = self.store.power(mode, expected) if expected is not None else self.store.power(mode)
+            self.stop_in_progress = mode == "off"
             if mode == "on":
                 self.sync_wake.set()
         if mode == "off":
             deadline = cloud.shutdown_deadline.get()
-            remaining = None if deadline is None else max(0, deadline-time.monotonic())
-            if not self.idle.wait(remaining):
-                raise RuntimeError("Worker stop unconfirmed")
-            self.wait_worker()
-            self.cleanup_workers()
-            self.stopping = False
-            self.off_generation = self.store.snapshot()["generation"]
+            remaining = 45 if deadline is None else max(0, deadline-time.monotonic())
+            try:
+                if not self.idle.wait(remaining):
+                    raise RuntimeError("Worker stop unconfirmed")
+                self.wait_worker()
+                self.cleanup_workers()
+            except Exception:
+                with self.lock:
+                    self.stop_in_progress = False
+                raise
+            with self.lock:
+                self.stop_in_progress = False
+                self.off_generation = self.store.snapshot()["generation"]
+                self.stopping = False
         self.wake.set()
 
     def cleanup_workers(self):
@@ -297,13 +312,16 @@ class Runner:
             if payload["mode"] != "off" and type(payload.get("generation")) is not int:
                 raise ValueError("Missing power generation")
             self.power(payload["mode"], payload.get("generation"))
+        elif route == "/story" and self.factory:
+            self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
         elif route == "/file":
             self.store.file(payload["task"], ticket=payload.get("ticket"),
                             revision=payload.get("revision", 1), delivery=payload.get("delivery"),
                             executor=payload.get("executor", "local"))
         elif route == "/settings":
             if not self.desktop:
-                raise Conflict("Open the Mac app to save settings")
+                raise Conflict("Update the factory deployment to change its settings" if self.factory
+                               else "Open the local development workspace to save settings")
             values = workspace.validate(payload["settings"])
             if not self.linear_lock.acquire(blocking=False):
                 raise Conflict("Wait for the Linear request to finish")
@@ -326,7 +344,8 @@ class Runner:
             current = next((j for j in self.store.snapshot()["jobs"] if j["id"] == payload["id"]), None)
             self.store.act(payload["id"], payload["action"], payload["approval"], payload.get("task"))
             if current and current["state"] in ("planning", "building") and payload["action"] in ("takeover", "interrupt"):
-                self.idle.wait()
+                if not self.idle.wait(15):
+                    raise Conflict("Worker shutdown is still pending")
         else:
             raise ValueError("Unknown action")
         self.wake.set()
@@ -347,6 +366,7 @@ class Runner:
         data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
         data["desktop"] = self.desktop
+        data["factory"] = self.factory
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
         if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):
@@ -495,7 +515,8 @@ class Handler(BaseHTTPRequestHandler):
                 # Validation can read a slow cases file. Power controls must remain independent.
                 data = self.server.runner.request(self.path, payload)
             elif self.path == "/act" and payload.get("action") in (
-                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr"):
+                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr",
+                    "takeover", "interrupt", "accept_story"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)
             else:

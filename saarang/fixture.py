@@ -2,6 +2,7 @@
 import difflib
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,11 @@ results = [normalize(label) == expected for label, expected in cases]
 print(json.dumps(results))
 raise SystemExit(0 if all(results) else 1)
 """
+KUBE_TEST = """import json,sys
+from labels import normalize
+print(json.dumps([normalize(label) for label in json.load(sys.stdin)]))"""
+INPUTS = ["  QA  ", "Straße", "  ", "Ready", ""]
+EXPECTED = ["qa", "strasse", "", "ready", ""]
 
 
 def plan(task):
@@ -26,7 +32,13 @@ def plan(task):
             "checks": ["Whitespace", "Unicode case folding", "Empty label", "Mixed case"]}
 
 
-def verify(source, lock_fd=None):
+def verify(source, lock_fd=None, active=None, track=None):
+    if os.environ.get("SAARANG_KUBE_IMAGE"):
+        from . import kube
+        files = {"labels.py": source, "acceptance.py": KUBE_TEST}
+        output = json.loads(kube.execute(files, "python3 acceptance.py", INPUTS, active, track))
+        checks = [actual == expected for actual, expected in zip(output, EXPECTED, strict=True)]
+        return {"exit": int(not all(checks)), "checks": checks, "output": ""}
     with tempfile.TemporaryDirectory(prefix="saarang-") as directory:
         root = Path(directory)
         (root / "labels.py").write_text(source, encoding="utf-8")
@@ -41,11 +53,12 @@ def verify(source, lock_fd=None):
         return {"exit": result.returncode, "checks": checks, "output": result.stderr[-1500:]}
 
 
-def candidate():
+def candidate(kubernetes=False):
+    suite = json.dumps([KUBE_TEST, INPUTS, EXPECTED]) if kubernetes else TEST
     patch = "".join(difflib.unified_diff(BEFORE.splitlines(True), AFTER.splitlines(True),
                                          "a/labels.py", "b/labels.py"))
     return {"base": hashlib.sha256(BEFORE.encode()).hexdigest(),
-            "suite": hashlib.sha256(TEST.encode()).hexdigest(),
+            "suite": hashlib.sha256(suite.encode()).hexdigest(),
             "candidate": hashlib.sha256(AFTER.encode()).hexdigest(),
             "diff": patch}
 
@@ -53,7 +66,8 @@ def candidate():
 def valid(result):
     if not isinstance(result, dict):
         return False
-    for key, value in candidate().items():
+    kubernetes = result.get("suite") == candidate(True)["suite"]
+    for key, value in candidate(kubernetes).items():
         if result.get(key) != value:
             return False
     for key, exit_code, checks in (("before", 1, [False]*4 + [True]), ("after", 0, [True]*5)):
@@ -67,14 +81,18 @@ def valid(result):
     return result.get("review") == "Fixture matches the expected implementation"
 
 
-def build(lock_fd=None, active=None):
+def build(lock_fd=None, active=None, track=None):
     reviewed = AFTER == "def normalize(label):\n    return label.strip().casefold()\n"
     if active and not active():
         return {"error": "Claim revoked"}
-    baseline = verify(BEFORE, lock_fd)
+    def check(source):
+        if track:
+            return verify(source, lock_fd, active, track)
+        return verify(source, lock_fd)
+    baseline = check(BEFORE)
     if active and not active():
         return {"error": "Claim revoked"}
-    result = {**candidate(), "before": baseline, "after": verify(AFTER, lock_fd),
+    result = {**candidate(bool(os.environ.get("SAARANG_KUBE_IMAGE"))), "before": baseline, "after": check(AFTER),
               "review": "Fixture matches the expected implementation" if reviewed else "Mismatch"}
     result["passed"] = valid(result)
     return result

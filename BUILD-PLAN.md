@@ -1,6 +1,6 @@
 # Saarang Control Plane — build and test plan
 
-**First release.** Install Saarang on a Mac, connect one tracker team and one GitHub repository, and click **On**. A qualified ticket becomes a tested draft PR. The app shows the plan, requests decisions, and links the ticket to the exact commit and test evidence. Click **Off** to stop processing. Tickets can still arrive while the Mac is asleep or the app is closed.
+**First release.** Deploy the Saarang software factory on GKE, connect one tracker team and one GitHub repository, and open its UI from a local app or browser. Click **On**. A qualified ticket becomes a tested draft PR. The app shows the plan, requests decisions, and links the ticket to the exact commit and test evidence. Click **Off** to stop processing. Tickets can still arrive while the Mac is asleep or the app is closed.
 
 **Proposed public repository** `saibheema/saarang-control-plane`. The first milestone is a working demo with a synthetic repository and a fake tracker. The first live pilot uses a disposable GitHub repository and a dedicated tracker team. A person decides whether to merge.
 
@@ -8,14 +8,14 @@
 
 The ADLC reference describes a story factory that reads Jira assignments, gathers repository context, dispatches a planner and implementation worker, verifies the change, and reports back to Jira. The UI exposes run history, individual tasks, evidence, costs and human decisions. TestAgent adds an explicit approval step for running suites against shared environments.
 
-Marshal Factory gives us the desktop operating model. Its panel files a real Linear issue with the appropriate labels. Webhooks record intent in Postgres. A Mac runner claims the work, launches a local or cloud execution, and reports progress to the board and decision inbox. The runner also reconciles missed events. Saarang should use this single intake path for both the tracker and the app.
+Marshal Factory gives us the desktop operating model. Its panel files a real Linear issue with the appropriate labels. Webhooks record intent in Postgres. Saarang’s GKE control plane claims work, launches agent execution and reports progress to the board and decision inbox. The control plane reconciles missed events. Saarang should use this single intake path for both the tracker and the app.
 
 | Adopt | Change for Saarang |
 | --- | --- |
 | ADLC's planning, implementation, independent testing and review | Start with one worker per run and explicit checkpoints. Add parallel tasks after recovery is proven. |
 | ADLC's run history and evidence | Use one authoritative Postgres record for each run. Store large artifacts privately and reference their digests. This avoids reconciling two writable run stores. |
-| Marshal's ticket labels, board, inbox and machine heartbeat | Put the panel inside the Mac app. Require an explicit project-to-repository mapping. Ambiguous routing goes to the inbox. |
-| Marshal's cloud execution and ADLC's cloud services | Use GCP for the first deployment. The Mac controls dispatch and approvals. The cloud handles incoming events, durable state, isolated execution and model calls. |
+| Marshal's ticket labels, board, inbox and machine heartbeat | Serve the panel from the factory and render it in the local client. Require an explicit project-to-repository mapping. Ambiguous routing goes to the inbox. |
+| Marshal's cloud execution and ADLC's cloud services | Use GKE for the factory. The local app sends approvals and power commands. The factory handles dispatch, durable state, isolated execution and model calls. |
 
 The ADLC reference documents duplicate dispatch paths, cancellation that only changes status, missing resume tasks, and event replay duplicates. Those are specific acceptance tests below.
 
@@ -23,21 +23,21 @@ The ADLC reference documents duplicate dispatch paths, cancellation that only ch
 
 ```mermaid
 flowchart LR
-    T[Linear or Jira] -->|Ticket events| I[Cloud Run webhook receiver]
+    T[Linear or Jira] -->|Ticket events| I[Webhook receiver]
     G[GitHub] -->|PR and check events| I
     I --> D[(Postgres queue and run history)]
-    M[Mac app and runner] -->|Authenticated outbound requests| A[Private control API]
+    M[Local app or browser] <-->|UI and authenticated controls| A[GKE factory and web UI]
     A --> D
-    A -->|Start or stop| W[Isolated Cloud Run job]
+    A -->|Start or stop| W[Isolated Kubernetes Job]
     W -->|Progress and results| A
     W --> B[Private evidence bucket]
-    W --> V[Vertex AI]
+    A --> V[Planner, developer and reviewer]
     A -->|Approved branch and draft PR| G
     A -->|Question or verified summary| T
 ```
 
-- **Mac app** — SwiftUI menu bar control and window, started by the user. Package a signed app with a supervised runner. Default to Off on launch. Offer login launch separately. Store the device credential in Keychain. No inbound port on the Mac.
-- **Cloud** — Python/FastAPI, Cloud SQL for PostgreSQL, Cloud Storage, Secret Manager and Cloud Run. Keep webhook intake separate from authenticated control routes. Pair the app through browser sign-in and scope each device to its workspace. Only an active runner can request execution.
+- **Local app** — A signed web-view client that opens a configured factory origin. Connection, approval and power controls use the factory API. The app shows the current server state and can reconnect from another machine.
+- **GKE factory** — The Python service owns dispatch, approvals, agent execution and the web UI. The single-replica pilot stores its journal on a persistent volume. The target architecture uses Cloud SQL for PostgreSQL, Cloud Storage, Secret Manager and scoped device authentication. Keep webhook intake separate from authenticated control routes.
 - **Worker** — Use a fresh disposable checkout pinned to a base commit. Give the job short-lived access to the selected input and its own evidence destination. Run repository code in an isolated environment with restricted network access and no publishing credentials. Keep GitHub App credentials in the publishing service. Prove isolation before accepting arbitrary repositories.
 - **Development mode** — Run the same API and migrations with local Postgres, a fixture worker, simulated tracker and GitHub adapters, and a deterministic model. Show a visible Demo indicator. Keep demo evidence separate from live approvals.
 
@@ -48,7 +48,7 @@ flowchart LR
 | **On** | Verify identity, repository access, tracker mapping and worker health. Show the queue and start claiming eligible tickets. One active run by default. |
 | **Pause intake** | Finish the current run, including its approved actions. Keep new tickets queued. |
 | **Off** | Revoke the dispatch lease, block new external writes, request cancellation and wait for worker termination. Save the last completed checkpoint. Show **Stopping** until confirmed, or **Stop unconfirmed** with a retry action if unreachable. |
-| **Quit, sleep or network loss** | Quit requests Off. A lost heartbeat expires the lease. The cloud rejects stale results and stops orphaned jobs. Show **Disconnected** locally until the app can reconcile. |
+| **Quit, sleep or network loss** | The factory stays in its last selected mode. The local app shows **Disconnected** when it loses contact. A lost factory heartbeat expires the execution lease. The server rejects stale results and stops orphaned jobs. |
 | **Resume** | Recheck the ticket, repository head and approvals. The operator explicitly resumes interrupted work. Changed inputs trigger a new plan. |
 
 Proposed pilot targets are a heartbeat every 10 seconds, a 30-second lease and a cleanup check every 15 seconds. Test that a lost runner blocks new actions within 30 seconds and triggers cancellation within 45 seconds. Measure actual termination independently. A write already sent to GitHub or the tracker may finish after Off is clicked. Reconcile it before declaring Off or retrying. The cloud receiver and database stay available while Off and may still incur costs.
@@ -67,7 +67,7 @@ Proposed pilot targets are a heartbeat every 10 seconds, a 30-second lease and a
 
 ## Desktop screens
 
-Use [Marshal Factory v2](https://github.com/ski043/marshal-factory-v2) as the interaction reference. Home opens with a ticket composer and repository selector. Search across jobs and switch between a board and a list. Job detail puts the plan, live activity, and next decision together, with tabs for the diff, evidence and history. Add global activity, health and spend views. Show missing prices as unmetered. Support steer, interrupt, take over and hand back at explicit checkpoints. Keep the Mac's power control visible across screens.
+Use [Marshal Factory v2](https://github.com/ski043/marshal-factory-v2) as the interaction reference. Home opens with a ticket composer and repository selector. Search across jobs and switch between a board and a list. Job detail puts the plan, live activity, and next decision together, with tabs for the diff, evidence and history. Add global activity, health and spend views. Show missing prices as unmetered. Support steer, interrupt, take over and hand back at explicit checkpoints. Keep the factory power control visible across screens.
 
 | Screen | Operator actions |
 | --- | --- |
@@ -75,7 +75,7 @@ Use [Marshal Factory v2](https://github.com/ski043/marshal-factory-v2) as the in
 | Board and list | Filter by repository and state. Open a ticket or create one. Show queued, planning, awaiting approval, building, verifying, in review, blocked and done. |
 | Inbox | Answer questions, approve a plan or candidate, request changes, retry, or resolve an ambiguous repository. Show the precise revision being approved. |
 | Run detail | Follow a timeline, inspect the plan, diff, logs, test evidence, cost and PR head. Stop one run or resume from a checkpoint. |
-| Settings | Pair the Mac, select tracker and GitHub installation, configure mappings, test commands, cost limits and notifications. Show the last successful sync. |
+| Settings | Connect the local client, select tracker and GitHub installation, configure mappings, test commands, cost limits and notifications. Show the last successful sync. |
 
 Use ordered event IDs and a reconnect cursor. Load a snapshot once, then apply only newer events. Periodically refresh the snapshot to recover from missed updates. Keep paused runs refreshable.
 
@@ -84,8 +84,8 @@ Use ordered event IDs and a reconnect cursor. Load a snapshot once, then apply o
 | Milestone | Deliverable | Exit test |
 | --- | --- | --- |
 | 1. Public foundation | Original source, README, license decision, sample config, synthetic ticket and repository, CI, local demo | Fresh clone runs the demo without accounts or secrets. CI exercises the state machine and migrations. |
-| 2. Mac controls | Menu bar app, board, inbox, runner, lease and cancellation | Turn On, run a fixture, turn Off mid-test, relaunch and resume without duplicated work. |
-| 3. Cloud connection | Private API, database, evidence bucket, isolated job, identity and budgets | Pair a clean Mac, start one cloud job, disconnect, verify termination and recover state. |
+| 2. Client and factory controls | Local web-view client, server-hosted board, inbox, runner, lease and cancellation | Turn On, run a fixture, close the client, reconnect and turn Off without duplicating work. |
+| 3. Cloud connection | Private API, database, evidence bucket, isolated job, identity and budgets | Connect a clean client, start one cloud job, disconnect, reconnect, request Off and verify termination. |
 | 4. Ticket and GitHub loop | Linear adapter, GitHub App, webhook verification, draft PR and write-back | Create one ticket from the app and another in Linear. Each yields exactly one draft PR and one verification summary. |
 | 5. Real agent pilot | Planner, developer, tester and reviewer with a bounded model budget | A synthetic bug fails before the patch, passes afterward and receives a separate review. A deliberately bad patch is blocked. |
 | 6. Jira and distribution | Jira adapter, signed and notarized Mac build, install and rollback guide | Repeat the pilot on Jira. Install on a clean Mac, upgrade with a queued ticket, and verify state and credentials survive. |

@@ -105,10 +105,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def api_key(writer=False):
     service = "Saarang Linear Writer" if writer else "Saarang Linear"
+    path = os.environ.get("SAARANG_LINEAR_WRITE_FILE" if writer else "SAARANG_LINEAR_READ_FILE")
     try:
-        key = subprocess.check_output(
-            ["/usr/bin/security", "find-generic-password", "-s", service, "-a", "api", "-w"],
-            timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
+        if path:
+            key = Path(path).read_text().strip()
+        else:
+            key = subprocess.check_output(
+                ["/usr/bin/security", "find-generic-password", "-s", service, "-a", "api", "-w"],
+                timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
     except (OSError, UnicodeError, subprocess.SubprocessError) as error:
         raise IntakeError("Add the Linear API key to macOS Keychain as " + service) from error
     if not key or len(key) > 1024 or not key.isascii() or not key.isprintable():

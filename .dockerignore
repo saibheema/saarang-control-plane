@@ -1,0 +1,8 @@
+*
+!saarang/
+!saarang/**
+!infra/
+!infra/gke/
+!infra/gke/worker.py
+**/__pycache__/
+**/*.pyc

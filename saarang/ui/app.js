@@ -1,9 +1,8 @@
 const view = document.querySelector("#view");
 const search = document.querySelector("#search");
 const error = document.querySelector("#error");
-const secret = location.hash.slice(1) || sessionStorage.getItem("session");
+let secret = location.hash.slice(1) || sessionStorage.getItem("session");
 if (location.hash) {
-  sessionStorage.setItem("session", secret);
   history.replaceState(null, "", "/");
 }
 let data = {jobs: [], events: []};
@@ -21,12 +20,12 @@ const states = {
   approved: "Ready to build", building: "Building", review: "Review candidate",
   draft: "Demo draft", interrupted: "Interrupted", failed: "Failed",
   publish_pending: "Draft queued", publishing: "Creating draft", publication_pending: "Check GitHub",
-  blocked: "Needs clarification", rejected: "Rejected", held: "Taken over"
+  blocked: "Needs clarification", rejected: "Rejected", held: "Taken over", complete: "Complete"
 };
 const lanes = {
   Queued: ["queued", "approved", "publish_pending"], Working: ["planning", "building", "publishing"],
   "Needs you": ["design", "review", "blocked", "failed", "interrupted", "held", "publication_pending"],
-  Draft: ["draft"], Rejected: ["rejected"]
+  Draft: ["draft", "complete"], Rejected: ["rejected"]
 };
 const inbox = job => lanes["Needs you"].includes(job.state);
 
@@ -71,12 +70,55 @@ function card(job) {
 }
 
 function home() {
+  if (data.factory && data.repository) {
+    if (view.querySelector(".composer")) return;
+    const title = element("input");
+    title.setAttribute("aria-label", "Story title");
+    title.placeholder = "Task, story or feature";
+    title.maxLength = 250;
+    const description = element("textarea");
+    description.setAttribute("aria-label", "Acceptance criteria");
+    description.placeholder = "Describe the change and acceptance criteria";
+    const repository = data.repository;
+    const panel = group("panel composer", element("h2", data.repository), title, description);
+    const create = button("Create story", async () => {
+      if (!title.value.trim() || !description.value.trim()) {
+        (title.value.trim() ? description : title).focus();
+        return;
+      }
+      create.disabled = true;
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify([repository, title.value, description.value]));
+        const key = "story:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
+        const delivery = sessionStorage.getItem(key) || crypto.randomUUID();
+        sessionStorage.setItem(key, delivery);
+        const result = await request("/story", {delivery, repository,
+          title: title.value, description: description.value});
+        if (result) {
+          sessionStorage.removeItem(key);
+          openJob(result.jobs.find(job => job.ticket === "story:" + delivery).id);
+        }
+      } finally {
+        create.disabled = false;
+      }
+    }, "primary");
+    const intake = button(data.linear_writer ? "Create a Linear issue" : "Open Linear", () => {
+      navigate("Linear");
+      const form = view.querySelector("details");
+      if (form && data.linear_writer) form.open = true;
+    }, "primary");
+    const actions = group("row", create, button("View jobs", () => navigate("Jobs")));
+    if (data.linear_configured) actions.append(intake);
+    panel.append(actions);
+    view.replaceChildren(element("h1", "What should Saarang build?"), panel);
+    return;
+  }
   if (view.querySelector(".composer")) return;
   const task = element("textarea");
   const delivery = crypto.randomUUID();
   const execution = element("select");
   execution.setAttribute("aria-label", "Execution");
-  execution.append(new Option("Local", "local"));
+  execution.append(new Option(data.factory ? "Factory" : "Local", "local"));
   if (data.cloud_enabled) execution.append(new Option("GitHub Actions", "cloud"));
   let submitting = false;
   task.placeholder = "Describe the change you want to make";
@@ -168,7 +210,8 @@ function detail() {
     }
     actions.append(control);
   };
-  if (job.state === "design" || (job.state === "review" && !job.linear)) {
+  if ((job.state === "design" && (!job.story || job.plan?.image)) ||
+      (job.state === "review" && !job.linear && !job.story)) {
     act(job.state === "design" ? "Approve plan" : "Create demo draft", "approve");
     act("Reject", "reject");
   }
@@ -178,10 +221,15 @@ function detail() {
   if (["queued", "planning", "approved", "building", "design", "review", "blocked"].includes(job.state)) {
     act("Take over", "takeover");
   }
-  if (["failed", "rejected"].includes(job.state) || (job.linear && job.state === "blocked")) act("Retry", "retry");
+  if (["failed", "rejected"].includes(job.state) || ((job.linear || job.story) && job.state === "blocked")) act("Retry", "retry");
   if (job.linear && job.state === "review") {
     if (data.publishing_enabled && data.mode === "on") act("Create draft PR", "publish");
     act("Reject", "reject");
+  }
+  if (job.story && job.state === "review") {
+    if (data.mode === "on") act("Accept change", "accept_story");
+    act("Reject", "reject");
+    act("Replan", "replan");
   }
   if (job.state === "publication_pending" && job.draft_sent && data.publishing_enabled) {
     act("Reconcile PR", "reconcile");
@@ -239,6 +287,14 @@ function detail() {
     if (job.evidence?.review) plan.append(element("p", job.evidence.review));
     if (job.publication_error) plan.append(element("p", job.publication_error));
   }
+  if (job.story) {
+    plan.append(element("p", job.repository, "muted"));
+    if (job.state === "design" && !job.plan?.image) {
+      plan.append(element("p", "Configure a verification image and replan this story."));
+      act("Replan", "replan");
+    }
+    if (job.evidence?.review) plan.append(element("p", job.evidence.review));
+  }
   if (job.pr) plan.append(element("p", job.pr, "good"));
   if (job.pr_status === "closed") plan.append(element("p", "Import a newer issue revision to start a follow-up."));
   if (job.base_changed) plan.append(element("p", "The base branch moved. Review the draft against the current base before merging."));
@@ -266,9 +322,10 @@ function detail() {
         render();
       }
     });
-    edit.append(element("summary", "Revise task and replan"), revision,
-      button("Use sample task", () => { revision.value = data.sample; }),
-      submit);
+    edit.append(element("summary", "Revise task and replan"), revision);
+    if (job.story) edit.append(element("p", "Keep the title and acceptance criteria on either side of a blank line."));
+    else edit.append(button("Use sample task", () => { revision.value = data.sample; }));
+    edit.append(submit);
     if (original !== job.approval) {
       submit.disabled = true;
       edit.append(element("p", "This job changed. Check the new task before revising."),
@@ -313,7 +370,8 @@ function linearPreview() {
   panel.dataset.linear = String(data.linear_configured);
   view.replaceChildren(panel);
   if (!data.linear_configured) {
-    panel.append(element("p", "Set LINEAR_TEAM_ID and save a read-only API key in macOS Keychain as Saarang Linear, account api."));
+    panel.append(element("p", data.factory ? "Configure a Linear team and read key on the factory deployment." :
+      "Set LINEAR_TEAM_ID and save a read-only API key in macOS Keychain as Saarang Linear, account api."));
     return;
   }
   const results = group("timeline");
@@ -576,7 +634,8 @@ function render() {
   document.querySelector("#count").textContent = data.jobs.filter(inbox).length || "";
   document.querySelector("#status").textContent =
     stopping ? "Stopping…" : !connected ? "Disconnected" :
-      (data.repository ? "Runner · " : "Demo · ") + (data.mode === "pause" ? "Paused" : data.mode);
+      (data.factory ? "Factory · " : data.repository ? "Runner · " : "Demo · ") +
+      (data.mode === "pause" ? "Paused" : data.mode);
   for (const control of document.querySelectorAll("[data-power]")) {
     control.setAttribute("aria-pressed", connected && control.dataset.power === data.mode);
     control.disabled = stopping || ((!connected || data.restart_required) && control.dataset.power !== "off") ||
@@ -598,17 +657,25 @@ function render() {
       return calls.length ? group("timeline", ...calls.map(job => {
         const usage = [job.plan.usage, ...(job.evidence?.usage || [])];
         const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
-        return element("p", job.linear.identifier + " · " + total("input_tokens") +
+        return element("p", (job.linear?.identifier || "Job " + job.id) + " · " + total("input_tokens") +
                        " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
       })) : element("p", "No recorded model calls.");
     },
     Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
-      " · Local SQLite · " + (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))
+      (data.factory ? " · Factory service" : " · Local SQLite · " +
+        (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture")))
   };
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }
 
 function request(route, payload) {
+  if (!secret || (route !== "/snapshot" && !connected && payload?.mode !== "off")) {
+    if (payload?.mode) {
+      error.textContent = "Connect to the factory before sending power commands.";
+      error.hidden = false;
+    }
+    return;
+  }
   if (payload?.mode === "off") {
     if (stopping) return;
     stopEpoch++;
@@ -632,11 +699,22 @@ async function send(route, payload, epoch) {
   try {
     const response = await fetch(route, {
       method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(15000)
+      signal: AbortSignal.timeout(payload?.mode === "off" ? 60000 : 15000)
     });
     const result = await response.json();
     if (epoch !== stopEpoch) return;
+    if (response.status === 401 || response.status === 403) {
+      sessionStorage.removeItem("session");
+      secret = null;
+      connected = false;
+      stopping = false;
+      error.textContent = "Check the factory access token.";
+      error.hidden = false;
+      connect();
+      return;
+    }
     if (!response.ok) throw new Error(result.error);
+    if (route === "/snapshot") sessionStorage.setItem("session", secret);
     if (route === "/repository/check") {
       error.hidden = true;
       return result;
@@ -672,11 +750,47 @@ for (const control of document.querySelectorAll("[data-power]")) {
 }
 search.oninput = () => navigate("Jobs");
 document.onkeydown = event => {
+  if (!connected) return;
   if ((event.metaKey || event.ctrlKey) && event.key === "k") {
     event.preventDefault();
     navigate("Jobs");
     search.focus();
   }
 };
-request("/snapshot");
-setInterval(() => request("/snapshot"), 750);
+function connect() {
+  document.querySelector("#status").textContent = "Disconnected";
+  window.webkit?.messageHandlers?.status?.postMessage("disconnected");
+  const form = element("form", undefined, "panel");
+  const field = element("input");
+  field.type = "password";
+  field.required = true;
+  field.autocomplete = "current-password";
+  field.setAttribute("aria-label", "Factory access token");
+  field.placeholder = "Factory access token";
+  const submit = element("button", "Connect", "primary");
+  submit.type = "submit";
+  form.append(element("h2", "Connect to Saarang"), group("row", field, submit));
+  view.replaceChildren(form);
+  document.querySelector("aside").inert = true;
+  document.querySelector("header").inert = true;
+  form.onsubmit = async event => {
+    event.preventDefault();
+    submit.disabled = true;
+    secret = field.value.trim();
+    const result = await request("/snapshot");
+    if (!result) {
+      secret = null;
+      connect();
+      return;
+    }
+    sessionStorage.setItem("session", secret);
+    document.querySelector("aside").inert = false;
+    document.querySelector("header").inert = false;
+    view.replaceChildren();
+    error.hidden = true;
+    render();
+  };
+}
+if (secret) request("/snapshot");
+else connect();
+setInterval(() => { if (secret) request("/snapshot"); }, 750);

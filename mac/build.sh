@@ -2,11 +2,15 @@
 set -eu
 cd "$(dirname "$0")/.."
 swift build --package-path mac
-app=mac/.build/Saarang.app/Contents
-mkdir -p "$app/MacOS" "$app/Resources/saarang/ui"
+mkdir -p mac/.build
+staging=$(mktemp -d mac/.build/client.XXXXXXXX)
+app="$staging/Saarang.app/Contents"
+mkdir -p "$app/MacOS"
 cp mac/Info.plist "$app/"
 cp mac/.build/debug/Saarang "$app/MacOS/"
-cp saarang/*.py "$app/Resources/saarang/"
-cp saarang/ui/* "$app/Resources/saarang/ui/"
-codesign --force --sign - mac/.build/Saarang.app
-codesign --verify --strict mac/.build/Saarang.app
+codesign --force --sign - "$staging/Saarang.app"
+codesign --verify --strict "$staging/Saarang.app"
+if [ -d mac/.build/Saarang.app ]; then
+    mv mac/.build/Saarang.app "$staging/previous.app"
+fi
+mv "$staging/Saarang.app" mac/.build/Saarang.app

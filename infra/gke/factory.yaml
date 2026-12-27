@@ -1,0 +1,157 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: saarang-factory
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: saarang-worker-launcher
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: saarang-worker-launcher
+subjects:
+  - kind: ServiceAccount
+    name: saarang-factory
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: saarang-worker-launcher
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolate-saarang-workers
+spec:
+  podSelector:
+    matchLabels:
+      app: saarang-worker
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: saarang-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: saarang
+spec:
+  type: ClusterIP
+  selector:
+    app: saarang
+  ports:
+    - port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: saarang
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: saarang
+  template:
+    metadata:
+      labels:
+        app: saarang
+    spec:
+      serviceAccountName: saarang-factory
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: factory
+          image: saarang-factory:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: saarang-workspace
+                optional: true
+          env:
+            - name: SAARANG_KUBE_IMAGE
+              value: saarang-worker:local
+            - name: CODEX_HOME
+              value: /run/codex
+            - name: SAARANG_ORIGIN
+              value: http://127.0.0.1:8080
+            - name: SAARANG_DATA_DIR
+              value: /data
+            - name: SAARANG_TOKEN_FILE
+              value: /run/saarang/access
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: state
+              mountPath: /data
+            - name: secrets
+              mountPath: /run/saarang
+              readOnly: true
+            - name: cases
+              mountPath: /run/cases
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: codex
+              mountPath: /run/codex
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: saarang-data
+        - name: secrets
+          secret:
+            secretName: saarang-factory
+            defaultMode: 0440
+        - name: cases
+          secret:
+            secretName: saarang-cases
+            optional: true
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: {}
+        - name: codex
+          emptyDir: {}

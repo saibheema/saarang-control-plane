@@ -2,9 +2,6 @@ import AppKit
 import WebKit
 
 final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKScriptMessageHandler {
-    let runner = Process()
-    let output = Pipe()
-    let lifetime = Pipe()
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let window = NSWindow(
         contentRect: NSRect(x: 0, y: 0, width: 1180, height: 780),
@@ -14,9 +11,6 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
     )
     let web = WKWebView()
     var origin: URL?
-    var token = ""
-    var pending = Data()
-    var quitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "Saarang"
@@ -33,78 +27,90 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
         application.submenu = NSMenu(title: "Saarang")
         application.submenu?.addItem(withTitle: "Quit Saarang", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         NSApp.mainMenu = main
+
         let menu = NSMenu()
         menu.addItem(withTitle: "Open Saarang", action: #selector(showWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "Connect to factory…", action: #selector(connect), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "On", action: #selector(turnOn), keyEquivalent: "")
         menu.addItem(withTitle: "Pause intake", action: #selector(pause), keyEquivalent: "")
         menu.addItem(withTitle: "Off", action: #selector(turnOff), keyEquivalent: "")
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Saarang", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(withTitle: "Quit Saarang", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         for item in menu.items where item.action != #selector(NSApplication.terminate(_:)) {
             item.target = self
         }
         status.menu = menu
-        runner.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        if let resources = Bundle.main.resourceURL,
-           FileManager.default.fileExists(atPath: resources.appendingPathComponent("saarang").path) {
-            runner.currentDirectoryURL = resources
-        }
-        runner.arguments = ["python3", "-B", "-m", "saarang", "serve", "--desktop"]
-        if CommandLine.arguments.contains("--cloud") {
-            runner.arguments?.append("--cloud")
-        }
-        runner.standardOutput = output
-        runner.standardInput = lifetime
-        runner.terminationHandler = { [weak self] process in
-            let code = process.terminationStatus
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if self.quitting {
-                    if code != 0 {
-                        let alert = NSAlert()
-                        alert.messageText = "Shutdown unconfirmed"
-                        alert.informativeText = "Check GitHub Actions for outstanding work. Reopen Saarang in cloud mode to reconcile the saved dispatch."
-                        alert.runModal()
-                    }
-                    NSApp.reply(toApplicationShouldTerminate: true)
-                } else {
-                    self.fail("The local runner stopped.")
-                }
-            }
-        }
-        output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let bytes = handle.availableData
-            DispatchQueue.main.async { self?.receive(bytes) }
-        }
-        do {
-            try runner.run()
-        } catch {
-            fail(error.localizedDescription)
+        let configured = ProcessInfo.processInfo.environment["SAARANG_URL"]
+            ?? UserDefaults.standard.string(forKey: "factoryURL")
+        if let configured, let url = factoryURL(configured) {
+            load(url)
+        } else {
+            connect()
         }
     }
 
-    func receive(_ bytes: Data) {
-        guard origin == nil else { return }
-        pending.append(bytes)
-        guard let end = pending.firstIndex(of: 10) else { return }
-        let line = String(decoding: pending[..<end], as: UTF8.self)
-        guard let url = URL(string: line), url.scheme == "http", url.host == "127.0.0.1",
-              let port = url.port, let secret = url.fragment else {
-            fail("Invalid runner response.")
+    func factoryURL(_ value: String) -> URL? {
+        guard let components = URLComponents(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = components.host, !host.isEmpty,
+              components.scheme == "https" || (components.scheme == "http" && host == "127.0.0.1"),
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.path.isEmpty || components.path == "/",
+              (1...65535).contains(components.port ?? 443) else { return nil }
+        return components.url
+    }
+
+    @objc func connect() {
+        let prompt = NSAlert()
+        prompt.messageText = "Connect to Saarang"
+        prompt.informativeText = "Enter the factory’s HTTPS address or a local GKE port-forward."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        field.placeholderString = "https://factory.example.com"
+        field.stringValue = origin?.absoluteString ?? ""
+        prompt.accessoryView = field
+        prompt.addButton(withTitle: "Connect")
+        prompt.addButton(withTitle: "Cancel")
+        prompt.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard prompt.runModal() == .alertFirstButtonReturn else { return }
+        guard let url = factoryURL(field.stringValue) else {
+            showError("Use an HTTPS origin or http://127.0.0.1 with a forwarded port.")
             return
         }
-        origin = URL(string: "http://127.0.0.1:\(port)")
-        token = secret
+        UserDefaults.standard.set(url.absoluteString, forKey: "factoryURL")
+        load(url)
+    }
+
+    func load(_ url: URL) {
+        web.stopLoading()
+        web.isHidden = true
+        origin = url
+        status.button?.title = "Saarang · connecting"
         web.load(URLRequest(url: url))
         showWindow()
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        web.isHidden = !isFactory(web.url)
+    }
+
+    func isFactory(_ url: URL?) -> Bool {
+        guard let origin, let url else { return false }
+        let defaultPort = origin.scheme == "https" ? 443 : 80
+        return url.scheme == origin.scheme && url.host?.lowercased() == origin.host?.lowercased()
+            && (url.port ?? defaultPort) == (origin.port ?? defaultPort)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        let url = action.request.url
-        let local = url?.scheme == "http" && url?.host == origin?.host && url?.port == origin?.port
-        decisionHandler(local ? .allow : .cancel)
+        decisionHandler(isFactory(action.request.url) ? .allow : .cancel)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        status.button?.title = "Saarang · disconnected"
+        showError("The factory is unreachable. Check the address and connection.")
     }
 
     @objc func showWindow() {
@@ -117,17 +123,8 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
     @objc func turnOff() { power("off") }
 
     func power(_ mode: String) {
-        if mode == "off", let origin {
-            var request = URLRequest(url: origin.appendingPathComponent("power"))
-            request.httpMethod = "POST"
-            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data("{\"mode\":\"off\"}".utf8)
-            URLSession.shared.dataTask(with: request) { [weak self] _, _, _ in
-                DispatchQueue.main.async {
-                    self?.web.evaluateJavaScript("request('/snapshot')")
-                }
-            }.resume()
+        guard isFactory(web.url), !web.isHidden else {
+            showError("Connect to the factory before sending power commands.")
             return
         }
         web.evaluateJavaScript("request('/power', {mode: '\(mode)'})") { [weak self] _, error in
@@ -135,27 +132,18 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
         }
     }
 
-
-    func userContentController(_ userContentController: WKUserContentController,
-                               didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, let mode = message.body as? String,
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, isFactory(message.frameInfo.request.url),
+              let mode = message.body as? String,
               ["on", "off", "pause", "disconnected", "stopping"].contains(mode) else { return }
         status.button?.title = "Saarang · " + mode
     }
 
-    func fail(_ message: String) {
+    func showError(_ message: String) {
         let alert = NSAlert()
         alert.messageText = "Saarang"
         alert.informativeText = message
         alert.runModal()
-        NSApp.terminate(nil)
-    }
-
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard runner.isRunning else { return .terminateNow }
-        quitting = true
-        lifetime.fileHandleForWriting.closeFile()
-        return .terminateLater
     }
 }
 

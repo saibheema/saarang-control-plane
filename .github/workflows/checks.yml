@@ -47,3 +47,19 @@ jobs:
         run: npx playwright install --with-deps chromium
       - if: runner.os == 'Linux'
         run: node tests/desktop.cjs
+      - if: runner.os == 'Linux'
+        run: docker build -t saarang-factory:local .
+      - if: runner.os == 'Linux'
+        run: docker build -t saarang-worker:local -f infra/gke/worker.Dockerfile .
+      - if: runner.os == 'Linux'
+        run: |
+          kind create cluster --name saarang-test --wait 90s
+          kind load docker-image --name saarang-test saarang-factory:local saarang-worker:local
+          kubectl create namespace factory
+          python -c "import secrets; print(secrets.token_urlsafe(36), end='')" > "$RUNNER_TEMP/access"
+          kubectl -n factory create secret generic saarang-factory --from-file=access="$RUNNER_TEMP/access"
+          kubectl -n factory apply -f infra/gke/factory.yaml
+          kubectl -n factory rollout status deployment/saarang --timeout=90s
+          kubectl -n factory exec deployment/saarang -- python3 -c 'from saarang import fixture; from saarang.store import Store; db=Store("/tmp/check.sqlite"); result=fixture.build(None, lambda: True, db.track_worker); assert result["passed"] and not db.pending_workers()'
+      - if: always() && runner.os == 'Linux'
+        run: kind delete cluster --name saarang-test
