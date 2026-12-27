@@ -8,6 +8,7 @@ if (location.hash) {
 let data = {jobs: [], events: []};
 let page = "Home";
 let selected = null;
+let revisionDraft = null;
 let tab = "Timeline";
 let layout = "Board";
 let pending = Promise.resolve();
@@ -54,6 +55,7 @@ function button(label, click, className) {
 }
 
 function navigate(destination, id = null) {
+  if (destination !== page || id !== selected) revisionDraft = null;
   page = destination;
   selected = id;
   tab = "Timeline";
@@ -238,10 +240,13 @@ function detail() {
   const job = data.jobs.find(item => item.id === selected);
   if (!job) return navigate("Jobs");
   const prior = view.querySelector("details[open]");
-  const draft = prior?.dataset.job === String(selected) ? prior.querySelector("textarea").value : null;
-  const original = draft === null ? job.approval : prior.dataset.approval;
-  const editing = prior?.querySelector("textarea") === document.activeElement;
-  const cursor = editing ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
+  const editor = view.querySelector("details[data-job]");
+  const sameJob = editor?.dataset.job === String(selected);
+  const previous = sameJob ? editor.querySelector("textarea") : null;
+  const draft = revisionDraft?.task ?? (editor?.open && previous ? previous.value : null);
+  const original = revisionDraft?.approval ?? (draft === null ? job.approval : editor.dataset.approval);
+  const cursor = previous && [previous.selectionStart, previous.selectionEnd, previous.selectionDirection];
+  const editing = previous === document.activeElement;
   const actions = group("row space");
   const act = (label, action) => {
     const control = button(label, () => request("/act", {
@@ -428,27 +433,31 @@ function detail() {
     const edit = element("details");
     edit.dataset.job = String(job.id);
     edit.dataset.approval = original;
-    edit.open = draft !== null;
+    edit.open = sameJob ? editor.open : draft !== null;
     const revision = element("textarea");
     revision.value = draft ?? job.task;
     revision.setAttribute("aria-label", "Revised task");
+    const remember = () => { revisionDraft = {task: revision.value, approval: original}; };
+    revision.oninput = remember;
     const submit = button("Submit revision", async () => {
+      const submitted = revisionDraft;
       const result = await request("/act", {
         id: job.id, action: "revise", approval: original, task: revision.value.replace(/\r\n/g, "\n")
       });
-      if (result) {
+      if (result && page === "Job" && selected === job.id && revisionDraft === submitted) {
+        revisionDraft = null;
         view.replaceChildren();
         render();
       }
     });
     edit.append(element("summary", "Revise task and replan"), revision);
     if (job.story) edit.append(element("p", "Keep the title and acceptance criteria on either side of a blank line."));
-    else edit.append(button("Use sample task", () => { revision.value = data.sample; }));
+    else edit.append(button("Use sample task", () => { revision.value = data.sample; remember(); }));
     edit.append(submit);
     if (original !== job.approval) {
       submit.disabled = true;
       edit.append(element("p", "This job changed. Check the new task before revising."),
-        button("Load current task", () => { view.replaceChildren(); render(); }));
+        button("Load current task", () => { revisionDraft = null; view.replaceChildren(); render(); }));
     }
     plan.append(edit);
   }
@@ -472,7 +481,7 @@ function detail() {
   if (cursor && draft !== null) {
     const editor = view.querySelector("textarea");
     if (editor) {
-      editor.focus();
+      if (editing) editor.focus();
       editor.setSelectionRange(...cursor);
     }
   }
@@ -875,6 +884,7 @@ function authRejected(response) {
   refreshingPR.clear();
   page = "Home";
   selected = null;
+  revisionDraft = null;
   tab = "Timeline";
   search.value = "";
   document.querySelector("#title").textContent = "Home";

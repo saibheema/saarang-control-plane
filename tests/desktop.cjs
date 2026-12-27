@@ -61,6 +61,10 @@ async function testReconnect(browser, url) {
       if (path === "/power") {
         return Response.json({...data, factory: true, mode: "on"});
       }
+      if (path === "/act" && JSON.parse(options.body).action === "revise") {
+        await new Promise(resolve => window.finishRevision = resolve);
+        return Response.json({...window.review, factory: true});
+      }
       if (path === "/act" && JSON.parse(options.body).action === "refresh_ci") {
         if (window.delayCI) {
           await new Promise(resolve => window.releaseCI = resolve);
@@ -240,6 +244,38 @@ async function testReconnect(browser, url) {
   await page.getByText("Factory · on").waitFor();
   assert.equal(await page.getByRole("button", {name: "Check issue lost-response"}).count(), 0);
   assert.equal(await guidance.isVisible(), true);
+  await page.evaluate(() => {
+    window.review.jobs = ["First task", "Second task"].map((task, index) => ({
+      id: index + 1, task, state: "design", approval: "original", revision: 1
+    }));
+  });
+  await click("Jobs");
+  await page.locator(".card").filter({hasText: "First task"}).click();
+  await page.getByText("Revise task and replan").click();
+  await page.getByLabel("Revised task").fill("First draft");
+  await click("Submit revision");
+  await page.waitForFunction(() => window.finishRevision);
+  await click("Jobs");
+  await page.locator(".card").filter({hasText: "Second task"}).click();
+  await page.getByText("Revise task and replan").click();
+  await page.getByLabel("Revised task").fill("Second draft");
+  await page.evaluate(() => {
+    window.review.jobs[1].approval = "changed";
+    window.finishRevision();
+  });
+  await page.getByText("This job changed. Check the new task before revising.").waitFor();
+  assert.equal(await page.getByLabel("Revised task").inputValue(), "Second draft");
+  assert.equal(await page.getByRole("button", {name: "Submit revision"}).isDisabled(), true);
+  await click("Load current task");
+  assert.equal(await page.getByLabel("Revised task").inputValue(), "Second task");
+  await page.getByText("Revise task and replan").click();
+  await page.getByLabel("Revised task").fill("Private revision");
+  await page.evaluate(() => window.expired = true);
+  await page.getByLabel("Factory access token").waitFor();
+  assert.equal(await page.evaluate(() => revisionDraft), null);
+  await page.getByLabel("Factory access token").fill(token);
+  await click("Connect");
+  await page.getByText("Factory · on").waitFor();
   await click("Jobs");
   await page.getByRole("searchbox").fill("private search");
   await page.evaluate(() => window.expired = true);
@@ -316,9 +352,19 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     await page.getByText("Revise task and replan").click();
     await page.getByLabel("Revised task").fill("Preserve this revision while polling");
     await page.getByLabel("Revised task").evaluate(input => input.setSelectionRange(4, 6));
+    await page.evaluate(() => {
+      // An unrelated open disclosure must not displace the revision editor during a refresh.
+      const other = document.createElement("details");
+      other.open = true;
+      document.querySelector("#view").prepend(other);
+      render();
+    });
+    assert.equal(await page.getByLabel("Revised task").inputValue(), "Preserve this revision while polling");
+    assert.deepEqual(await page.getByLabel("Revised task").evaluate(input => [input.selectionStart, input.selectionEnd]), [4, 6]);
     await click("Pause");
     await page.getByText("Runner · Paused").waitFor();
     assert.equal(await page.getByLabel("Revised task").inputValue(), "Preserve this revision while polling");
+    assert.deepEqual(await page.getByLabel("Revised task").evaluate(input => [input.selectionStart, input.selectionEnd]), [4, 6]);
     await click("Submit revision");
     await page.getByText(/Revision 2/).waitFor();
     await click("On");
