@@ -129,7 +129,7 @@ class Delivery:
                     or not receipts[-1]["passed"] or not receipts[-1]["security"]["passed"]):
                 raise PermissionError("Incomplete quality evidence")
         combined = {path: value for wave in waves for path, value in wave["edits"].items()}
-        if any(combined.get(path) != value for path, value in result["edits"].items()):
+        if combined != result["edits"]:
             raise PermissionError("Candidate differs from the verified waves")
         final = waves[-1]["receipts"][-1]
         if (set(final["acceptance_ids"]) != {c["id"] for c in self.spec["acceptance"]}

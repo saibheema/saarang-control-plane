@@ -1,6 +1,8 @@
 """Global CLI and persisted lifecycle checks across all agents."""
 import json
 import os
+import subprocess
+import sys
 from collections import Counter
 from datetime import datetime
 from unittest.mock import patch
@@ -312,3 +314,52 @@ class Cart(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_waves").fetchone()["n"], 0)
         self.assertFalse(any(s["task_id"] == "T2" and s["step"] != "handoff" for s in self.trace()["steps"]))
         self.assertEqual(self.repo.writes, [])
+
+    def test_process_exit_after_checkpoint_recovers_without_duplicate_work(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        # Child uses only the same fixture transport as the parent. A hard exit
+        # bypasses the context managers, including the database trace finalizer.
+        script = """
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from saarang import project
+from planner import developer, tools
+from planner.build import Build
+from planner.workflow_fixture import REPO, Repository, WorkflowFixture
+
+fixture = WorkflowFixture()
+fixture.journal = Path(sys.argv[1])
+fixture.job = 1
+fixture.calls = []
+fixture.clarify = fixture.retry = fixture.defect = fixture.unsafe = False
+fixture.repo = Repository(REPO)
+def stop_after_checkpoint(*args):
+    save(*args)
+    os._exit(73)
+
+save = Build.checkpoint
+with patch.object(project, "github_request", lambda path, active, body=None: fixture.repo(path, body)), \
+     patch.object(project.shutil, "which", return_value="codex"), \
+     patch.object(project, "run", fixture.codex), \
+     patch.object(developer, "sandbox", fixture.local_suite), \
+     patch.object(tools, "sandbox", fixture.scan), \
+     patch.object(Build, "checkpoint", stop_after_checkpoint):
+    fixture.cli("build", "repo", 1, sys.argv[2], "--db", fixture.journal)
+"""
+        result = subprocess.run([sys.executable, "-c", script, str(self.journal), checksum],
+                                capture_output=True, timeout=45)
+        self.assertEqual(result.returncode, 73, result.stderr.decode()[-500:])
+        self.assertEqual(self.trace()["steps"][-1]["step"], "sandbox")
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_checkpoints").fetchone()["n"], 1)
+        self.assertEqual(self.repo.writes, [])
+        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
+        steps = self.trace()["steps"]
+        self.assertEqual([(s["step"], s["status"], s["reason"]) for s in steps if s["step"] == "build"],
+                         [("build", "stopped", "interrupted_process"), ("build", "passed", "complete")])
+        for name in ("implement", "sandbox", "restore", "review", "publish"):
+            self.assertEqual([s["step"] for s in steps].count(name), 1)
+        self.assertEqual(len(self.repo.writes), 4)
+        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
+        self.assertEqual(len(self.repo.writes), 4)

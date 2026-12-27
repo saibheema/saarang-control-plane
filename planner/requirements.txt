@@ -3,3 +3,4 @@ langgraph-checkpoint-postgres==3.3.0
 psycopg[binary]==3.3.11
 pydantic==2.14.4
 PyYAML==6.0.5
+cryptography==47.0.0

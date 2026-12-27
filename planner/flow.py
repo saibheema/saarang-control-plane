@@ -163,7 +163,8 @@ class Planner:
             git_image = self.policy["images"]["git"]
             reader = images.git_reader(git_image, repository) if git_image else None
             _, sha, sources = project.context(repository, self.policy["paths"], lambda: True,
-                                              max_bytes=options.get("max_bytes", 128000), reader=reader)
+                                              max_bytes=options.get("max_bytes", 128000), reader=reader,
+                                              commit_sha=options.get("commit"))
             if sum(len(text.encode()) for text in sources.values()) > 512000:
                 raise ValueError("Select a smaller approved snapshot")
             step.details["commit"] = sha
@@ -364,6 +365,7 @@ class Planner:
                                   self.request.kind == "security", "complex": self.request.complex},
             "metrics": [metric.model_dump() for metric in self.request.metrics],
             "github_issue": self.request.github_issue, "hawkeye_script": self.request.hawkeye_script,
+            "hawkeye_public_key": self.request.hawkeye_public_key,
             "recalled_episode_ids": [row["id"] for row in state["episodes"]],
             "execution": execution,
             "git_image": self.policy["images"]["git"],

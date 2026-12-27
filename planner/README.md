@@ -17,7 +17,7 @@ docker build -t saarang-planner-index:local planner
 docker image inspect saarang-planner-index:local --format '{{.Id}}'
 ```
 
-Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved Codex model. The route preview needs only the database.
+Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved Codex model. The route preview needs only the database. To plan from a specific review branch, register a `repo_read` tool release with `{"commit":"FULL_40_CHARACTER_SHA"}` in a dedicated planner database. The planner and build read that immutable commit. Publication still checks the target branch head before writing.
 
 Use the signed-in Codex CLI. The default provider is Codex. Set `SAARANG_CODING_PROVIDER=codex` to select it explicitly. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
 
@@ -507,7 +507,7 @@ An in-flight run stops when its effective policy changes. Start a new plan again
 intake revision to use the new policy.
 
 Register settings for the configurable tools using `register-tool NAME --settings JSON`.
-Available fields are `model.name`, `repo_read.max_bytes`, `memory_read.limit`,
+Available fields are `model.name`, `repo_read.max_bytes`, `repo_read.commit`, `memory_read.limit`,
 `graphify.image` (a local image ID), `public_search.max_output_tokens` and
 `public_evidence.min_sources`. An empty object selects the built-in defaults.
 
@@ -580,9 +580,15 @@ Execution shows the latest stage and progress. Open the job to see its timeline.
 
 ### Optional Hawkeye evidence gate
 
-Add `"hawkeye_script":"approved-script-id"` to the request before planning. After the approved build, export a manifest using `python -m planner hawkeye-manifest RUN_ID`. Run the approved workflow independently on that candidate. Import its trusted local export using `python -m planner hawkeye-verify RUN_ID result.json`. This is a local contract for a Hawkeye run export. The operator controls the source of the export. There is no remote call or signature verification.
+Pin both `hawkeye_script` (approved workflow ID) and `hawkeye_public_key` (32 raw Ed25519 public-key bytes in lowercase hexadecimal) in the request before planning. The approved plan binds both values. Earlier plans with a script but no key require a fresh plan and approval. The verifier's private key stays outside Saarang.
 
-The export must include `id`, `scriptId`, `status` equal to `success`, `completedAt` in epoch milliseconds and `evidence`. The evidence object contains `manifest_digest` and `checks`, keyed by every original acceptance ID. Each value contains `passed: true` and a 64-character lowercase SHA-256 `observation_digest`. The digest binds the script, approval, revision, commit, candidate, snapshot and exact acceptance conditions. The verdict is stored separately from developer output. Missing or inconsistent evidence blocks publication for gated plans. Operator approval and human PR review still apply.
+After the build, run `python -m planner hawkeye-manifest RUN_ID`. The independent verifier runs the approved checks on the candidate and signs the result. Import the signed export using `python -m planner hawkeye-verify RUN_ID result.json`. The local verifier adapter must sign the report. The Hawkeye API's ordinary completion response does not include an Ed25519 signature.
+
+The export contains `id`, `scriptId`, `status` equal to `success`, `completedAt` in epoch milliseconds, `evidence` and `signature`. The evidence object has `manifest_digest` and `checks`, keyed by every original acceptance ID. Each check contains `passed: true` and a 64-character lowercase SHA-256 `observation_digest`. The manifest binds the script, approval, revision, commit, candidate, snapshot and exact acceptance conditions. The signature is the lowercase hex encoding of the Ed25519 signature over `planner.hawkeye.signed_bytes(report)`, which serializes the five signed fields as sorted compact ASCII JSON.
+
+Saarang verifies the signature during import and again before publication. A missing, changed, stale or unsigned verdict holds delivery. A repeated import of the same signed result is idempotent. The CLI never publishes based on a successful Hawkeye result alone. The operator approval and human PR review remain in force.
+
+For a separate local integration check, install the dependencies in the personal Hawkeye checkout, set `SAARANG_PLANNER_DB` to a disposable loopback PostgreSQL instance with permission to create a database, and run `python -m planner.hawkeye_smoke PATH_TO_HAWKEYE`. This runs the actual Fastify API in-process with a temporary synthetic account and minimal test schema. Its independent fixture checks the cart result on a fresh snapshot and signs the Hawkeye result with an ephemeral key. It then exercises Saarang's publication gate using the in-memory GitHub fixture.
 
 ### Synthetic comparison
 

@@ -1,6 +1,6 @@
 # Saarang testing readiness
 
-The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 412 distinct tests, including 333 application, 72 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
+The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 451 distinct tests, including 333 application, 111 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
 
 ## Coverage inventory
 
@@ -24,22 +24,22 @@ The original application inventory contained 324 tests across seven suites. The 
 
 ## Independent agent suites
 
-The previous 400-test baseline included 60 agent and integration tests. The split retained those cases and added 12. The 72 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
+The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 39 tests, including six reviewer and nine Hawkeye tests. The 111 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
 
 Run these commands from the root in a Python 3.11+ environment with `planner/requirements.txt` installed and `SAARANG_PLANNER_DB` pointing to a local PostgreSQL database. Each database test creates and drops a private schema and uses a temporary artifact directory. Use a role permitted to create schemas. A skipped database test is incomplete coverage.
 
 | Suite and exact command | Passed | Contract and negative cases |
 | --- | ---: | --- |
-| Planner and plan mode · `python -m unittest planner.test_planner -v` | 23 | Route preview makes no model call. Planning validates evidence, skills, scope, dependencies and model limits. Unsafe intake and a cyclic draft block the handoff. |
-| Developer · `python -m unittest planner.test_developer -v` | 13 | Pin image and commit, constrain file writes, require distinct unit cases and enforce attempt limits. Reject protected edits and exhaust malformed responses before review. |
-| Reviewer · `python -m unittest planner.test_reviewer -v` | 4 | Inspect existing tests and the exact sandbox candidate. Reject changed evidence, block defects and retry a malformed verdict once. |
-| Tester · `python -m unittest planner.test_tester -v` | 7 | Require independent named scenarios, protected tests, scanner evidence and metrics. Hold delivery on a high finding, failed scenario, incomplete scan or exhausted design retry. |
-| Delivery · `python -m unittest planner.test_delivery -v` | 8 | Reconcile one PR, validate its head, classify feedback, recheck and learn on closure. Pause, wrong heads and changed candidates prevent unsafe writes. |
-| Hawkeye · `python -m unittest planner.test_hawkeye -v` | 3 | Bind an independent export to the original acceptance IDs, approved script, candidate and revision. Reject missing, extra, failing, stale or replayed evidence. |
+| Planner and plan mode · `python -m unittest planner.test_planner -v` | 30 | Route preview does not invoke a model. A cyclic draft, invented research source, unsafe Unicode input and unresolved conflicting scope block approval. Defensive login requirements pass. Pinned review commits survive default branch changes and invalid or mismatched commits block handoff. |
+| Developer · `python -m unittest planner.test_developer -v` | 17 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. |
+| Reviewer · `python -m unittest planner.test_reviewer -v` | 10 | Reject missing, unreachable, duplicate and self-comparing assertions. Test stale evidence, invalid findings, bounded retry and a simulated defect report after green tests. |
+| Tester · `python -m unittest planner.test_tester -v` | 13 | Exercise independent checks, protected regression, scenario filename collisions, invalid scanner output and metric failures. A real scanner checks a synthetic debug configuration. |
+| Delivery · `python -m unittest planner.test_delivery -v` | 14 | Reconcile lost branch and PR responses, check exact candidate edits, ignore self-approval and stale reviews, test dismissal and duplicate feedback, and verify Linear pagination and identity. |
+| Hawkeye · `python -m unittest planner.test_hawkeye -v` | 12 | Require original acceptance IDs, approved workflow and a pinned Ed25519 verifier. Reject unsigned, stale, replayed, modified or incomplete results, including a changed receipt with a recomputed database digest. |
 | Shared memory and grants · `python -m unittest planner.test_memory -v` | 6 | Share scoped episodes, enforce role grants and verify idempotent recording. Reject revoked access and inconsistent event reuse. |
-| Global lifecycle · `python -m unittest planner.test_e2e -v` | 8 | Exercise CLI handoffs, approval, precise audit ordering, pause, recovery, parallel jobs, metrics and stale revisions. A second wave consumes the first verified snapshot. A blocked first wave starts no dependent task and performs no delivery writes. |
+| Global lifecycle · `python -m unittest planner.test_e2e -v` | 9 | Check handoffs, approval, exact audit inventory, parallel jobs, recovery and delivery. A hard process exit after a sandbox checkpoint resumes once. A blocked first wave starts no dependent task. |
 
-The global suite checks the approved handoff objects against what each developer actually receives. It compares the persisted wave edits, cumulative acceptance IDs, unit counts, independent scenarios and stage timestamps. It also verifies one simulated delivery and terminal polling. Set `SAARANG_TEST_BROWSER=1` for browser intake and displayed timeline checks. The 72-test discovery run and the eight independent runs cover the same inventory.
+The global suite checks the approved handoff objects against what each developer actually receives. It compares the persisted wave edits, cumulative acceptance IDs, unit counts, independent scenarios and stage timestamps. It also verifies one simulated delivery and terminal polling. Set `SAARANG_TEST_BROWSER=1` for browser intake and displayed timeline checks. Discovery includes each suite once. The optional Hawkeye API smoke and browser tests are reported separately.
 
 ## Stage acceptance
 
@@ -76,7 +76,9 @@ node tests/browser_smoke.cjs
 node tests/desktop.cjs
 ```
 
-Point `SAARANG_PLANNER_DB` at a fresh, disposable PostgreSQL database. Use a fresh `SAARANG_ARTIFACT_DIR` for these tests. Existing planner databases pin script versions and can reject a changed checkout. Set `SAARANG_TEST_BROWSER=1` to run the browser-to-planner workflow. Without a planner database the integration cases skip. Set `SAARANG_TEST_GRAPHIFY_IMAGE`, `SAARANG_TEST_DEVELOPER_IMAGE` and `SAARANG_TEST_SCANNER_IMAGE` to locally built image IDs to exercise the real containers. The default uses synthetic graph and scanner responses and executes fixed Python tests in isolated temporary directories. See the [planner guide](planner/README.md).
+Point `SAARANG_PLANNER_DB` at a fresh, disposable PostgreSQL database. Use a fresh `SAARANG_ARTIFACT_DIR` for these tests. Existing planner databases pin script versions and can reject a changed checkout. Set `SAARANG_TEST_BROWSER=1` to run the browser-to-planner workflow. Without a planner database the integration cases skip. Set `SAARANG_TEST_GRAPHIFY_IMAGE`, `SAARANG_TEST_DEVELOPER_IMAGE` and `SAARANG_TEST_SCANNER_IMAGE` to locally built image IDs to exercise the real containers. The default uses synthetic graph and scanner responses and executes fixed Python tests in isolated temporary directories. The real-scanner test skips unless `SAARANG_TEST_SCANNER_IMAGE` is supplied. See the [planner guide](planner/README.md).
+
+For the optional Hawkeye API smoke, use `python -m planner.hawkeye_smoke PATH_TO_HAWKEYE` with the personal Hawkeye checkout and locally installed Node dependencies. It exercises real Fastify routes and PostgreSQL, a synthetic worker and an independently signed observation. It rejects an unapproved workflow, a second claim and an invalid completion token. The Hawkeye export is signed by the local verifier adapter, separate from the API. Four Hawkeye route contract tests also passed in the personal checkout.
 
 For the intake suite, install `control-plane/requirements.txt` and `httpx2==2.18.2` in a separate environment. Set `TEST_DATABASE_URL` to a separate disposable database and run `python control-plane/test_intake.py -q`.
 
@@ -87,17 +89,18 @@ For the intake suite, install `control-plane/requirements.txt` and `httpx2==2.18
 | macOS, Python 3.9 | 333 application tests passed. Native Swift client built and signature verified. |
 | Linux arm64 container, Python 3.12 | 333 application tests passed. |
 | macOS and Linux Chromium | Browser workflow and desktop controls passed. |
-| macOS, Python 3.11 and PostgreSQL 16 | 72 agent and integration tests passed independently and through discovery. Seven intake tests passed in a separate database. |
-| Real local container checks | All eight global lifecycle tests passed with the Graphify, developer and Safe-anything images configured. Model and GitHub responses were synthetic. The high-severity scanner failure uses a fixture. |
+| macOS, Python 3.11 and PostgreSQL 16 | 111 agent and integration tests passed through discovery with the three local agent images configured. Seven intake tests passed in a separate database. |
+| Real local container checks | All nine global lifecycle tests passed with the Graphify, developer and Safe-anything images configured. The actual scanner detected a synthetic debug setting and cleared its corrected version. The high-severity case uses a fixture. |
 | Compose, Docker Desktop on macOS | Fresh local clone with the working changes applied, healthy app and PostgreSQL, 20 planner tables. Browser created one demo draft. Stop and restart retained that draft. |
-| Windows | CI includes the portable tests, demo and browser smoke. No local Windows execution. |
+| Windows | The prior review branch passed the nine portable tests, demo and Chromium smoke in Windows CI. The latest additions ran locally on macOS. Native Windows agent recovery remains unverified. |
 
 The [quickstart](QUICKSTART.md) describes the hands-on workflow. The sample comparison ran two arms against the same immutable acceptance checks. Both verified one task. The direct replay used one model call and zero human interventions. Saarang used seven calls and one approval. The token counts were synthetic and the cost was unknown. This checks the measurement harness only.
 
 ## Remaining boundaries
 
 - Live Codex authentication, real provider output, GitHub and Linear writes, hosted workflows and deployment were outside this run. The current tests use local fixtures.
-- The personal Hawkeye checkout at `2e09e28` supplied the run completion format. The local import assumes a trusted operator and an independently run workflow. There is no live connection or signature validation.
-- The dashboard shows the latest planner run for the current revision. Earlier runs are available through CLI trace selection. Planner pause is cooperative at checkpoints. A process killed before its first durable receipt can repeat an unfinished operation.
+- The personal Hawkeye API at `2e09e28` ran in-process against a disposable database. A local verifier checked the candidate and signed the run result using an ephemeral key. Real deployment, long-lived key management and production workflow execution remain pending.
+- The dashboard shows the latest planner run for the current revision. Earlier runs are available through CLI trace selection. Planner pause is cooperative at checkpoints. A hard process exit after the sandbox checkpoint recovered without repeating the candidate or delivery. A process killed before its first durable receipt can repeat an unfinished operation.
 - The desktop queue remains serial. Parallel ticket execution is available via `build-batch` for approved planner jobs. Native Windows safeguards still need verification, particularly descendant process cancellation and orphan recovery.
+- Safe-anything runs offline and skips vulnerability database checks. Installed-package compatibility passed for 77 packages using `uv pip check --python .venv/bin/python`. A current dependency advisory scan remains pending.
 - The [planned provider feature](docs/provider-backlog.md) is separate from the tested Codex path.

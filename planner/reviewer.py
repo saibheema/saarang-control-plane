@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from saarang import project
 
 from . import policy, tools
+from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
 
@@ -35,16 +36,22 @@ def inspect_tests(source, edits, handoff):
     for path in {check["test_file"] for check in handoff["checks"]}:
         old = ast.parse(source[path])
         new = ast.parse(edits.get(path, source[path]))
-        methods = {node.name: node for node in ast.walk(new)
-                   if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")}
+        methods = {}
+        for node in ast.walk(new):
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+                continue
+            if node.name in methods:
+                findings.append({"path": path, "line": node.lineno, "defect": "Duplicate test " + node.name})
+            methods[node.name] = node
+        required = {check.get("test_case") for check in handoff["checks"] if check["test_file"] == path}
+        for name in sorted(required - methods.keys() - {None}):
+            findings.append({"path": path, "line": 1, "defect": "Missing required test " + name})
         for node in ast.walk(old):
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
                 if node.name not in methods or ast.dump(methods[node.name]) != ast.dump(node):
                     findings.append({"path": path, "line": node.lineno, "defect": "Existing test changed or removed"})
         for name, node in methods.items():
-            if not any(isinstance(child, ast.Assert) or (
-                    isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-                    and child.func.attr.startswith("assert")) for child in ast.walk(node)):
+            if not has_assertion(node):
                 findings.append({"path": path, "line": node.lineno, "defect": "Missing assertion in " + name})
     return findings
 
@@ -65,6 +72,7 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
         with trace.step("review_static", task_id=task, candidate=digest) as step:
             findings = inspect_tests(source, edits, handoff)
             if findings:
+                step.details["findings"] = findings
                 step.finish("blocked", "test_integrity")
             return {"findings": findings}
 

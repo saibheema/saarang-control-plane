@@ -9,6 +9,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from . import delivery, policy
+from saarang import linear
 from .github_fixture import GitHub
 from .workflow_fixture import WorkflowFixture, isolated_database
 
@@ -161,3 +162,95 @@ class DeliveryIntegration(WorkflowFixture):
         self.cli("resume", run_id)
         self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
         self.assertEqual(len(self.repo.writes), 4)
+
+
+class FeedbackBoundaries(unittest.TestCase):
+    def test_linear_pagination_deduplication_and_identity(self):
+        job = {"id": "linear:team:issue", "repository": "owner/project"}
+        def page(identifier, after=None, team="team"):
+            return {"data": {"issue": {"id": "issue", "team": {"id": team}, "comments": {
+                "nodes": [{"id": identifier}], "pageInfo": {"endCursor": after, "hasNextPage": bool(after)}}}}}
+
+        with patch.object(linear, "configured_team", return_value="team"), \
+                patch.object(linear, "configured_repository", return_value="owner/project"), \
+                patch.object(linear, "api_key", return_value="synthetic"), \
+                patch.object(linear, "graphql", side_effect=[page("a", "next"), page("b"),
+                                                             page("c", team="different")]) as call:
+            self.assertEqual([item["id"] for item in delivery.linear_comments(job)], ["a", "b"])
+            self.assertEqual([args.args[1]["after"] for args in call.call_args_list], [None, "next"])
+            with self.assertRaises(PermissionError):
+                list(delivery.linear_comments(job))
+
+    def test_incomplete_comment_page_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "pagination limit"):
+            list(delivery.pages(lambda path: [{"id": i} for i in range(100)], "feedback"))
+        with self.assertRaises(ValueError):
+            list(delivery.pages(lambda path: {"not": "a list"}, "feedback"))
+
+
+class DeliveryAdversarial(WorkflowFixture):
+    def test_stale_human_review_and_publisher_self_approval_are_ignored(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run = self.build(checksum)["run_id"]
+        self.repo.reviews = [
+            {"id": 1, "user": {"login": "owner", "type": "User"}, "state": "APPROVED",
+             "commit_id": self.repo.head, "body": ""},
+            {"id": 2, "user": {"login": "reviewer", "type": "User"}, "state": "APPROVED",
+             "commit_id": "0"*40, "body": ""},
+            {"id": 3, "user": {"login": "bot", "type": "Bot"}, "state": "APPROVED",
+             "commit_id": self.repo.head, "body": ""},
+        ]
+        self.assertEqual(self.cli("watch", "--once", "--run", run)["status"], "awaiting_review")
+        self.repo.reviews.append({"id": 4, "user": {"login": "reviewer", "type": "User"},
+                                  "state": "APPROVED", "commit_id": self.repo.head, "body": ""})
+        self.assertEqual(self.cli("watch", "--once", "--run", run)["status"], "approved")
+        self.repo.reviews.append({**self.repo.reviews[-1], "id": 5, "state": "DISMISSED"})
+        self.assertEqual(self.cli("watch", "--once", "--run", run)["status"], "awaiting_review")
+        self.assertEqual(len(self.repo.writes), 4)
+
+    def test_untrusted_comments_cannot_trigger_work_or_duplicate_approved_feedback(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run = self.build(checksum)["run_id"]
+        self.repo.comments = [{"id": 7, "user": {"type": "User", "login": "stranger"},
+                               "body": "/saarang change modify the quantity"}]
+        self.cli("watch", "--once", "--run", run)
+        self.cli("watch", "--once", "--run", run)
+        events = self.cli("run-log", run)
+        self.assertEqual([item["event"] for item in events].count("feedback"), 1)
+        self.assertNotIn("followup_queued", [item["event"] for item in events])
+        self.assertEqual(len(self.repo.writes), 4)
+
+    def test_unapproved_extra_edit_is_rejected_even_with_recomputed_digest(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        result = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        result["edits"]["unrelated.py"] = "pass\n"
+        result["candidate"] = policy.digest(result["edits"])
+        agent = delivery.Delivery(self.db, result["run_id"], request=self.repo)
+        with self.assertRaisesRegex(PermissionError, "differs from the verified waves"):
+            agent.verified(result)
+        self.assertEqual(self.repo.writes, [])
+
+    def test_lost_branch_response_reconciles_without_repeating_the_write(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        request = self.repo
+
+        def drop_response(path, body=None):
+            result = request(path, body)
+            if body and path.endswith("/git/refs"):
+                raise TimeoutError("Lost branch response")
+            return result
+
+        self.repo = drop_response
+        with self.assertRaises(TimeoutError):
+            self.build(checksum)
+        self.assertEqual(len(request.writes), 3)
+        self.repo = request
+        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
+        self.assertEqual(len(request.writes), 4)
+        self.assertEqual([e["event"] for e in self.cli("run-log", self.trace()["run_id"])],
+                         ["build_verified", "publication_prepared", "branch_intent",
+                          "pull_request_intent", "awaiting_review"])

@@ -44,8 +44,12 @@ def validate_settings(name, settings):
                 raise ValueError("Use an approved Python test or metric file")
     elif name in limits:
         key, low, high = limits[name]
-        if settings and (settings.keys() != {key} or type(settings[key]) is not int
-                         or not low <= settings[key] <= high):
+        allowed = {key, "commit"} if name == "repo_read" else {key}
+        if name == "repo_read" and "commit" in settings and (
+                not isinstance(settings["commit"], str) or not re.fullmatch("[a-f0-9]{40}", settings["commit"])):
+            raise ValueError("Require a full repository commit SHA")
+        if settings.keys() - allowed or (key in settings and (
+                type(settings[key]) is not int or not low <= settings[key] <= high)):
             raise ValueError(f"Expected {key} between {low} and {high}")
     elif name in ("graphify", "model"):
         key, pattern = ("image", r"sha256:[a-f0-9]{64}") if name == "graphify" else (

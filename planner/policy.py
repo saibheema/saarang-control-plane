@@ -21,12 +21,15 @@ class Request(BaseModel):
     complex: bool = False
     api: bool = False
     hawkeye_script: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    hawkeye_public_key: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     github_issue: int | None = Field(default=None, ge=1, le=2147483647)
     metrics: list[spec.Metric] = Field(default_factory=list, max_length=20)
     skill: Literal["be-delusional", "bedelusional"] | None = None
 
     @model_validator(mode="after")
     def validate_context(self):
+        if bool(self.hawkeye_script) != bool(self.hawkeye_public_key):
+            raise ValueError("Pin both the Hawkeye script and its verifier public key")
         if len({metric.name for metric in self.metrics}) != len(self.metrics):
             raise ValueError("Metric names must be unique")
         if self.skill == "bedelusional":

@@ -1,4 +1,7 @@
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from .build import Build, Candidate
@@ -200,3 +203,91 @@ class DeveloperIntegration(WorkflowFixture):
             self.build(checksum)
         self.assertEqual(self.trace()["steps"][-1]["status"], "blocked")
         self.assertEqual(self.repo.writes, [])
+
+    def test_failed_test_then_correction_keeps_only_the_verified_candidate(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        calls = []
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "Candidate":
+                calls.append(data["failed_candidate"])
+                if len(calls) == 1:
+                    return {**answer, "edits": {**answer["edits"], "app.py": "def value(): return 2\n"}}
+            return answer
+
+        self.response = reply
+        result = self.build(checksum)
+        self.assertIsNone(calls[0])
+        self.assertIn("assigned tests failed", calls[1]["issue"])
+        self.assertEqual(result["edits"]["app.py"], "def value(): return 1\n")
+        self.assertEqual([s["status"] for s in self.trace()["steps"] if s["step"] == "sandbox"],
+                         ["failed", "passed"])
+        self.assertEqual(len(self.repo.writes), 4)
+
+    def test_changed_repository_head_after_approval_fails_before_developer(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        self.repo.base = "f"*40
+        with self.assertRaisesRegex(PermissionError, "Repository changed"):
+            self.build(checksum)
+        self.assertNotIn("Candidate", [name for name, _ in self.calls])
+        self.assertEqual(self.repo.writes, [])
+
+    def test_repeated_bad_candidate_stops_retry_without_review(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "Candidate":
+                return {**answer, "edits": {**answer["edits"], "app.py": "def value(): return -1\n"}}
+            return answer
+
+        self.response = reply
+        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
+            self.build(checksum)
+        self.assertEqual([s["status"] for s in self.trace()["steps"] if s["step"] == "sandbox"],
+                         ["failed", "stopped"])
+        self.assertNotIn("Verdict", [name for name, _ in self.calls])
+        self.assertEqual(self.repo.writes, [])
+
+
+class MergePreview(unittest.TestCase):
+    def test_real_git_merge_preview_for_independent_edits_and_conflicts(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+        git("init", "-q")
+        git("config", "user.name", "Synthetic")
+        git("config", "user.email", "synthetic@example.invalid")
+        git("config", "commit.gpgSign", "false")
+        (root / "app.py").write_text("value = 0\n")
+        (root / "other.py").write_text("label = 'base'\n")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        (root / "app.py").write_text("value = 1\n")
+        git("commit", "-qam", "main")
+        main = git("rev-parse", "HEAD")
+        git("checkout", "-q", "--detach", base)
+        (root / "other.py").write_text("label = 'candidate'\n")
+        git("commit", "-qam", "independent")
+        independent = git("rev-parse", "HEAD")
+        (root / "app.py").write_text("value = 2\n")
+        git("commit", "-qam", "conflict")
+        conflicting = git("rev-parse", "HEAD")
+        refs = git("show-ref")
+        self.assertEqual(developer.merge_preview(root, base, main, independent)["status"], "needs_integration_tests")
+        result = developer.merge_preview(root, base, main, conflicting)
+        self.assertEqual(result["status"], "conflict")
+        self.assertIn("app.py", result["conflicts"])
+        self.assertEqual(git("show-ref"), refs)
+        self.assertEqual(git("status", "--porcelain"), "")
+        with self.assertRaisesRegex(ValueError, "merge base"):
+            developer.merge_preview(root, main, main, conflicting)

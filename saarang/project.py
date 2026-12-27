@@ -266,18 +266,20 @@ def github_request(path, active, body=None):
     return read_json(result.stdout)
 
 
-def context(repository, files, active, *, max_bytes=24000, reader=None):
+def context(repository, files, active, *, max_bytes=24000, reader=None, commit_sha=None):
     """Use one commit for all reads. Never check out or run code from the repository."""
     read = reader or github
     require_active(active)
     info = read(f"repos/{repository}", active)
     if info["full_name"].lower() != repository or info["archived"]:
         raise PlanningError("Check the GitHub repository mapping")
-    branch = info["default_branch"]
+    if commit_sha is not None and not re.fullmatch("[0-9a-f]{40}", commit_sha):
+        raise PlanningError("Invalid repository commit")
+    branch = commit_sha or info["default_branch"]
     require_active(active)
     commit = read(f"repos/{repository}/commits/{quote(branch, safe='')}", active)
     sha = commit["sha"]
-    if not re.fullmatch("[0-9a-f]{40}", sha):
+    if not re.fullmatch("[0-9a-f]{40}", sha) or (commit_sha is not None and sha != commit_sha):
         raise PlanningError("Invalid repository commit")
     return branch, sha, commit_sources(repository, commit, files, active, max_bytes=max_bytes, reader=read)
 

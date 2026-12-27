@@ -39,7 +39,10 @@ def report(db, run_id, steps, timeline):
                 if required <= set(qa.get("acceptance_ids", [])):
                     verified.add(handoff["task"])
     metrics = summarize(steps, timeline, verified, len(spec.get("task_order", [])), bool(run["approved_by"]))
-    if spec.get("hawkeye_script") and not db.execute(
-            "SELECT 1 FROM hawkeye_verdicts WHERE run_id=%s", (run_id,)).fetchone():
-        metrics.update(verified=0, success_rate=0 if metrics["attempted"] else None, hawkeye="waiting")
+    if spec.get("hawkeye_script"):
+        from . import hawkeye
+        try:
+            hawkeye.require(db, run_id)
+        except (ValueError, PermissionError):
+            metrics.update(verified=0, success_rate=0 if metrics["attempted"] else None, hawkeye="waiting")
     return metrics

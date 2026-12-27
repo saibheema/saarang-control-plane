@@ -60,3 +60,105 @@ class ReviewIntegration(WorkflowFixture):
         steps = self.trace()["steps"]
         self.assertEqual([s["status"] for s in steps if s["step"] == "review"], ["failed", "passed"])
         self.assertEqual([s["step"] for s in steps].count("sandbox"), 1)
+
+    def test_passed_sandbox_with_a_hidden_defect_never_reaches_publication(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+
+        def reply(schema, data):
+            if schema == "Candidate":
+                # The original checks exercise only value() and miss the optional input.
+                answer = respond(schema, data)
+                return {**answer, "edits": {**EDITS, "app.py": "def value(quantity=1): return 1\n"}}
+            if schema == "Verdict":
+                self.assertEqual(data["source"]["app.py"], SOURCE["app.py"])
+                self.assertEqual(data["receipt"]["candidate"], policy.digest(data["edits"]))
+                self.assertTrue(data["receipt"]["passed"])
+                self.assertEqual(data["handoff"]["checks"], self.trace_spec["acceptance"])
+                return {"findings": [{"path": "app.py", "line": 1,
+                                      "defect": "New quantity argument is silently ignored."}]}
+            return respond(schema, data)
+
+        self.trace_spec = self.db.execute("SELECT spec FROM planner_runs").fetchone()["spec"]
+        self.response = reply
+        with self.assertRaisesRegex(ValueError, "Reviewer requested changes"):
+            self.build(checksum)
+        stages = self.trace()["steps"]
+        self.assertEqual([(s["step"], s["status"]) for s in stages[-3:]],
+                         [("sandbox", "passed"), ("review_static", "passed"), ("review", "blocked")])
+        self.assertEqual(stages[-1]["details"]["findings"][0]["path"], "app.py")
+        self.assertEqual(self.repo.writes, [])
+
+    def test_unreachable_assertion_blocks_even_a_green_sandbox(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "Candidate":
+                tests = EDITS["test_app.py"].replace("self.assertEqual(value(), 1)", "return\n        self.assertEqual(value(), 1)")
+                return {**answer, "edits": {**EDITS, "test_app.py": tests}}
+            return answer
+
+        self.response = reply
+        with self.assertRaisesRegex(ValueError, "Reviewer requested changes"):
+            self.build(checksum)
+        stages = self.trace()["steps"]
+        self.assertEqual((stages[-2]["status"], stages[-1]["reason"]), ("passed", "test_integrity"))
+        self.assertIn("test_value", stages[-1]["details"]["findings"][0]["defect"])
+        self.assertNotIn("Verdict", [schema for schema, _ in self.calls])
+        self.assertEqual(self.repo.writes, [])
+
+    def test_reviewer_cannot_cite_unapproved_files_or_nonexistent_lines(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        for path, line in (("protected.py", 1), ("app.py", 1000)):
+            with self.subTest(path=path, line=line):
+                def reply(schema, data):
+                    if schema == "Verdict":
+                        return {"findings": [{"path": path, "line": line, "defect": "Unverifiable finding"}]}
+                    return respond(schema, data)
+
+                self.response = reply
+                with self.assertRaisesRegex(ValueError, "outside this candidate"):
+                    self.build(checksum)
+                self.assertEqual(self.repo.writes, [])
+        self.assertEqual([schema for schema, _ in self.calls].count("Candidate"), 1)
+
+    def test_second_invalid_verdict_exhausts_retry(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        self.response = lambda schema, data: {"findings": None} if schema == "Verdict" else respond(schema, data)
+        with self.assertRaises(ValueError):
+            self.build(checksum)
+        reviews = [s for s in self.trace()["steps"] if s["step"] == "review"]
+        self.assertEqual([r["status"] for r in reviews], ["failed", "failed"])
+        self.assertEqual([r["attempt"] for r in reviews], [1, 2])
+        self.assertEqual(self.repo.writes, [])
+
+
+class AdversarialAssertions(unittest.TestCase):
+    def inspect(self, body):
+        path = "test_app.py"
+        handoff = {"checks": [{"test_file": path, "test_case": "test_value"}]}
+        return reviewer.inspect_tests({path: ""}, {path: body}, handoff)
+
+    def test_rejects_noop_assertions_and_shadowed_methods(self):
+        for body in ("assert True", "self.assertEqual(1, 1)", "self.assertEqual(value(), value())",
+                     "if False: self.assertEqual(value(), 1)", "def hidden(): self.assertEqual(value(), 1)",
+                     "return\n    self.assertEqual(value(), 1)", "other.assertEqual(value(), 1)"):
+            with self.subTest(body=body):
+                self.assertTrue(self.inspect("def test_value(self):\n    " + body))
+        self.assertTrue(self.inspect("def test_value(self): self.assertEqual(value(), 1)\n" * 2))
+        self.assertTrue(self.inspect("def test_something_else(self): self.assertEqual(value(), 1)"))
+
+    def test_legitimate_parameterized_and_exception_checks_pass(self):
+        for body in ("for item in items:\n        self.assertEqual(value(item), 1)",
+                     "with self.assertRaises(ValueError):\n        value(None)",
+                     "assert value() == 1", "with self.subTest(x=1):\n        self.assertEqual(value(), 1)"):
+            with self.subTest(body=body):
+                self.assertEqual(self.inspect("def test_value(self):\n    " + body), [])

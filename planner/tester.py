@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from saarang import project
 
 from . import developer, policy, tools
+from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
 
@@ -38,12 +39,11 @@ def validate_scenarios(scenarios, tasks):
             len(names) > 100 or len(names) != len(set(names))):
         raise ValueError("Require distinct independent scenarios for every task")
     tree = ast.parse(scenarios.source)
-    methods = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    for name in names:
-        if not name.startswith("test_") or name not in methods or not any(
-                isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-                and child.func.attr.startswith("assert") for child in ast.walk(methods[name])):
-            raise ValueError("Require an executable unittest method with an assertion")
+    methods = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
+    if (len(methods) != len(names) or {method.name for method in methods} != set(names)
+            or any(not name.startswith("test_") for name in names)
+            or any(not has_assertion(method) for method in methods)):
+        raise ValueError("Require an executable unittest method with an assertion")
 
 
 def scan(grants, files):

@@ -153,8 +153,11 @@ class Build:
         repo = self.job["repository"]
         git = self.grants["images"]["git"]
         reader = images.git_reader(git, repo) if git else None
+        planner = policy.resolve(self.db, self.scope, repo)
+        options = policy.require(planner, "repo_read", "tool")
         _, commit, files = project.context(repo, sorted(self.paths), lambda: time.monotonic() < self.deadline,
-                                           max_bytes=128000, reader=reader)
+                                           max_bytes=options.get("max_bytes", 128000), reader=reader,
+                                           commit_sha=options.get("commit"))
         if commit != self.spec["commit"] or set(files) != self.paths:
             raise PermissionError("Repository changed. Replan and approve again.")
         return files
