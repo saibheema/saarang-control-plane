@@ -205,34 +205,44 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
 
 
 def github(path, active):
+    return github_request(path, active)
+
+
+def github_request(path, active, body=None):
+    """Use the host's GitHub CLI. A separate read-only credential is never used for writes."""
     gh = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
     if not gh:
         raise PlanningError("Install GitHub CLI to access the configured repository")
     environment = {key: os.environ[key] for key in ("HOME", "PATH", "GH_CONFIG_DIR", "GH_TOKEN")
                    if key in os.environ}
     environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
-    if os.environ.get("SAARANG_GITHUB_READ_FILE"):
+    if body is None and os.environ.get("SAARANG_GITHUB_READ_FILE"):
         environment["GH_TOKEN"] = Path(os.environ["SAARANG_GITHUB_READ_FILE"]).read_text().strip()
+    command = [gh, "api", path]
+    if body is not None:
+        command.extend(["--method", "POST", "--input", "-"])
     with tempfile.TemporaryDirectory() as directory:
-        result = run([gh, "api", path], active, 15, cwd=directory, env=environment)
+        result = run(command, active, 30 if body is not None else 15, cwd=directory, env=environment,
+                     payload=json.dumps(body) if body is not None else None)
     if result.returncode:
         raise PlanningError("GitHub read failed. Check sign-in and repository access.")
     return read_json(result.stdout)
 
 
-def context(repository, files, active):
+def context(repository, files, active, *, max_bytes=24000, reader=None):
     """Use one commit for all reads. Never check out or run code from the repository."""
+    read = reader or github
     require_active(active)
-    info = github(f"repos/{repository}", active)
+    info = read(f"repos/{repository}", active)
     if info["full_name"].lower() != repository or info["archived"]:
         raise PlanningError("Check the GitHub repository mapping")
     branch = info["default_branch"]
     require_active(active)
-    commit = github(f"repos/{repository}/commits/{quote(branch, safe='')}", active)
+    commit = read(f"repos/{repository}/commits/{quote(branch, safe='')}", active)
     sha = commit["sha"]
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise PlanningError("Invalid repository commit")
-    return branch, sha, commit_sources(repository, commit, files, active)
+    return branch, sha, commit_sources(repository, commit, files, active, max_bytes=max_bytes, reader=read)
 
 
 def pinned_sources(repository, sha, files, active):
@@ -244,11 +254,12 @@ def pinned_sources(repository, sha, files, active):
     return commit_sources(repository, commit, files, active)
 
 
-def commit_sources(repository, commit, files, active):
+def commit_sources(repository, commit, files, active, *, max_bytes=24000, reader=None):
+    read = reader or github
     sha = commit["sha"]
     sources = {}
     if files:
-        tree = github(f"repos/{repository}/git/trees/{commit['commit']['tree']['sha']}?recursive=1", active)
+        tree = read(f"repos/{repository}/git/trees/{commit['commit']['tree']['sha']}?recursive=1", active)
         if tree["truncated"]:
             raise PlanningError("Cannot verify the complete repository tree")
         entries = {item["path"]: item for item in tree["tree"]}
@@ -257,20 +268,20 @@ def commit_sources(repository, commit, files, active):
         entry = entries.get(path)
         if not entry or entry["mode"] != "100644" or entry["type"] != "blob":
             raise PlanningError("Select only regular non-executable repository files")
-        blob = github(f"repos/{repository}/contents/{path}?ref={sha}", active)
+        blob = read(f"repos/{repository}/contents/{path}?ref={sha}", active)
         if (blob["type"] != "file" or blob["path"] != path or blob["encoding"] != "base64"
                 or blob["sha"] != entry["sha"]):
             raise PlanningError("Selected project path is not a text file")
         data = base64.b64decode(blob["content"])
-        if len(data) > 24000 or len(data) != blob["size"] or b"\0" in data:
-            raise PlanningError("Select text files smaller than 24 KB")
+        if len(data) > max_bytes or len(data) != blob["size"] or b"\0" in data:
+            raise PlanningError(f"Select text files up to {max_bytes} bytes")
         if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != entry["sha"]:
             raise PlanningError("The GitHub contents do not match the pinned blob")
         sources[path] = data.decode()
     return sources
 
 
-def model(prompt, active, lock_fd):
+def model(prompt, active, lock_fd, *, model_name=None, effort=None):
     """One bounded, read-only model call with no checkout or inherited tracker key."""
     binary = shutil.which("codex")
     if not binary and sys.platform == "darwin":
@@ -285,12 +296,15 @@ def model(prompt, active, lock_fd):
                "--ignore-user-config", "--sandbox", "read-only", "--skip-git-repo-check",
                "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps",
                "--web-search", "disabled", "--json", "-"]
+    if model_name:
+        command[2:2] = ["--model", model_name, "--effort", effort]
     environment = {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "TMPDIR", "CODEX_HOME")
                    if key in os.environ}
     if os.environ.get("SAARANG_CODEX_KEY_FILE"):
         environment["CODEX_API_KEY"] = Path(os.environ["SAARANG_CODEX_KEY_FILE"]).read_text().strip()
     with tempfile.TemporaryDirectory() as directory:
-        result = run(command, active, 90, cwd=directory, env=environment, payload=prompt, lock_fd=lock_fd)
+        result = run(command, active, 480 if model_name else 90, cwd=directory, env=environment,
+                     payload=prompt, lock_fd=lock_fd)
         if result.returncode:
             raise PlanningError("Codex planning failed. Check CLI sign-in.")
     messages = []
@@ -374,6 +388,11 @@ def assess(phase, details, active, lock_fd, reserve=None):
 
 
 def plan(ticket, repository, active, lock_fd, reserve=None):
+    from .intake_review import findings
+
+    issues = findings(ticket.title, ticket.description or "")
+    if issues:
+        return {"question": " ".join(issue["message"] for issue in issues)}
     config = settings()
     if not config:
         return {"question": "Set SAARANG_PLAN_FILES and SAARANG_TEST_COMMAND to enable planning."}

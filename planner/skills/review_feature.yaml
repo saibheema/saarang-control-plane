@@ -1,0 +1,5 @@
+name: review_feature
+instructions: >-
+  Follow the user outcome through the assigned changes. Check empty, boundary and error
+  cases against the spec. Respect the scope of this wave and defer downstream tasks until
+  their handoffs.

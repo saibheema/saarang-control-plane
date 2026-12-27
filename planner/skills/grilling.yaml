@@ -1,0 +1,4 @@
+name: grilling
+instructions: |-
+  Identify the next decisions that can be answered independently. Give a
+      recommended answer to each. Ask dependent questions only after their prerequisites are settled.

@@ -1,0 +1,5 @@
+name: grill-with-docs
+instructions: |-
+  Resolve ambiguity through focused questions. Inspect the supplied code,
+      approved learnings and prior answers first. Ask for product choices only. Record the confirmed
+      decisions and their sources; propose documentation changes without writing files.

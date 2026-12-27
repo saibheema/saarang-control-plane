@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import cloud, fixture, linear, project, publish
+from . import cloud, fixture, intake_review, linear, project, publish
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
@@ -361,6 +361,7 @@ class Store:
             raise ValueError("Enter a title and acceptance criteria")
         if "\n" in title or "\r" in title or len(title) > 250:
             raise ValueError("Use a single-line title of up to 250 characters")
+        intake_review.require_safe(title, description)
         return title.strip() + "\n\n" + description.strip()
 
     def file_story(self, delivery, repository, title, description):
@@ -390,6 +391,7 @@ class Store:
             raise ValueError("Enter valid Unicode text for the issue")
         if not title or len(title) > 250 or not description or len(title) + len(description) + 2 > 4000:
             raise ValueError("Enter a title and acceptance criteria within 4,000 characters")
+        intake_review.require_safe(title, description)
         fingerprint = digest([team, repository, title, description])
         with self.transaction() as db:
             # Acknowledged requests retain their identity even if the retry token is missing.
@@ -521,6 +523,7 @@ class Store:
         """Bind a provider revision and queue transition in the same transaction."""
         if ticket.team != linear.configured_team() or repository != linear.configured_repository() or not repository:
             raise Conflict("Check the Linear team and repository mapping")
+        intake_review.require_safe(ticket.title, ticket.description or "")
         identity = f"{ticket.team}:{ticket.id}"
         task = ticket.title + ("\n\n" + ticket.description if ticket.description else "")
         # Refresh a closed receipt before using it to unlock a newer revision.
@@ -637,16 +640,18 @@ class Store:
                           WHERE id=?""", (uuid.uuid4().hex, row["id"]))
             event(db, row["id"], "held", {"error": "Issue is no longer eligible in Linear."})
 
-    def repository_input(self, db, row):
+    @staticmethod
+    def repository_input(db, row):
         if not row["ticket"].startswith("story:"):
-            return self.linear_input(db, row)
+            return Store.linear_input(db, row)
         story = db.execute("SELECT repository FROM stories WHERE job=?", (row["id"],)).fetchone()
         if not story:
             raise Conflict("Missing story repository")
         title, _, description = row["task"].partition("\n\n")
         return {"repository": story["repository"], "ticket": SimpleNamespace(title=title, description=description)}
 
-    def linear_input(self, db, row):
+    @staticmethod
+    def linear_input(db, row):
         item = db.execute("SELECT repository,ticket FROM linear_inputs WHERE job=? AND revision=?",
                           (row["id"], row["revision"])).fetchone()
         if not item:

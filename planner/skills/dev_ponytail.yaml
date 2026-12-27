@@ -1,0 +1,13 @@
+# Adapted from DietrichGebert/ponytail at c01848810e995f356b91dfcf5d1d24fa8c5dda67.
+# MIT license and attribution in Ponytail-LICENSE.txt.
+name: dev_ponytail
+instructions: >-
+  Apply Ponytail to every development handoff. Inspect the supplied callers, tests,
+  fixtures, configuration and interfaces before editing. Identify the smallest
+  change that satisfies the entire contract. Prefer deleting unnecessary logic,
+  reusing an existing helper, then using the standard library or an installed
+  dependency. Avoid speculative options, new packages, duplicate code and unrelated
+  formatting. Fix the root cause where it is shared. Favor readable code over
+  compressed expressions. Keep compatibility, data integrity, validation, security,
+  accessibility, error handling and all required tests. Respect the handoff's file
+  permissions and JSON output format.

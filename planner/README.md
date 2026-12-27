@@ -1,0 +1,562 @@
+# Saarang planner pilot
+
+The planner reads an existing story or Linear ticket revision from the Saarang SQLite journal in read-only mode. It stores policy, checkpoints, research, specs and approvals in a dedicated PostgreSQL database. The build command consumes an approved spec and can publish a verified candidate for human review. Use a disposable journal with the runner Off for the pilot.
+
+## Local setup
+
+Use Python 3.11+, Docker, PostgreSQL, and GitHub CLI with read access. The Docker image runs Graphify without network access. The Python process acts as the trusted host. The planning model receives only the supplied context and has no direct tools. The separate research call can search the public web when granted.
+
+From the repository root, install the isolated dependencies and build the indexer.
+
+```sh
+python -m pip install -r planner/requirements.txt
+python -m unittest discover -s planner -t . -q
+docker build -t saarang-planner-index:local planner
+docker image inspect saarang-planner-index:local --format '{{.Id}}'
+```
+
+Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved model supporting JSON mode and web search. Set `OPENAI_API_KEY` for live planning. The route preview needs only the database. The current intake module uses Unix file locking, so use WSL for a Windows host.
+
+Alternatively set `SAARANG_PLANNER_PROVIDER=codex` and use the signed-in Codex CLI. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
+
+Initialize a fresh hierarchy once. The four scope names must be globally unique. Select only files approved for model input. The optional `--research` grants public research for this repo.
+
+```sh
+python -m planner init owner/project org division project repo src/app.py src/api.py --research
+```
+
+Create a local request file. The classification is trusted operator metadata, independent of the ticket text. Mark vulnerabilities explicitly, including those reported as bugs. The public topic must contain only information approved for external search.
+
+```json
+{"kind":"feature","customer_facing":true,"public_topic":"Public checkout retry experiences"}
+```
+
+| Input | Route |
+| --- | --- |
+| Ordinary bug | Specs only, unless research is explicitly required |
+| Internal feature | Specs and product planning |
+| Customer-facing feature or ticket | Add market analysis unless explicitly skipped |
+| Feature with unknown audience | Ask for classification before planning |
+| Security issue or security flag | Defensive research takes priority, even if market research is skipped |
+| Named layer with criteria | Compare existing and proposed designs against each criterion |
+
+For a layer decision, add `"layer":"Laya","criteria":["Enforces the required isolation boundary"]` to the request. The model supplies evidence and pass/fail/unknown assessments. The deterministic rule keeps the existing design if it meets all criteria, otherwise adopts the proposal only if it meets all criteria. Unknowns or two failing designs require clarification. The planner does not install a layer.
+
+Use a real intake job ID in place of 42. The default journal is `~/.saarang/demo.sqlite`. Use `--db PATH` for a separate journal.
+
+```sh
+python -m planner route repo 42 request.json
+python -m planner plan repo 42 request.json
+python -m planner plan repo 42 request.json --answer "Keep the original refund ID"
+python -m planner approve repo 42 request.json SPEC_HASH OWNER
+```
+
+The route preview shows selected and skipped capabilities. A missing classification or public topic requires updating the request before starting. Questions from LangGraph use the same request and `--answer`. The host permits up to eight model calls per run, including research. Approval records a local operator label and the exact spec hash. It is not authenticated identity. Review semantic correctness and source quality before approval. The pilot permits one plan per intake revision, mode and policy hash. A policy change requires a new plan. A changed brief requires a new intake revision.
+
+## Exit conditions and task history
+
+Run `python -m planner install-skills <repo-scope>` to add the trace table and grant to an existing pilot.
+The CLI reads the latest run for the selected intake revision. Use `--run ID` to select another
+run for that revision, or `--task ID` to restrict the output to one task.
+
+```sh
+python -m planner trace repo 42
+python -m planner trace repo 42 --task T1
+```
+
+The `planner_steps` table records a running row at entry, then the exit condition, outcome,
+reason, timestamps, duration and safe metadata. The CLI holds the run lock and marks abandoned
+running steps as interrupted when reopening a run. The trace omits prompts, answers, source
+payloads, credentials and raw provider errors. The existing `planner_events` table counts model calls.
+
+| Step | Exit |
+| --- | --- |
+| Preflight and intake | Check safety, routing, authorized paths and capabilities. Stop on a blocked request or missing required permission. |
+| Recall | Read recent episodes for this request and repository before the first model call. Exclude the current run and later revisions. |
+| Context | Pin the Git tree, verify selected files, build a nonempty graph and retrieve approved memory. On clarification reuse the original snapshot. |
+| Triage | Proceed when ready. Pause for an answer, or stop for a prior rejection or human review. A claim of existing behavior needs runtime evidence before it can be treated as verified. |
+| Research and architecture | Require distinct cited comparisons when research applies. Evaluate each architecture criterion or pause for missing evidence. |
+| Draft and review | Permit one repair of a structurally invalid draft. Check all evidence links, coverage and dependencies again before handoff review. Pause for a resolvable gap. Block unsafe drafts. |
+| Clarification | Resume the same checkpoint with a safe answer. Stop when the same normalized question set recurs or a third round is needed. The eight-call budget also applies across restarts. |
+| Schedule and approval | Log each task as scheduled, save the spec and hash, then require separate approval of the current revision and policy. |
+
+Missing or changed capabilities stop the planner. A failed node can be retried from its checkpoint
+through the CLI, subject to the model-call budget. The trace distinguishes a scheduled task from
+an executed test. A stop in the planner does not cancel work in other services.
+
+## Shared task memory
+
+Run `python -m planner install-skills <repo-scope>` to install the SQL schema and planner grants.
+The planner recalls prior episodes for the same repository and request after preflight, before
+the first model call. Recall excludes the current run and future revisions. The spec records
+`recalled_episode_ids`. A resumed graph uses its checkpoint. Approved, unexpired guidance
+continues to come from `learnings`.
+
+`agent_memory` stores the actor, action, outcome, run, optional task and a reference to
+the original step or an evidence identifier. A scheduled handoff means work is pending.
+Other agents must have a scheduled handoff and explicit grants for the `memory` script
+and each operation (`memory_read`, `memory_write`). Bind the agent and task in the trusted
+runner. Use a PostgreSQL connection with `dict_row` and autocommit, as in the CLI.
+
+```python
+from planner.memory import Memory
+
+memory = Memory(db, run_id, "developer", task_id="T1")
+prior = memory.recall()
+episode_id = memory.record("test-1", "unit_test", "failed", evidence_ref="receipt-1")
+```
+
+The event key is local to the run, agent and task. Replaying the same outcome returns its
+original ID. Reusing the key for a different result raises an error. Use a new key for a
+new attempt. The limit is shared with `memory_read` (default 20, maximum 100). Keep evidence
+references opaque. Never pass prompts, credentials or output to the memory API.
+
+For a trace-enabled sandbox or merge preview, bind the task memory to the trace before
+passing it to the helper. The trace stores the episode when the step closes.
+
+```python
+from planner.trace import Trace
+
+trace = Trace(db, run_id)
+trace.memory = memory
+```
+
+```sql
+SELECT m.id, r.revision, m.agent, m.task_id, m.action, m.outcome, m.step_id
+FROM agent_memory m JOIN planner_runs r ON r.id = m.run_id
+WHERE r.scope = 'repo' AND r.request_id = 'story:example'
+ORDER BY m.id DESC LIMIT 20;
+```
+
+Run `python -m unittest planner.test_memory` with the local PostgreSQL connection configured.
+The tests roll back their changes.
+
+## Native planner skills
+
+Fresh repositories get the native skills at initialization. For an existing repository, run
+`python -m planner install-skills repo` with its repository scope ID. The command installs the
+catalog and planner grants, preserves explicit denials and existing skill instructions, and
+updates the shared planner script digests. It does not grant access to new tools. Repeating it
+is safe. Script changes affect every repository sharing the database. Existing specs and
+proposals remain in their checkpoints.
+
+Each skill starts in `planner/skills/<name>.yaml`. Registration snapshots the YAML into the
+artifact store. The planner checks `agent_grants` before reading the selected artifact and
+rejects a changed checksum, missing file or mismatched name. Editing a source YAML has no
+effect until registration. Existing inline definitions are migrated during setup. Custom
+definitions that conflict with a bundled file retain a distinct source under `planner/skills/overrides/`.
+
+| Stage | Native skills and behavior |
+| --- | --- |
+| Triage | `triage`, `grill-with-docs`, `grilling` and `factory-waiting` check existing behavior and prior decisions. An unresolved choice pauses the graph with options and a recommendation. Only decisions without unresolved prerequisites are shown. |
+| Feature and ticket triage | `domain-modeling` adds domain vocabulary and decision evidence. Set `"complex":true` for `wayfinder` on a multi-decision feature or ticket. |
+| Draft | `to-spec`, `adaptive-depth` and `harness-evidence` produce the problem, solution, implementation decisions and test boundary. `to-tickets` and `scenario-design` add vertical tasks and end-to-end scenarios for features and tickets outside security remediation. |
+| Review | `requirements-checklist` checks coverage and consistency independently of the drafting call. |
+| Stretch proposal | `be-delusional` is an explicit alternative to the normal plan. |
+
+Use a separate request file with `{"kind":"feature","skill":"be-delusional"}` or the alias
+`bedelusional`. Run the normal `plan` command with that file. After safety review and repository
+analysis, the planner returns a proposal with the baseline, evidence, target, invariant,
+verification method and fallback. It does not produce an approvable build spec. The same
+intake revision can retain a normal plan and one stretch proposal. Security remediation
+and architecture decisions use the standard route.
+
+The [Pocock engineering skills](https://github.com/mattpocock/skills) informed triage,
+clarification, domain modeling, specification and slicing. [Dan McAteer's skill](https://github.com/DannyMac180/skills/tree/main/be-delusional)
+informed the stretch proposal. The additional controls draw on [Marshal Factory](https://github.com/ski043/marshal-factory/blob/main/playbooks/factory.md),
+[GitHub Spec Kit](https://github.github.io/spec-kit/reference/agentic-sdd.html),
+[StrongDM](https://factory.strongdm.ai/), [BMad](https://github.com/bmad-code-org/BMAD-METHOD)
+and [OpenAI's harness engineering](https://openai.com/index/harness-engineering/).
+
+## Intake and builder contract
+
+Local checks reject common credential disclosure requests and flag obvious login/summary mismatches at story creation, revision, Linear creation and import. The planner repeats those checks for existing records. A separate model review checks the full story for conflicting goals, hidden instructions, ambiguous outcomes and unsafe data handling before research or repository reads. A blocked result requires a new revision. Clarifications pause the graph. These checks are heuristic. Review the original requirements before approval.
+
+The version 4 handoff includes triage, skill stages, decisions, a test boundary, scenarios and a developer schedule. Each feature task must link to a scenario through a named acceptance check. The host rejects missing coverage, cycles, unknown references and unordered edits to the same file. A separate model call reviews the proposed handoff against the original requirements. Named tests are planned work and have not been executed.
+
+### Running build agents
+
+The local builder consumes an approved v4 plan. Configure the developer, reviewer, tester
+and repository image **before** planning. The spec pins all three policies and the image.
+Use a disposable story and an approved snapshot containing the production files, writable
+test files and a separate protected Python unittest suite. The protected suite must be in
+`planner_paths` and outside every task's write paths.
+
+```sh
+python -m planner install-skills repo
+docker build -f infra/developer/SafeAnything.Dockerfile -t saarang-safe-anything:1.2.1 .
+python -m planner register-tool safe_anything --settings "{\"image\":\"$(docker image inspect saarang-safe-anything:1.2.1 --format '{{.Id}}')\",\"fail_on\":\"high\"}"
+python -m planner enable-agents org
+python -m planner register-tool dev_test --settings '{"test_file":"protected.py"}'
+python -m planner register-tool qa_test --settings '{"test_file":"protected.py","metric_file":"probe.py"}'
+```
+
+The enable-agents command grants the native roles at the selected scope. Use an organization
+for shared defaults, or a project or repository for narrower access. Existing denials remain in effect.
+Release numbers are catalog-wide. Use a scoped release binding for repository-specific profiles.
+
+```sql
+INSERT INTO agent_grants(scope, agent, capability, enabled)
+VALUES ('repo','developer','dev_test',true), ('repo','tester','qa_test',true)
+ON CONFLICT DO NOTHING;
+```
+
+Use the image registration below, then plan and approve the exact hash. Specify Python
+unittest methods with names beginning with `test_` in the request. Run the builder on the
+same journal and job. Its JSON contains the verified replacement texts and candidate digest.
+
+```sh
+python -m planner build repo 42 SPEC_HASH --db journal.sqlite
+python -m planner trace repo 42 --db journal.sqlite
+```
+
+The host verifies the current intake, approval, policy, pinned Git head and image. The
+LangGraph loop runs each wave's developers concurrently. Each gets its own model call, scoped
+source, memory and isolated Docker test. The model can return only replacement text for
+approved files. Failed checks can trigger a bounded retry. Repeated candidates stop the task.
+The integration gate applies the disjoint changes together and reruns the protected suite,
+developer unit tests and every named acceptance check through this wave. Only passing waves are recorded in
+`build_waves`. The next wave receives the verified prior changes. The output is a local
+candidate for review. Use the publication option below to create a pull request.
+
+### Publish and monitor a verified run
+
+The local planner CLI uses the signed-in GitHub CLI account. The desktop draft publisher
+continues to use its GitHub App. The planner needs its own `delivery` role with the
+`delivery` script and `github_watch` tool. The `enable-agents` command grants those two.
+Grant publication only on the intended repository **before planning**. The spec pins the
+role policy, Git base and optional GitHub issue number. For a GitHub issue, add
+`"github_issue":42` to the request. A Linear job uses its existing team and ticket ID.
+
+```sql
+INSERT INTO agent_grants VALUES ('saarang-python','delivery','github_publish',true)
+ON CONFLICT DO NOTHING;
+```
+
+The local `saarang-python` scope targets the Python control plane. The writable test
+file is `tests/test_linear.py`, with `tests/test_store.py` protected. Use a story with
+Python unittest acceptance methods and set `SAARANG_REPOSITORY` to
+`saibheema/saarang-control-plane`. The scope reads committed files from GitHub.
+
+```sh
+python -m planner build saarang-python 42 SPEC_HASH --db journal.sqlite --publish --wait
+python -m planner watch --run RUN_ID --interval 60
+python -m planner watch --once
+python -m planner run-log RUN_ID
+```
+
+Use the actual approved job and spec hash. `--publish` opens a reviewable PR only after
+all waves, reviews, security checks, scenarios and metrics pass. `--wait` keeps the
+process polling until closure. Without it, run the separate watcher for all open runs
+or restart a single run by ID. The watcher uses a PostgreSQL advisory lock and resumes
+from durable state. It does not merge, approve or close PRs. An approval is evidence
+of a human review, and polling continues until closure or merge.
+
+Before each external write, the host checks the current approval, publisher and
+repository. A deterministic branch and durable write intents allow reconciliation
+after lost responses. A repeat publication looks up the same PR. A moved branch or
+base blocks further automation. For an ambiguous missing branch or PR, check GitHub
+before proceeding. The original record remains available.
+
+The watcher reads GitHub issue comments, PR conversations, inline comments and reviews.
+It records linked Linear comments as evidence when the read-only Linear integration is
+configured. Only a GitHub user with repository write access can request a recheck or
+submit a change proposal. A review must also match the verified head and come from
+someone other than the publisher. The watcher deduplicates feedback by source, external
+ID and body hash. It never runs comment text as commands or passes it to the developer.
+
+- `/saarang recheck` reruns the tester on the verified snapshot.
+- `/saarang change Describe the requested behavior` queues a follow-up. A change
+  request or substantive inline review also queues a proposal when it passes intake.
+- `python -m planner followup RUN_ID KEY --db journal.sqlite` files one unapproved
+  story from a queued proposal. Use the key in the `followup_queued` event. The new
+  story goes through normal planning, approval and build gates.
+
+`planner_steps` holds the node trace. `delivery_runs` stores the branch, PR, status and
+poll timestamps. `run_log` holds the publication, feedback, recheck and closure timeline.
+`delivery_feedback` tracks deduplication and action status. `delivery_followups` holds
+bounded change proposals separately from logs. Closure creates a scoped learning proposal
+with review counts and failed model attempts. A human must approve the learning before
+the planner can use it as guidance.
+
+The pilot supports Python unittest in the local image. Keep the source and candidate database
+private. Named test discovery verifies execution, while the protected suite supplies independent
+regression checks. Review the actual assertions and the candidate before using it.
+
+### Role graphs and exit conditions
+
+The developer graph routes the model, proposes scoped replacements and runs unit and
+acceptance tests. Invalid model output, an invalid unit manifest or a failed check returns to routing within
+the approved attempt limit. Repeated candidates, denied access and exhaustion stop work.
+Every attempt is counted in PostgreSQL across restarts.
+
+The reviewer graph first checks for changed existing tests and missing assertions. It then
+reviews the exact tested candidate against the task, source and requirements. Findings must
+identify a changed file and line. A finding blocks the wave. The reviewer cannot edit files.
+
+The tester graph starts each wave with Safe-anything, then uses the read-only QA profile
+to rerun all completed tasks' named checks,
+extra units and the protected regression suite. At the final wave it designs separate
+scenarios from the approved contracts and public signatures, executes them in a fresh
+container and measures any numeric targets. A malformed scenario design gets one retry.
+The scenario module stays in the sandbox.
+Only a passing wave reaches the database. A failed gate stops dependent work.
+
+Each graph records its steps and exit reasons. Task memory links the developer and reviewer
+steps to the handoff. A tester receipt records the tested snapshot digest and case names.
+Use the trace command with the job ID to inspect the decisions.
+
+### Security gate and Ponytail
+
+The tester's `safe_anything` tool runs [Safe-anything](https://github.com/erkamyaman/safe-anything)
+1.2.1 in a separate, network-disabled container. The Dockerfile verifies the upstream
+Linux archive checksum for ARM64 or AMD64. The scanner receives only the approved wave
+snapshot, including test files. It runs before executing the combined candidate. By default
+a high or critical finding stops the wave. The profile supports low, medium, high or critical
+as the minimum blocking severity. Incomplete scans, missing files and inline suppressions
+also stop the wave. Each receipt records the tool release, image, file count, offline status
+and rule, severity, path and line for each finding. Raw snippets are excluded. Offline execution
+skips dependency vulnerability lookups.
+
+The developer loads the native `dev_ponytail` skill on every attempt. It adapts
+[Ponytail](https://github.com/DietrichGebert/ponytail) to the structured handoff. It favors
+the smallest complete change, existing helpers and standard libraries while preserving
+validation, security, accessibility, compatibility and test obligations. The skill and
+scanner are subject to the same scoped grants, release selection and policy pinning as the
+other role capabilities. Replan after changing a pinned release.
+
+### Model routing and skills
+
+The developer router uses the approved handoff and task history. On Codex, a bounded first
+attempt uses GPT-6 Luna at low effort. Security work, an explicitly complex request, a retry,
+more than two writable files, more than five acceptance checks or over 32,000 bytes of source
+select GPT Reserve at medium effort. The reviewer and tester default to Luna at low effort.
+The `implement` trace records the model, reason, tier,
+effort and selected skill versions. The developer model grant must allow the selected name.
+For other providers, register supported model IDs in the router profile. The effort setting
+applies to Codex calls.
+
+```sh
+python -m planner register-tool dev_router --settings '{"standard":"gpt-6-luna","advanced":"gpt-reserve","max_checks":5}'
+```
+
+Use the same role at organization, division, project or repository level. A denial wins at
+any level. The closest `agent_releases` binding selects an active version. Without a binding,
+the highest active version applies. An inactive pinned release disables that capability.
+For example, pin the approved dev_test release returned at registration and grant it to the
+repository. Replace the version number with the actual release.
+
+```sql
+INSERT INTO agent_grants VALUES ('repo','developer','dev_test',true) ON CONFLICT DO NOTHING;
+INSERT INTO agent_releases VALUES ('repo','developer','dev_test',2)
+ON CONFLICT (scope,agent,capability) DO UPDATE SET version=EXCLUDED.version;
+```
+
+The developer skills cover implementation, developer unit tests and verification. A feature adds
+feature delivery. Use `"api":true` for API design and implementation. A security request or
+security flag adds defensive checks. Retries add debugging. The operator sets these flags
+in the request. Add a granted custom skill through `planner_skills` using the developer role
+and one of all, feature, bug, ticket, security, api or retry. Each skill is a native YAML
+file under `planner/skills`. The database stores its release reference and digest.
+Reviewer skills cover the code, contract and tests. Tester skills cover independent scenarios,
+regressions and metrics. Each role has its own feature, API and security skills. For example,
+to add a previously registered project-specific review skill, grant it and assign its stage.
+
+```sql
+INSERT INTO agent_grants VALUES ('project','reviewer','project_contract',true);
+INSERT INTO planner_skills VALUES ('project','reviewer','api','project_contract');
+```
+
+### Numeric acceptance targets
+
+Add measurable targets to the planning request. Each approved metric has a unique name, unit,
+operator and finite target. Supported operators are <=, >= and ==. The host copies these
+targets into the hashed spec. Market experiment proposals remain research until the operator
+supplies a measurable target and a repository probe.
+
+```json
+{"kind":"feature","customer_facing":false,"api":true,
+ "metrics":[{"name":"incorrect_summaries","unit":"count","operator":"==","target":0}]}
+```
+
+Register a protected probe with the tester profile. The file must be an approved path outside
+every task's write scope. Its `measure()` function returns a dictionary of numeric values in
+the declared units. The final gate runs it in a fresh container and compares each value on
+the host. Missing, nonnumeric or failing measurements stop the build. The output includes
+the actual values, target comparisons and per-wave receipts.
+
+```sh
+python -m planner register-tool qa_test --settings '{"test_file":"protected.py","metric_file":"probe.py"}'
+```
+
+### Open-source practices used
+
+- [GitHub Spec Kit](https://github.com/github/spec-kit) carries requirements into implementation. Saarang links each task to explicit acceptance IDs.
+- [CCPM](https://github.com/automazeio/ccpm) isolates parallel work. Saarang uses scoped snapshots and a verified wave boundary.
+- [StrongDM Software Factory](https://factory.strongdm.ai/) evaluates external scenarios. Saarang keeps regression checks and metric probes outside developer write access.
+- [Matt Pocock's TDD skill](https://github.com/mattpocock/skills/tree/main/skills/engineering/tdd) emphasizes observable behavior. [Superpowers verification](https://github.com/obra/superpowers/tree/main/skills/verification-before-completion) requires fresh execution evidence. Saarang checks named methods and holds the wave until they pass.
+- [API design principles](https://github.com/wshobson/agents/tree/main/plugins/backend-development/skills/api-design-principles) and [OWASP API authorization](https://owasp.org/API-Security/editions/2023/en/0xa1-broken-object-level-authorization/) inform contract compatibility and resource-level authorization tests.
+
+### Developer scheduling and sandbox pilot
+
+The task's `files` list defines writable paths. Optional `read_files` add read-only
+dependencies. Both lists must be approved, disjoint and cover all referenced source nodes.
+The scheduler also separates a reader from a concurrent writer of the same path.
+
+The planner generates `execution.waves` before hashing the spec. Each wave contains up to
+three ready tasks with disjoint write paths and no direct Graphify edge between their assigned
+nodes. The peak wave width gives `developer_count`. This conservative schedule uses batch
+barriers. A single dependency chain uses one developer, even when the feature is large.
+Shared files must have an explicit dependency in the spec. A direct graph link serializes
+the pair as an extra precaution. A graph without an edge cannot prove semantic independence.
+
+Each handoff contains the task, requirements, steps, base commit, approved files, checks and
+attempt limit. The initial heuristic allows one attempt for a single-file, single-check task,
+two for a task with multiple files or checks, and three above three files or four checks.
+The builder enforces those limits, a shared time budget, repeated-candidate detection and
+fresh approval after a scope or base change.
+
+The local `planner.developer` pilot accepts a candidate and an approved snapshot. Resolve
+the `developer` role separately with `policy.resolve(db, scope, repository, agent="developer")`.
+It requires explicit `dev_read`, `dev_write` and `dev_test` grants. Register the test
+profile with `python -m planner register-tool dev_test --settings '{"test_file":"test_feature.py"}'`.
+The protected Python test must be available in the readable snapshot
+and cannot be edited. This proof uses a fresh writable tmpfs in a non-root, network-disabled
+Docker container, with no repository mount or publishing credentials. It records the task,
+developer, base, candidate digest, tool versions, elapsed time and outcome in a receipt.
+The standalone candidate helper checks a single supplied patch. When calling the
+developer helpers with `trace=Trace(db, run_id)`, candidate tests and merge previews
+record separate steps. Pass `task_id` for a task-specific merge preview. The traced
+candidate helper stops after a pass, a repeated candidate, or the attempt limit. A standalone
+helper call without a run returns its receipt only.
+
+### Images by scope
+
+The `scope_images` table stores a versioned image per scope. The `active_scope_images`
+view selects the highest active version. A repository image is used for developer work.
+An optional organization image handles read-only GitHub metadata and source retrieval.
+The planner first verifies the repository and its full scope lineage, then looks up exactly
+the repository and its organization. A repository with no active image can still be planned,
+but cannot execute developer checks. The organization image is never a fallback for a developer.
+
+The plan records the image reference, scope and version in the execution schedule and each
+task handoff. The sandbox compares the handoff with the current binding and records the
+actual image in its receipt. A changed binding requires a new plan. Legacy `dev_test` image
+fields are ignored. Tool grants remain separate from image selection.
+
+For existing databases, run `python -m planner install-skills <repo-scope>` once to add
+the table and planner script grant. Build the local profiles from the repository root:
+
+```sh
+docker build -f infra/developer/Dockerfile --target saarang-dev -t saarang-developer:local .
+docker build -f infra/developer/Dockerfile --target git-intake -t saarang-git-intake:local .
+python -m planner register-image repo "$(docker image inspect saarang-developer:local --format '{{.Id}}')"
+python -m planner register-image org "$(docker image inspect saarang-git-intake:local --format '{{.Id}}')" --inactive
+python -m planner image-versions repo
+```
+
+Replace `repo` and `org` with actual scope IDs. Use a local image ID or an immutable
+registry reference such as `registry.example/team/service@sha256:<64 hex digits>`.
+The runtime uses `--pull=never`. Provision and test the exact image on the worker before
+activating it. For rollback, run `python -m planner deactivate-image repo 3` to select
+the next highest active version. Use `activate-image` to enable a staged version.
+
+The organization image is optional. Without one, the planner uses the host GitHub CLI.
+To activate the image, configure a repository-scoped read-only token via
+`SAARANG_GITHUB_READ_FILE` or `GH_TOKEN`. The trusted intake container receives the token
+through standard input and only performs GitHub API GET requests. Developer containers
+receive no token. The current developer helper still runs one protected Python test file.
+The broader repository test suite is a separate image qualification step.
+
+The separate `merge_preview` helper uses Git's three-way merge on explicit commit IDs.
+It returns conflicting paths or a candidate tree that still needs integration tests.
+Run it on a disposable integration checkout. A future integration worker should combine
+each wave into a temporary head, rerun the full feature checks, and compare it with the
+latest main before publication. A conflict stops the affected tasks. Record run ID, wave,
+task, agent, attempt, base and candidate, check results, cost, duration and stop reason
+on each transition. The existing application runner still uses its single-job workflow.
+
+## Capability versions and rollback
+
+Run `python -m planner install-skills <repo-scope>` once to migrate the previous catalog.
+The migration preserves the last recorded version and grants. It cannot reconstruct older
+files that were overwritten before versioning. A legacy script with only a checksum and
+no matching file remains inactive. New releases use the next integer per capability.
+
+The `capabilities` table holds stable names and kinds. `capability_versions` holds one row per
+release with an active flag, tool settings, and an artifact reference and checksum where applicable.
+The `active_capabilities` view selects the highest active version for each name. PostgreSQL holds
+references to YAML, not skill text. Set `SAARANG_ARTIFACT_DIR` to a shared persistent directory
+for multiple hosts. The local default is `~/.saarang/artifacts`. Back up the directory and PostgreSQL together.
+
+```sh
+python -m planner register-skill to-tickets --inactive
+python -m planner versions to-tickets
+python -m planner activate to-tickets 3
+python -m planner deactivate to-tickets 3
+```
+
+These commands illustrate a catalog where v2 is still active. Deactivating v3 selects v2.
+If all versions are inactive, optional skills and extensions are skipped. Mandatory safety
+reviews, required tools and runtime checks fail closed. Repeating registration of identical
+content returns the existing latest version. Use activate or deactivate to change its state.
+Activation is shared across the database. Scoped grants and explicit denies remain independent.
+The planner pins the selection in its policy hash and records selected versions in the spec.
+An in-flight run stops when its effective policy changes. Start a new plan against the same
+intake revision to use the new policy.
+
+Register settings for the configurable tools using `register-tool NAME --settings JSON`.
+Available fields are `model.name`, `repo_read.max_bytes`, `memory_read.limit`,
+`graphify.image` (a local image ID), `public_search.max_output_tokens` and
+`public_evidence.min_sources`. An empty object selects the built-in defaults.
+
+```sh
+python -m planner register-tool memory_read --settings '{"limit":12}'
+python -m planner register-script intake_guard --file ./review.py --inactive
+python -m planner register-script graphify_index --file ./index.py --inactive
+```
+
+The planner can switch the intake guard and Graphify script without rebuilding the service.
+An intake guard defines `findings(title, description)` returning a list of objects with
+`code`, `message`, and `severity` (`block` or `clarify`). An index script reads `/source`
+and writes graph JSON to stdout. Both use the existing isolated Docker runtime for
+replacement code. The normal application runner still uses its built-in intake guard.
+
+For a new tool or script, use `register-tool NAME --file ./program.py` or
+`register-script NAME --file ./program.py`. A separate grant and stage assignment are
+required, as for a skill below. These extensions receive a JSON object with `inputs` and
+`graph` on stdin after repository analysis and must return a JSON object on stdout.
+They run in a network-disabled, read-only container without host credentials. The planner
+treats their output as evidence. Registration alone grants no access.
+
+The host modules `flow`, `policy`, `skills`, `spec`, `tools` and `versions` are versioned for integrity
+and traceability. A host code change still requires a matching runtime release. Selecting
+a mismatched host version fails closed.
+
+## PostgreSQL controls
+
+- `capabilities` records names and kinds. `capability_versions` holds the releases and `active_capabilities` exposes the current selection.
+- `agent_grants` controls each capability for one agent at one scope. An explicit denial anywhere in the lineage overrides grants. Missing grants deny access. `planner_paths` restricts the source snapshot by repository.
+- `planner_skills` attaches additional registered skills, tools or scripts to a request category. Register the file, then grant the capability and assign it in one transaction.
+- `learnings` supplies approved, unexpired records from the same agent and scope lineage. `planner_runs` stores the final JSONB draft, approval and route. `planner_events` records calls. LangGraph maintains its own checkpoint tables.
+
+For a division skill, create `planner/skills/accessibility.yaml` with the following fields.
+
+```yaml
+name: accessibility
+instructions: >-
+  Include assistive technology users in the acceptance criteria.
+```
+
+Run `python -m planner register-skill accessibility` to register it without granting access.
+After reviewing changes, repeat the command to publish a new version. For a migrated
+override, specify its file with `--file`.
+
+```sql
+BEGIN;
+INSERT INTO agent_grants VALUES ('division','planner','accessibility',true);
+INSERT INTO planner_skills VALUES ('division','planner','market_analysis','accessibility');
+COMMIT;
+```
+
+The pilot sends selected issue text, approved source files, graph metadata and approved memory to the configured model. The code snapshot is stored in checkpoints. Restrict access to the dedicated database. Research receives the public topic, the selected research skill and any approved source bundle. Keep credentials and private details out of public topics and research instructions. Graphify indexes only approved paths, so dependency coverage is limited to that snapshot.

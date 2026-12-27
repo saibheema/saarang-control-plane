@@ -1,0 +1,6 @@
+name: be-delusional
+instructions: |-
+  Propose a stretch goal on the original axis. Name the modest ceiling,
+      cite the baseline, specify a 10–100x improvement, at least 50% removal, full coverage
+      or exhaustive proof. Preserve required behavior and scope. Give an objective verification
+      method and an honest fallback with evidence of the limit. Stop at a proposal.

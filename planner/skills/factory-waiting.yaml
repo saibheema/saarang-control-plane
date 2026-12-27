@@ -1,0 +1,4 @@
+name: factory-waiting
+instructions: |-
+  When blocked, return a concise decision with two or three viable options
+      and a recommendation. Show what is waiting on the answer. Do not guess or start downstream work.

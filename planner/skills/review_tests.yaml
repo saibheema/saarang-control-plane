@@ -1,0 +1,5 @@
+name: review_tests
+instructions: >-
+  Check that named methods assert the expected behavior and exercise the real interface.
+  Flag weakened assertions, hidden skips, tautologies and missing failure paths. Keep
+  existing regression coverage intact.

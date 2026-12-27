@@ -1,0 +1,4 @@
+name: test_security
+instructions: >-
+  Check allowed and denied access, isolation between actors and absence of side effects on
+  rejection. Use synthetic fixtures and never use real credentials or external services.

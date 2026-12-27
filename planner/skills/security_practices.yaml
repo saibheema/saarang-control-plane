@@ -1,0 +1,5 @@
+name: security_practices
+instructions: >-
+  Use public vendor advisories, standards and defensive guidance. Compare mitigations,
+  affected versions, prerequisites, limitations and residual risk. Recommend remediation and
+  safe verification. Exclude exploitation, probing and attack instructions.

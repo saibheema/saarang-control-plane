@@ -1,0 +1,4 @@
+name: review_api
+instructions: >-
+  Check caller compatibility, input validation, returned types, public errors and failure
+  side effects. Look for broken contracts across the approved caller and implementation.

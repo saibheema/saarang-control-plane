@@ -1,0 +1,69 @@
+"""Host-side episodes. The runner supplies the trusted agent identity and task."""
+from . import policy
+
+
+class Memory:
+    def __init__(self, db, run_id, agent, *, task_id=None):
+        self.db = db
+        self.run_id = run_id
+        self.agent = agent
+        self.task_id = task_id
+        self.run = db.execute("""
+            SELECT r.scope, r.request_id, r.revision, s.repository
+            FROM planner_runs r JOIN scopes s ON s.id=r.scope WHERE r.id=%s
+            """, (run_id,)).fetchone()
+        if not self.run or not agent or (agent != "planner" and not task_id):
+            raise PermissionError("Bind memory to a known run and assigned task")
+        if task_id and not db.execute("""
+            SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
+                AND step='handoff' AND status='scheduled'
+            """, (run_id, task_id)).fetchone():
+            raise PermissionError("Unknown task in this run")
+
+    def require(self, capability):
+        grants = policy.resolve(self.db, self.run["scope"], self.run["repository"], self.agent)
+        policy.require(grants, "memory", "script")
+        return policy.require(grants, capability, "tool")
+
+    def record(self, event_key, action, outcome, *, evidence_ref=None):
+        """A retry with the same key must describe the same event."""
+        self.require("memory_write")
+        row = self.db.execute("""
+            INSERT INTO agent_memory(run_id,agent,task_id,event_key,action,outcome,evidence_ref)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(run_id,agent,task_id,event_key) DO UPDATE SET event_key=EXCLUDED.event_key
+            WHERE agent_memory.action=EXCLUDED.action AND agent_memory.outcome=EXCLUDED.outcome
+                AND agent_memory.evidence_ref IS NOT DISTINCT FROM EXCLUDED.evidence_ref
+            RETURNING id
+            """, (self.run_id, self.agent, self.task_id or "", event_key, action, outcome, evidence_ref)).fetchone()
+        if not row:
+            raise ValueError("The event key already identifies a different outcome")
+        return row["id"]
+
+    def record_step(self, step_id):
+        """Called in the same transaction that closes the step."""
+        self.require("memory_write")
+        row = self.db.execute("""
+            INSERT INTO agent_memory(run_id,agent,task_id,event_key,action,outcome,step_id)
+            SELECT run_id,%s,coalesce(task_id,''),'step:' || id,step,status,id
+            FROM planner_steps WHERE id=%s AND run_id=%s AND status<>'running'
+                AND (%s::text IS NULL OR task_id=%s)
+            RETURNING id
+            """, (self.agent, step_id, self.run_id, self.task_id, self.task_id)).fetchone()
+        if not row:
+            raise PermissionError("Step is outside the assigned run or task")
+
+    def recall(self):
+        """Task IDs can be reused in a new plan. Only the planner sees prior revisions."""
+        limit = self.require("memory_read").get("limit", 20)
+        return self.db.execute("""
+            SELECT m.id, r.revision, m.agent, nullif(m.task_id,'') AS task_id,
+                   m.action, m.outcome, m.step_id, m.evidence_ref,
+                   r.spec_hash, r.approved_by IS NOT NULL AS approved
+            FROM agent_memory m JOIN planner_runs r ON r.id=m.run_id
+            WHERE r.scope=%s AND r.request_id=%s AND r.revision<=%s
+              AND (CASE WHEN %s::text IS NULL THEN r.id<>%s
+                        ELSE r.id=%s AND m.task_id=%s END)
+            ORDER BY r.revision DESC, m.id DESC LIMIT %s
+            """, (self.run["scope"], self.run["request_id"], self.run["revision"],
+                  self.task_id, self.run_id, self.run_id, self.task_id, limit)).fetchall()

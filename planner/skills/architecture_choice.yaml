@@ -1,0 +1,5 @@
+name: architecture_choice
+instructions: >-
+  Compare the named layer with the existing design. Use the provided decision criteria and
+  repository evidence. Explain costs, dependencies and tradeoffs. Ask for clarification if its
+  role or constraints are undefined.

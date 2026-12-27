@@ -1,0 +1,342 @@
+"""Run the planner against an existing Saarang intake record."""
+import argparse
+import json
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+import psycopg
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.types import Command
+from psycopg.rows import dict_row
+
+from . import images, policy, skills, spec, tools, trace, versions
+from .flow import Planner
+
+
+def intake(path, job_id):
+    from saarang.store import Store, find
+
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        row = find(db, job_id)
+        # Reuse the same revision and ticket identity checks as the normal runner.
+        source = Store.repository_input(db, row)
+        if not source or not source["ticket"].description:
+            raise ValueError("Select a story or imported ticket with requirements")
+        ticket = source["ticket"]
+        return {"id": row["ticket"], "revision": row["revision"], "repository": source["repository"],
+                "title": ticket.title, "description": ticket.description}
+
+
+def bootstrap(db, args):
+    if not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", args.repository):
+        raise ValueError("Use a lowercase owner/repository")
+    if any(not re.fullmatch(r"[a-zA-Z0-9_./-]+", path) or set(path.split("/")) & {"", ".", ".."}
+           for path in args.paths):
+        raise ValueError("Use regular repository-relative paths")
+    policy.setup(db)
+    PostgresSaver(db).setup()
+    with db.transaction():
+        parent = None
+        for level, name in zip(("org", "division", "project", "repo"), args.scopes):
+            db.execute("INSERT INTO scopes VALUES (%s,%s,%s,%s)",
+                       (name, level, parent, args.repository if level == "repo" else None))
+            parent = name
+        for path in args.paths:
+            db.execute("INSERT INTO planner_paths VALUES (%s,%s)", (parent, path))
+        names = ["intake_guard", "intake_review", "handoff_review", "specs",
+                 "product_planning", "architecture_choice", "model", "memory_read",
+                 "repo_read", "graphify", "graphify_index", "spec", "policy", "flow", "tools", "skills", "versions",
+                 "dispatch", "images", "trace", "memory", "memory_write"]
+        if args.research:
+            names.extend(["market_analysis", "security_practices", "public_search", "public_evidence"])
+        for name in names:
+            db.execute("INSERT INTO agent_grants VALUES (%s,'planner',%s,true)", (parent, name))
+        skills.install(db, parent)
+
+
+def install_skills(db, scope):
+    with db.transaction():
+        policy.setup(db)
+        skills.install(db, scope)
+        for name in ("skills", "versions", "intake_guard", "intake_review", "handoff_review",
+                     "dispatch", "images", "trace", "memory", "memory_write"):
+            db.execute("""INSERT INTO agent_grants VALUES (%s,'planner',%s,true)
+                          ON CONFLICT DO NOTHING""", (scope, name))
+        for name, path in policy.script_files().items():
+            if name not in ("graphify_index", "intake_guard"):
+                versions.publish(db, name, "script", source=path.read_bytes())
+
+
+def enable_agents(db, scope):
+    """Install role grants at a chosen scope. Test profiles remain repository-specific."""
+    roles = {
+        "developer": ("dev_", ("build", "developer", "router", "dev_read", "dev_write", "dev_router")),
+        "reviewer": ("review_", ("reviewer", "review_read")),
+        "tester": ("test_", ("tester", "developer", "qa_read", "safe_anything")),
+        "delivery": ("delivery_", ("delivery", "github_watch")),
+    }
+    with db.transaction():
+        if not db.execute("SELECT 1 FROM scopes WHERE id=%s", (scope,)).fetchone():
+            raise ValueError("Choose an existing scope")
+        for agent, (prefix, tools_for_role) in roles.items():
+            names = ["memory", "memory_read", "memory_write", "trace", "model", *tools_for_role]
+            if agent == "delivery":
+                names = list(tools_for_role)
+            names.extend(name for name in skills.CORE if name.startswith(prefix))
+            for name in names:
+                db.execute("""INSERT INTO agent_grants VALUES (%s,%s,%s,true)
+                              ON CONFLICT DO NOTHING""", (scope, agent, name))
+
+
+def watch(db, args):
+    from .delivery import Delivery
+
+    if not 10 <= args.interval <= 3600:
+        raise ValueError("Choose a poll interval of 10–3600 seconds")
+    while True:
+        rows = db.execute("""SELECT d.run_id,p.scope FROM delivery_runs d JOIN planner_runs p ON p.id=d.run_id
+                             WHERE d.pr_number IS NOT NULL AND d.closed_at IS NULL
+                             AND (%s::text IS NULL OR d.run_id=%s) ORDER BY d.created_at""",
+                          (args.run, args.run)).fetchall()
+        for row in rows:
+            run_id = row["run_id"]
+            if not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
+                              (run_id,)).fetchone()["locked"]:
+                continue
+            try:
+                agent = Delivery(db, run_id)
+                result = agent.watch()
+                print(json.dumps(result), flush=True)
+            except Exception as error:
+                print(json.dumps({"run_id": run_id, "error": type(error).__name__}), flush=True)
+                if args.once:
+                    raise
+            finally:
+                db.execute("SELECT pg_advisory_unlock(hashtextextended(%s,0))", (run_id,))
+        if args.once or (args.run and not rows):
+            break
+        time.sleep(args.interval)
+
+
+def run(db, args):
+    request = policy.Request.model_validate_json(args.request.read_text())
+    job = intake(args.db, args.job)
+    if args.command == "route":
+        grants = policy.resolve(db, args.scope, job["repository"])
+        policy.require(grants, "policy", "script")
+        policy.require(grants, "skills", "script")
+        policy.require(grants, "versions", "script")
+        policy.require(grants, "images", "script")
+        return {**policy.route(request, grants), "images": grants["images"]}
+    evidence = spec.Sources.model_validate_json(args.evidence.read_text()) if args.evidence else None
+    planner = Planner(db, job, args.scope, request, None, evidence)
+    if not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
+                      (planner.id,)).fetchone()["locked"]:
+        raise ValueError("This planner is already running")
+    planner.trace.recover()
+    blocked = planner.start()
+    if blocked:
+        return blocked
+    # LangGraph writes checkpoints concurrently with node queries.
+    with PostgresSaver.from_conn_string(os.environ["SAARANG_PLANNER_DB"]) as saver:
+        graph = planner.graph(saver)
+        if args.command == "approve":
+            with planner.trace.step("approve", revision=job["revision"]):
+                return execute(planner, args, graph)
+        return execute(planner, args, graph)
+
+
+def execute(planner, args, graph):
+    current = graph.get_state(planner.config)
+    if args.command == "approve":
+        planner.check()
+        if not args.owner.strip() or not current.values.get("result", {}).get("spec") or current.next:
+            raise ValueError("Require a named owner and validated spec")
+        if planner.job != intake(args.db, args.job):
+            raise ValueError("Require a current, validated spec")
+        result = current.values["result"]
+        if policy.digest(result["spec"]) != args.hash:
+            raise ValueError("Spec hash mismatch")
+        approved = planner.db.execute("""UPDATE planner_runs SET approved_by=%s
+            WHERE id=%s AND spec_hash=%s AND approved_by IS NULL""",
+            (args.owner, planner.id, args.hash))
+        if not approved.rowcount:
+            raise ValueError("Hash mismatch or already approved")
+        return {"approved": args.hash, "owner": args.owner}
+    if args.answer:
+        if not current.interrupts:
+            raise ValueError("No question is waiting for an answer")
+        data = Command(resume=args.answer)
+    elif current.interrupts:
+        return current.interrupts[0].value
+    elif current.values.get("result"):
+        return current.values["result"]
+    elif current.next:
+        data = None
+    else:
+        data = {"inputs": {"title": planner.job["title"], "description": planner.job["description"]}}
+    output = graph.invoke(data, planner.config)
+    if "__interrupt__" in output:
+        return output["__interrupt__"][0].value
+    return output["result"]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init")
+    init.add_argument("repository")
+    init.add_argument("scopes", nargs=4, metavar="SCOPE")
+    init.add_argument("paths", nargs="+")
+    init.add_argument("--research", action="store_true")
+    commands.add_parser("install-skills").add_argument("scope")
+    commands.add_parser("enable-agents").add_argument("scope")
+    builder = commands.add_parser("build")
+    builder.add_argument("scope")
+    builder.add_argument("job", type=int)
+    builder.add_argument("hash")
+    builder.add_argument("--publish", action="store_true", help="Open a human-review PR after the verified build")
+    builder.add_argument("--wait", action="store_true", help="Keep watching the published PR until it closes")
+    builder.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
+    history = commands.add_parser("trace")
+    history.add_argument("scope")
+    history.add_argument("job", type=int)
+    history.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
+    history.add_argument("--run")
+    history.add_argument("--task")
+    monitor = commands.add_parser("watch")
+    monitor.add_argument("--run")
+    monitor.add_argument("--once", action="store_true")
+    monitor.add_argument("--interval", type=int, default=60)
+    journal = commands.add_parser("run-log")
+    journal.add_argument("run")
+    followup = commands.add_parser("followup")
+    followup.add_argument("run")
+    followup.add_argument("key")
+    followup.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
+    image = commands.add_parser("register-image")
+    image.add_argument("scope")
+    image.add_argument("image")
+    image.add_argument("--inactive", action="store_true")
+    for action in ("activate-image", "deactivate-image"):
+        toggle = commands.add_parser(action)
+        toggle.add_argument("scope")
+        toggle.add_argument("version", type=int)
+    commands.add_parser("image-versions").add_argument("scope")
+    for kind in ("skill", "tool", "script"):
+        register = commands.add_parser(f"register-{kind}")
+        register.add_argument("name")
+        register.add_argument("--inactive", action="store_true")
+        if kind == "tool":
+            choice = register.add_mutually_exclusive_group(required=True)
+            choice.add_argument("--settings")
+            choice.add_argument("--file", type=Path)
+        else:
+            register.add_argument("--file", type=Path, required=kind == "script")
+    for action in ("activate", "deactivate"):
+        toggle = commands.add_parser(action)
+        toggle.add_argument("name")
+        toggle.add_argument("version", type=int)
+    commands.add_parser("versions").add_argument("name")
+    for name in ("route", "plan", "approve"):
+        command = commands.add_parser(name)
+        command.add_argument("scope")
+        command.add_argument("job", type=int)
+        command.add_argument("request", type=Path)
+        command.add_argument("--evidence", type=Path)
+        command.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
+        if name == "plan":
+            command.add_argument("--answer")
+        else:
+            command.set_defaults(answer=None)
+        if name == "approve":
+            command.add_argument("hash")
+            command.add_argument("owner")
+    args = parser.parse_args()
+    with psycopg.connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row) as db:
+        if args.command == "init":
+            bootstrap(db, args)
+        elif args.command == "install-skills":
+            install_skills(db, args.scope)
+        elif args.command == "enable-agents":
+            enable_agents(db, args.scope)
+        elif args.command == "watch":
+            watch(db, args)
+        elif args.command == "followup":
+            from .delivery import Delivery
+            print(json.dumps({"job": Delivery(db, args.run).followup(args.key, args.db)}))
+        elif args.command == "run-log":
+            rows = db.execute("""SELECT event,details,created_at::text AS created_at
+                                 FROM run_log WHERE run_id=%s ORDER BY id""", (args.run,)).fetchall()
+            print(json.dumps(rows, indent=2))
+        elif args.command == "build":
+            from .build import Build
+
+            def current_job():
+                return intake(args.db, args.job)
+
+            agent = Build(db, args.scope, current_job(), args.hash, current_job)
+            if args.wait and not args.publish:
+                parser.error("--wait requires --publish")
+            if args.publish:
+                from .delivery import Delivery
+                delivery = Delivery(db, agent.run_id)
+                delivery.authorize("github_publish")
+            result = agent.run()
+            if args.publish:
+                result["delivery"] = delivery.publish(agent, result)
+            print(json.dumps(result, indent=2), flush=True)
+            if args.wait:
+                db.execute("SELECT pg_advisory_unlock(hashtextextended(%s,0))", (agent.run_id,))
+                args.run, args.once, args.interval = agent.run_id, False, 60
+                watch(db, args)
+        elif args.command == "trace":
+            job = intake(args.db, args.job)
+            grants = policy.resolve(db, args.scope, job["repository"])
+            policy.require(grants, "trace", "script")
+            print(json.dumps(trace.history(db, args.scope, job, run_id=args.run, task_id=args.task), indent=2))
+        elif args.command == "register-image":
+            version = images.register(db, args.scope, args.image, active=not args.inactive)
+            print(json.dumps({"scope": args.scope, "version": version}))
+        elif args.command in ("activate-image", "deactivate-image"):
+            selected = images.set_active(db, args.scope, args.version, args.command == "activate-image")
+            print(json.dumps({"scope": args.scope, "selected": selected}))
+        elif args.command == "image-versions":
+            rows = db.execute("""SELECT level,version,active,image FROM scope_images
+                                 WHERE scope=%s ORDER BY version DESC""", (args.scope,)).fetchall()
+            print(json.dumps(rows, indent=2))
+        elif args.command.startswith("register-"):
+            kind = args.command.removeprefix("register-")
+            source = settings = None
+            if kind == "skill":
+                source = args.file.read_bytes() if args.file else skills.source(args.name, skills.path_for(args.name))
+            elif args.file:
+                if args.name in policy.script_files() and args.name not in ("intake_guard", "graphify_index"):
+                    raise ValueError("Planner runtime modules are release-bound")
+                if args.name in tools.BUILTIN_TOOLS:
+                    raise ValueError("Use --settings for built-in tools")
+                source = args.file.read_bytes()
+            else:
+                settings = tools.validate_settings(args.name, json.loads(args.settings))
+            version = versions.publish(db, args.name, kind, source=source, settings=settings,
+                                       active=not args.inactive)
+            print(json.dumps({"capability": args.name, "version": version}))
+        elif args.command in ("activate", "deactivate"):
+            selected = versions.set_active(db, args.name, args.version, args.command == "activate")
+            print(json.dumps({"capability": args.name, "selected": selected}))
+        elif args.command == "versions":
+            rows = db.execute("""SELECT version,active,digest,settings FROM capability_versions
+                                 WHERE capability=%s ORDER BY version DESC""", (args.name,)).fetchall()
+            print(json.dumps(rows, indent=2))
+        else:
+            print(json.dumps(run(db, args), indent=2))
+
+
+if __name__ == "__main__":
+    main()

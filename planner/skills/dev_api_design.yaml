@@ -1,0 +1,7 @@
+name: dev_api_design
+instructions: >-
+  Identify the public contract before editing. Check the caller, input types,
+  response shape, failure semantics and compatibility with older clients. Preserve
+  existing routes and field names unless the spec explicitly changes them.
+  Use the supplied contract to settle pagination, versioning and retry behavior.
+  Escalate unresolved contract decisions instead of inventing defaults.

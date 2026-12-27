@@ -1,0 +1,331 @@
+"""Run an approved plan in isolated developer workspaces, one verified wave at a time."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+import time
+
+from langgraph.graph import END, START, StateGraph
+from psycopg import connect
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
+from typing import TypedDict
+
+from saarang import project
+
+from . import developer, images, policy, reviewer, router, spec, tester, tools
+from .memory import Memory
+from .trace import Trace
+
+
+class UnitTest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    test_file: StrictStr
+    test_case: str = Field(pattern=r"^test_[A-Za-z0-9_]+$")
+
+
+class Candidate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    edits: dict[str, StrictStr] = Field(min_length=1, max_length=20)
+    unit_tests: list[UnitTest] = Field(min_length=1, max_length=30)
+
+
+class TaskState(TypedDict, total=False):
+    attempt: int
+    previous: dict | None
+    route: dict
+    edits: dict
+    units: list
+    receipt: dict
+    retry: bool
+
+
+class State(TypedDict):
+    wave: int
+    files: dict
+    receipts: list
+    edits: dict
+
+
+class Build:
+    def __init__(self, db, scope, job, checksum, current_job):
+        self.db = db
+        self.scope = scope
+        self.job = job
+        self.current_job = current_job
+        self.checksum = checksum
+        self.deadline = time.monotonic() + 900
+        row = db.execute("""
+            SELECT * FROM planner_runs WHERE scope=%s AND request_id=%s AND revision=%s
+            AND mode='plan' AND spec_hash=%s AND approved_by IS NOT NULL
+            """, (scope, job["id"], job["revision"], checksum)).fetchone()
+        if not row or policy.digest(row["spec"]) != checksum or row["spec"]["request"] != job:
+            raise PermissionError("Require the exact approved spec for the current intake")
+        self.run_id = row["id"]
+        self.spec = row["spec"]
+        self.execution = self.spec["execution"]
+        self.waves = self.execution["waves"]
+        self.trace = Trace(db, self.run_id)
+        self.grants = self.check(db)
+        self.quality = {}
+        for role in ("reviewer", "tester"):
+            grants = policy.resolve(db, scope, job["repository"], agent=role)
+            for script in (role, "trace", "memory"):
+                policy.require(grants, script, "script")
+            for tool in ("memory_read", "memory_write", "model", "review_read" if role == "reviewer" else "qa_read"):
+                policy.require(grants, tool, "tool")
+            self.quality[role] = grants
+        for name in ("build", "developer", "memory", "trace", "router"):
+            policy.require(self.grants, name, "script")
+        for name in ("dev_read", "dev_write", "memory_read", "memory_write"):
+            policy.require(self.grants, name, "tool")
+        self.model_settings = policy.require(self.grants, "model", "tool")
+        self.routing = policy.require(self.grants, "dev_router", "tool")
+        self.context = self.spec["developer_context"]
+        self.skill, self.skill_versions = router.instructions(self.grants, self.spec["kind"], self.context)
+        self.instructions = {role: router.instructions(grants, self.spec["kind"], self.context, role=role)
+                             for role, grants in self.quality.items()}
+        profile = policy.require(self.grants, "dev_test", "tool")
+        self.test = profile["test_file"]
+        qa = policy.require(self.quality["tester"], "qa_test", "tool")
+        policy.require(self.quality["tester"], "safe_anything", "tool")
+        policy.require(self.quality["tester"], "developer", "script")
+        self.probe = qa.get("metric_file")
+        self.protected = {self.test, qa["test_file"], self.probe, profile.get("metric_file")} - {None}
+        self.metrics = [spec.Metric.model_validate(item) for item in self.spec["metrics"]]
+        self.paths = set(self.grants["paths"])
+        self.validate_schedule()
+
+    def check(self, db):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("Build time limit reached")
+        if self.current_job() != self.job:
+            raise PermissionError("Intake changed during build")
+        row = db.execute("SELECT approved_by,spec_hash,spec FROM planner_runs WHERE id=%s",
+                         (self.run_id,)).fetchone()
+        if not row["approved_by"] or row["spec_hash"] != self.checksum or policy.digest(row["spec"]) != self.checksum:
+            raise PermissionError("Approval changed during build")
+        repository = self.job["repository"]
+        planner = policy.resolve(db, self.scope, repository)
+        grants = policy.resolve(db, self.scope, repository, agent="developer")
+        if policy.digest(planner) != self.spec["policy_hash"]:
+            raise PermissionError("Planner policy changed. Replan and approve again.")
+        if policy.digest(grants) != self.execution.get("developer_policy_hash"):
+            raise PermissionError("Developer policy changed. Replan and approve again.")
+        for role in ("reviewer", "tester"):
+            quality = policy.resolve(db, self.scope, repository, agent=role)
+            if policy.digest(quality) != self.execution.get("quality_policy_hashes", {}).get(role):
+                raise PermissionError("Quality policy changed. Replan and approve again.")
+        if not grants["images"]["developer"] or grants["images"]["developer"] != self.execution["developer_image"]:
+            raise PermissionError("Require the pinned developer image for this repository")
+        return grants
+
+    def validate_schedule(self):
+        if not self.protected <= self.paths or not self.waves:
+            raise PermissionError("Require an approved protected suite and a nonempty schedule")
+        if self.metrics and self.probe not in self.paths:
+            raise PermissionError("Require an approved metric probe for every numeric target")
+        finished = set()
+        for wave in self.waves:
+            tasks = wave["handoffs"]
+            if not 1 <= len(tasks) <= 3:
+                raise ValueError("Invalid wave width")
+            reads, writes, batch = set(), set(), set()
+            for handoff in tasks:
+                task = handoff["task"]
+                read = set(handoff["read_paths"])
+                write = set(handoff["write_paths"])
+                if (task in finished | batch or not set(handoff["depends_on"]) <= finished or
+                        not write or not write <= read <= self.paths or self.protected & write or
+                        write & reads or read & writes or handoff["base_commit"] != self.spec["commit"] or
+                        handoff["developer_image"] != self.execution["developer_image"] or
+                        handoff["max_attempts"] not in (1, 2, 3) or not handoff["checks"]):
+                    raise PermissionError("Invalid task scope, dependency or wave conflict")
+                reads.update(read)
+                writes.update(write)
+                batch.add(task)
+            finished.update(batch)
+        if finished != set(self.spec["task_order"]):
+            raise ValueError("Incomplete schedule")
+
+    def snapshot(self):
+        self.check(self.db)
+        repo = self.job["repository"]
+        git = self.grants["images"]["git"]
+        reader = images.git_reader(git, repo) if git else None
+        _, commit, files = project.context(repo, sorted(self.paths), lambda: time.monotonic() < self.deadline,
+                                           max_bytes=128000, reader=reader)
+        if commit != self.spec["commit"] or set(files) != self.paths:
+            raise PermissionError("Repository changed. Replan and approve again.")
+        return files
+
+    def implement(self, handoff, files):
+        task = handoff["task"]
+        with connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row) as db:
+            trace = Trace(db, self.run_id)
+            trace.memory = Memory(db, self.run_id, "developer", task_id=task)
+            source = {path: files[path] for path in handoff["read_paths"]}
+            attempts = db.execute("""SELECT count(*) AS used FROM planner_steps
+                WHERE run_id=%s AND task_id=%s AND step='implement'""", (self.run_id, task)).fetchone()["used"]
+
+            def select(state):
+                self.check(db)
+                attempt = state["attempt"] + 1
+                with trace.step("route_model", task_id=task, attempt_number=attempt) as step:
+                    if attempt > handoff["max_attempts"]:
+                        raise ValueError("Task exhausted its candidate attempts")
+                    route = router.choose(self.routing, self.context, handoff, source, attempt)
+                    if self.model_settings.get("name", route["model"]) != route["model"]:
+                        raise PermissionError("Selected model exceeds developer grant")
+                    step.details.update(route)
+                    return {"attempt": attempt, "route": route}
+
+            def propose(state):
+                route = state["route"]
+                model = tools.Model({"name": route["model"]})
+                skill, versions = self.skill, self.skill_versions
+                if state["attempt"] > 1:
+                    skill, versions = router.instructions(self.grants, self.spec["kind"], self.context, retry=True)
+                with trace.step("implement", task_id=task, developer=handoff["developer"],
+                                route=route, skills=versions, attempt_number=state["attempt"]) as step:
+                    context = {
+                        "handoff": handoff, "source": source, "history": trace.memory.recall(),
+                        "failed_candidate": state["previous"], "protected_test": self.test,
+                        "metrics": self.spec["metrics"],
+                        "output_contract": ("Return edits and unit_tests. Include every planner test_case in the "
+                                            "edited test code. List only additional, distinct unittest methods "
+                                            "in unit_tests, using test_file and test_case. Do not list any "
+                                            "planner test_case in unit_tests. Add at least one extra method."),
+                    }
+                    try:
+                        response = model.structured(Candidate, skill, context, effort=route["effort"])
+                    except (project.InvalidModelOutput, ValidationError):
+                        step.finish("failed", "invalid_model_response")
+                        return {"retry": True, "previous": {"issue": "Return a single valid JSON object matching the schema."}}
+                    edits = response.edits
+                    if not set(edits) <= set(handoff["write_paths"]) or any(
+                            text == source[path] or "\0" in text for path, text in edits.items()):
+                        raise PermissionError("Require changed text inside the approved write paths")
+                    units = [unit.model_dump() for unit in response.unit_tests]
+                    try:
+                        self.validate_units(handoff, units, edits)
+                    except ValueError as error:
+                        step.finish("failed", "invalid_unit_manifest")
+                        return {"retry": True, "previous": {"edits": edits, "issue": str(error)}}
+                    step.details["candidate"] = policy.digest(edits)
+                    return {"edits": edits, "units": units, "retry": False,
+                            "receipt": {"route": route, "skills": versions, "unit_tests": units}}
+
+            def verify(state):
+                self.check(db)
+                sandbox = {**handoff, "read_paths": sorted(set(source) | {self.test}),
+                           "task_checks_only": True, "unit_tests": state["units"]}
+                receipt = developer.verify_candidate(self.grants, sandbox, {**source, self.test: files[self.test]},
+                                                     state["edits"], trace=trace)
+                if receipt["passed"]:
+                    return {"receipt": {**state["receipt"], **receipt}, "retry": False}
+                if receipt.get("status") == "stopped":
+                    raise ValueError("Candidate stopped: " + receipt["reason"])
+                return {"retry": True, "previous": {"edits": state["edits"],
+                        "issue": "The assigned tests failed. Check the named methods and assertions."}}
+
+            def review(state):
+                self.check(db)
+                verdict = reviewer.review(db, self.run_id, self.quality["reviewer"],
+                                          *self.instructions["reviewer"], handoff, source,
+                                          state["edits"], state["receipt"])
+                if not verdict["passed"]:
+                    raise ValueError("Reviewer requested changes. See the task trace.")
+                return {"receipt": {**state["receipt"], "review": verdict}}
+
+            graph = StateGraph(TaskState)
+            graph.add_node("route", select)
+            graph.add_node("propose", propose)
+            graph.add_node("verify", verify)
+            graph.add_node("review", review)
+            graph.add_edge(START, "route")
+            graph.add_edge("route", "propose")
+            graph.add_conditional_edges("propose", lambda s: "route" if s["retry"] else "verify",
+                                        ["route", "verify"])
+            graph.add_conditional_edges("verify", lambda s: "route" if s["retry"] else "review",
+                                        ["route", "review"])
+            graph.add_edge("review", END)
+            result = graph.compile().invoke({"attempt": attempts, "previous": None},
+                                            {"recursion_limit": 3 * handoff["max_attempts"] + 2})
+            return result["edits"], result["receipt"]
+
+    @staticmethod
+    def validate_units(handoff, units, edits):
+        acceptance = {(check["test_file"], check["test_case"]) for check in handoff["checks"]}
+        selected = {(unit["test_file"], unit["test_case"]) for unit in units}
+        if (not selected or len(selected) != len(units) or selected & acceptance or
+                any(path not in edits or path not in handoff["write_paths"] or
+                    path not in {file for file, _ in acceptance} for path, _ in selected)):
+            raise ValueError("Require distinct developer unit tests in the assigned test files")
+
+    def run_wave(self, state):
+        wave = self.waves[state["wave"]]
+        with ThreadPoolExecutor(max_workers=len(wave["handoffs"])) as pool:
+            results = list(pool.map(lambda task: self.implement(task, state["files"]), wave["handoffs"]))
+        return {"edits": {path: text for edits, _ in results for path, text in edits.items()},
+                "receipts": [receipt for _, receipt in results]}
+
+    def integrate(self, state):
+        number = state["wave"] + 1
+        with self.trace.step("integrate", wave=number) as step:
+            self.check(self.db)
+            handoffs = [task for wave in self.waves[:number] for task in wave["handoffs"]]
+            prior = self.db.execute("SELECT receipts FROM build_waves WHERE run_id=%s ORDER BY wave",
+                                    (self.run_id,)).fetchall()
+            units = [unit for row in prior for receipt in row["receipts"][:-1] for unit in receipt["unit_tests"]]
+            units.extend(unit for receipt in state["receipts"] for unit in receipt["unit_tests"])
+            if any(not receipt["review"]["passed"] or receipt["review"]["candidate"] != receipt["candidate"]
+                   for receipt in state["receipts"]):
+                raise ValueError("Wave requires reviewed candidates")
+            files = {**state["files"], **state["edits"]}
+            receipt = tester.verify(self.db, self.run_id, self.quality["tester"], *self.instructions["tester"],
+                                    handoffs, files, units, self.metrics, number == len(self.waves))
+            if not receipt["passed"]:
+                raise ValueError("Combined wave blocked. Inspect the tester trace.")
+            step.details.update(checks=receipt["checks"], candidate=policy.digest(files))
+            self.snapshot()
+            self.db.execute("""INSERT INTO build_waves(run_id,wave,edits,digest,receipts)
+                               VALUES (%s,%s,%s,%s,%s)""",
+                            (self.run_id, number, Jsonb(state["edits"]), policy.digest(state["edits"]),
+                             Jsonb([*state["receipts"], receipt])))
+        return {"wave": number, "files": {**state["files"], **state["edits"]}}
+
+    def run(self):
+        if not self.db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
+                               (self.run_id,)).fetchone()["locked"]:
+            raise ValueError("A planner or builder already owns this run")
+        self.trace.recover()
+        with self.trace.step("build", spec_hash=self.checksum) as step:
+            base = self.snapshot()
+            files = dict(base)
+            saved = self.db.execute("SELECT * FROM build_waves WHERE run_id=%s ORDER BY wave",
+                                    (self.run_id,)).fetchall()
+            for number, row in enumerate(saved, 1):
+                if row["wave"] != number or number > len(self.waves) or policy.digest(row["edits"]) != row["digest"]:
+                    raise ValueError("Invalid saved wave")
+                files.update(row["edits"])
+            if len(saved) < len(self.waves):
+                graph = StateGraph(State)
+                graph.add_node("implement", self.run_wave)
+                graph.add_node("integrate", self.integrate)
+                graph.add_edge(START, "implement")
+                graph.add_edge("implement", "integrate")
+                graph.add_conditional_edges("integrate", lambda s: END if s["wave"] == len(self.waves)
+                                            else "implement", [END, "implement"])
+                result = graph.compile().invoke({"wave": len(saved), "files": files},
+                                                {"recursion_limit": 2 * len(self.waves) + 1})
+                files = result["files"]
+            edits = {path: text for path, text in files.items() if text != base[path]}
+            receipts = self.db.execute("SELECT receipts FROM build_waves WHERE run_id=%s ORDER BY wave",
+                                       (self.run_id,)).fetchall()
+            verified = [row["receipts"][-1] for row in receipts]
+            reviews = [item["review"] for row in receipts for item in row["receipts"][:-1]]
+            step.details.update(waves=len(self.waves), candidate=policy.digest(edits))
+            return {"status": "verified", "run_id": self.run_id, "spec_hash": self.checksum,
+                    "base": self.spec["commit"], "waves": len(self.waves), "edits": edits,
+                    "reviews": reviews, "verification": verified, "metrics": verified[-1].get("metrics", []),
+                    "candidate": policy.digest(edits)}

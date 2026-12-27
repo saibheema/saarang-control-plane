@@ -1,0 +1,6 @@
+name: dev_api_implementation
+instructions: >-
+  Validate requests at the boundary. Keep transport, business rules and persistence
+  separate where the existing code does. Enforce resource ownership on the server.
+  Test successful responses and invalid input through the public interface. Check
+  that failures leave state consistent and that retries obey the approved contract.

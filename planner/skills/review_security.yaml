@@ -1,0 +1,5 @@
+name: review_security
+instructions: >-
+  Verify authorization for each resource, safe handling of untrusted data and absence of
+  sensitive output. Identify only concrete violations of the stated policy. Confirm that
+  denial cases leave state intact.

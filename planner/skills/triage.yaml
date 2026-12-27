@@ -1,0 +1,6 @@
+name: triage
+instructions: |-
+  Classify the request using the approved snapshot. Check for existing behavior,
+      duplicate work, prior scope decisions and missing evidence. Cite graph nodes for code claims.
+      Stop for an existing implementation or a documented rejection. Escalate to a human if
+      the requested work needs unavailable permissions. Do not claim to have run a reproduction.

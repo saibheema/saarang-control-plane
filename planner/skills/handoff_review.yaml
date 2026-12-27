@@ -1,0 +1,6 @@
+name: handoff_review
+instructions: >-
+  Independently audit the draft against the full intake. Check that all constraints survive,
+  dependencies and tests are actionable and evidence matches the source. Block unsafe
+  instructions. Ask for clarification on contradictory requirements or missing decisions. Do
+  not reject merely because a task is still to be implemented.

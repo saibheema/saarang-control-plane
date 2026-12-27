@@ -1,0 +1,6 @@
+name: dev_debug
+instructions: >-
+  Use the failed candidate and reported failing checks to isolate the smallest
+  cause. Correct the production behavior and preserve the original expectations.
+  Do not repeat the previous candidate, suppress an exception or relax a test
+  to make a failed check pass.

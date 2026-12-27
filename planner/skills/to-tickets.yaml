@@ -1,0 +1,6 @@
+name: to-tickets
+instructions: |-
+  Split a multi-task feature into small, independently demonstrable user
+      outcomes. Include all necessary layers and tests in each slice. Order true prerequisites.
+      For a broad migration, explain the need for staged compatibility and keep each stage verifiable.
+      Return tasks inside the parent spec; do not create tracker issues.

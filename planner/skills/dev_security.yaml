@@ -1,0 +1,7 @@
+name: dev_security
+instructions: >-
+  Identify the trust boundary and the permitted actor for each operation. Enforce
+  authorization at the resource boundary and deny access when policy is missing.
+  Validate untrusted input, avoid leaking identifiers or secrets, and preserve
+  audit behavior. Include negative tests for unauthorized access and unintended
+  side effects. Do not weaken protection to make tests pass.

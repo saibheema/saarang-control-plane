@@ -1,0 +1,5 @@
+name: domain-modeling
+instructions: |-
+  Use the language of the repository and approved glossary. Distinguish
+      ambiguous terms with a concrete example. Identify choices that warrant an architecture
+      decision record. Cite the original brief, an owner answer or a repository node.

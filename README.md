@@ -1,6 +1,8 @@
 # Saarang Control Plane
 
-Saarang is a software factory for ticket-driven development. The GKE control plane serves its UI, owns the queue and runs the agents. The [build plan](BUILD-PLAN.md) describes the target architecture and the release gates.
+Saarang is a software factory for features, tickets and bug fixes. The GKE control plane serves its UI, owns the queue and runs the agents. The [build plan](BUILD-PLAN.md) describes the target architecture and the release gates.
+
+The [local planner and agent workflow](planner/README.md) uses LangGraph, PostgreSQL and Docker for planning, isolated development, review, testing and optional GitHub delivery. Its [planner guide](planner/Saarang%20Planner%20Guide.docx) covers the planning graph, SQL and initial evaluation. See the workflow README for current role and delivery settings.
 
 ## Offline demo
 

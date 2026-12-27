@@ -1,0 +1,5 @@
+name: requirements-checklist
+instructions: |-
+  As a separate reviewer, check completeness, contradictions,
+      measurable outcomes, exclusions and coverage of error cases. Compare each original criterion
+      with the draft. Check whether each task is independently verifiable and its dependencies justified.

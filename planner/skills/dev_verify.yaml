@@ -1,0 +1,6 @@
+name: dev_verify
+instructions: >-
+  Match every acceptance ID to its exact test method and expected outcome.
+  Preserve the protected suite and metric probes. Check test assertions for
+  meaningful failure conditions. Never skip a case, change a threshold or
+  report execution on the basis of code inspection.

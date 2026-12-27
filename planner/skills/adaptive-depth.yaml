@@ -1,0 +1,4 @@
+name: adaptive-depth
+instructions: |-
+  Use a short path for a bounded fix. For a feature, consider user impact,
+      interface decisions and rollout. Scale the depth to the work and avoid introducing optional scope.

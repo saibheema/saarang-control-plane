@@ -1,0 +1,6 @@
+name: test_safe_anything
+instructions: >-
+  Treat the offline Safe-anything result as a separate security gate for the
+  approved snapshot. Preserve existing safeguards and use independent scenarios
+  for contract-level security checks. A clean static scan does not establish
+  dependency safety. Never suppress findings or include secret values in evidence.

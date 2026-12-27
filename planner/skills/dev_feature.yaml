@@ -1,0 +1,6 @@
+name: dev_feature
+instructions: >-
+  Follow the assigned user outcome from input through observable output. Implement
+  the smallest complete slice. Preserve exclusions and compatibility. Exercise
+  normal, empty and failure cases where applicable. Respect the dependency order
+  and use the verified outputs from earlier waves.

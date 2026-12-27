@@ -1,0 +1,6 @@
+name: dev_unit_tests
+instructions: >-
+  Add a focused unittest method for an implementation boundary or regression
+  beyond the named planner acceptance cases. Return its name in unit_tests. Use
+  the assigned test file and assert observable behavior with deterministic inputs.
+  Keep existing tests intact. Avoid mocks that conceal the behavior under test.

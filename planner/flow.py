@@ -1,0 +1,488 @@
+"""Post-intake planner. The graph ends at a validated draft or a blocking question."""
+from functools import wraps
+from typing import TypedDict
+from urllib.parse import urlparse
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+from psycopg.types.json import Jsonb
+
+from . import dispatch, images, policy, spec, tools
+from .memory import Memory
+from .trace import ModelBudgetExceeded, Trace
+
+
+class State(TypedDict, total=False):
+    inputs: dict
+    questions: list[str]
+    graph: dict
+    sources: dict
+    memory: list
+    episodes: list
+    research: dict
+    draft: dict
+    layer: dict
+    result: dict
+    review: str
+    feedback: list[str]
+    triage: dict
+    choices: list[dict]
+    extension_results: dict
+    asked: list[str]
+    task_order: list[str]
+    draft_error: str
+    repaired: bool
+
+
+class Planner:
+    def __init__(self, db, job, scope, request, model, evidence=None):
+        self.db = db
+        self.job = job
+        self.scope = scope
+        self.request = request
+        self.evidence = evidence
+        self.policy = policy.resolve(db, scope, job["repository"])
+        self.model = model or tools.Model(policy.require(self.policy, "model", "tool"))
+        self.hash = policy.digest(self.policy)
+        self.id = policy.digest([scope, job, request.model_dump(), self.hash, self.model.name, self.model.provider,
+                                 evidence.model_dump() if evidence else None])
+        self.config = {"configurable": {"thread_id": self.id}, "recursion_limit": 16}
+        self.trace = Trace(db, self.id)
+        self.route = None
+
+    def check(self):
+        if policy.digest(policy.resolve(self.db, self.scope, self.job["repository"])) != self.hash:
+            raise PermissionError("Planner policy changed. Start a new revision.")
+
+    def grant(self, name, kind="tool"):
+        self.check()
+        return policy.require(self.policy, name, kind)
+
+    def event(self, name, outcome="started"):
+        if outcome == "model_call":
+            used = self.db.execute("""SELECT count(*) AS used FROM planner_events
+                WHERE run_id=%s AND outcome='model_call'""", (self.id,)).fetchone()["used"]
+            if used >= 8:
+                raise ModelBudgetExceeded("Planner model budget exhausted for this revision")
+        self.db.execute("INSERT INTO planner_events(run_id,capability,outcome) VALUES (%s,%s,%s)",
+                        (self.id, name, outcome))
+
+    def instructions(self, stage):
+        names = self.route["native"][stage]
+        return "\n".join(self.grant(name, "skill") for name in names)
+
+    def model_call(self, name, method, *args):
+        with self.trace.step("model", capability=name, model=self.model.name, model_call_limit=8,
+                             provider=self.model.provider) as step:
+            self.grant("model")
+            self.event(name, "model_call")
+            response = method(*args)
+            if hasattr(response, "status"):
+                step.details["decision"] = response.status
+            return response
+
+    def start(self):
+        self.route = policy.route(self.request, self.policy)
+        row = self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,mode)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s)
+                           ON CONFLICT(scope,request_id,revision,mode,policy_hash) DO NOTHING RETURNING id""",
+                        (self.id, self.scope, self.job["id"], self.job["revision"], self.hash,
+                         Jsonb(self.route), self.request.skill or "plan")).fetchone()
+        if not row and not self.db.execute("SELECT 1 FROM planner_runs WHERE id=%s", (self.id,)).fetchone():
+            raise ValueError("This revision already has a run for this mode under different inputs or policy")
+        with self.trace.step("preflight", kind=self.request.kind, revision=self.job["revision"],
+                             skipped=self.route["skipped_skills"]) as step:
+            result = self.preflight()
+            if result:
+                status = result.get("status", "clarify")
+                step.finish("waiting" if status == "clarify" else status, "intake_" + status)
+            return result
+
+    def preflight(self):
+        guard = self.grant("intake_guard", "script")
+        issues = tools.intake_findings(guard, self.job["title"], self.job["description"])
+        if issues:
+            return {"status": "blocked" if any(i["severity"] == "block" for i in issues) else "clarify",
+                    "findings": issues}
+        self.grant("policy", "script")
+        self.grant("skills", "script")
+        if self.route["questions"]:
+            return self.route
+        if "architecture_choice" in self.route["skipped_skills"]:
+            return {"status": "blocked", "reason": "The requested architecture decision has no active skill"}
+        if self.request.skill in self.route["skipped_skills"]:
+            return {"status": "skipped", "skill": self.request.skill, "reason": "No active version"}
+        native = [name for names in self.route["native"].values() for name in names]
+        reviews = ["intake_review"] if self.request.skill else ["intake_review", "handoff_review"]
+        for name in (*self.route["skills"], *native, *reviews):
+            self.grant(name, "skill")
+        for name in self.route["extensions"]:
+            self.grant(name, self.policy["grants"][name]["kind"])
+        if self.route["research"]:
+            self.grant(self.route["research"], "skill")
+            self.grant("public_evidence" if self.evidence else "public_search")
+        if self.evidence and "market_analysis" not in self.route["skipped_skills"] and (
+                not self.route["research"] or self.evidence.topic != self.request.public_topic):
+            raise ValueError("Evidence must match the approved public topic")
+        for name in ("model", "repo_read", "graphify", "memory_read", "memory_write"):
+            self.grant(name)
+        for name in ("spec", "graphify_index", "flow", "tools", "versions", "dispatch", "images", "trace", "memory"):
+            self.grant(name, "script")
+        if not 1 <= len(self.policy["paths"]) <= 20:
+            raise PermissionError("Configure 1–20 approved repository paths")
+        self.trace.memory = Memory(self.db, self.id, "planner")
+        return None
+
+    def recall(self, state):
+        return {"episodes": self.trace.memory.recall()}
+
+    def review(self, state):
+        handoff = bool(state.get("draft"))
+        name = "handoff_review" if handoff else "intake_review"
+        skill = self.grant(name, "skill")
+        if handoff:
+            skill += "\n" + self.instructions("review")
+        data = {"inputs": state["inputs"], "kind": self.request.kind}
+        if handoff:
+            data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
+                        approved_sources=state["sources"], task_order=state["task_order"])
+        review = self.model_call(name, self.model.review, skill, data)
+        if (review.status == "pass") != (not review.findings):
+            raise ValueError("Invalid review decision")
+        if review.status == "block":
+            return {"review": "block", "result": {"status": "blocked", "findings": review.findings}}
+        return {"review": review.status, "questions": review.findings}
+
+    def context(self, state):
+        from saarang import project
+
+        with self.trace.step("repo_read", files=len(self.policy["paths"])) as step:
+            options = self.grant("repo_read")
+            self.event("repo_read")
+            repository = self.job["repository"]
+            git_image = self.policy["images"]["git"]
+            reader = images.git_reader(git_image, repository) if git_image else None
+            _, sha, sources = project.context(repository, self.policy["paths"], lambda: True,
+                                              max_bytes=options.get("max_bytes", 128000), reader=reader)
+            if sum(len(text.encode()) for text in sources.values()) > 512000:
+                raise ValueError("Select a smaller approved snapshot")
+            step.details["commit"] = sha
+        with self.trace.step("graphify_index", commit=sha) as step:
+            graphify = self.grant("graphify")
+            script = self.grant("graphify_index", "script")
+            self.event("graphify_index")
+            graph = tools.index(sources, script=script, image=graphify.get("image"))
+            if not graph["nodes"]:
+                raise ValueError("Expected a nonempty repository graph")
+            step.details.update(nodes=len(graph["nodes"]), edges=len(graph["edges"]))
+        with self.trace.step("memory_read") as step:
+            memory_settings = self.grant("memory_read")
+            memory = self.db.execute("""
+                SELECT id,topic,lesson,evidence FROM learnings WHERE scope=ANY(%s) AND agent='planner'
+                AND approved_by IS NOT NULL AND (expires_at IS NULL OR expires_at>now())
+                ORDER BY id DESC LIMIT %s""", (self.policy["scopes"], memory_settings.get("limit", 20))).fetchall()
+            step.details["records"] = len(memory)
+        return {"graph": {**graph, "commit": sha}, "memory": memory, "sources": sources}
+
+    def extensions(self, state):
+        results = {}
+        for name in self.route["extensions"]:
+            with self.trace.step("extension", capability=name, version=self.policy["grants"][name]["version"]):
+                kind = self.policy["grants"][name]["kind"]
+                script = self.grant(name, kind)
+                image = self.grant("graphify").get("image")
+                self.event(name)
+                results[name] = tools.extension(script, state["inputs"], state["graph"], image)
+        return {"extension_results": results}
+
+    def triage(self, state):
+        if "triage" in self.route["skipped_skills"]:
+            return {"triage": {"status": "ready", "skipped": True}, "questions": [], "choices": []}
+        instructions = self.instructions("triage")
+        outcome = self.model_call("triage", self.model.triage, instructions, {
+            "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
+            "approved_sources": state["sources"],
+            "memory": state["memory"], "prior_episodes": state["episodes"], "feedback": state.get("feedback", []),
+            "extension_results": state.get("extension_results", {})
+        })
+        choices = outcome.frontier(self.nodes(state), state["memory"])
+        result = {"triage": outcome.model_dump(), "choices": choices,
+                  "questions": [item["question"] for item in choices]}
+        if outcome.status not in ("ready", "needs_info"):
+            status = "human_review" if outcome.status == "already_implemented" else outcome.status
+            result["result"] = {"status": status, "triage": outcome.model_dump()}
+            if outcome.status == "already_implemented":
+                result["result"]["reason"] = "existing_behavior_requires_runtime_evidence"
+        return result
+
+    def rewrite(self, state):
+        instructions = self.instructions("rewrite")
+        proposal = self.model_call("be-delusional", self.model.rewrite, instructions, {
+            "inputs": state["inputs"], "graph": state["graph"], "approved_sources": state["sources"],
+            "extension_results": state.get("extension_results", {})
+        })
+        if set(proposal.evidence) - (self.nodes(state) | state["inputs"].keys()):
+            raise ValueError("Unknown stretch target evidence")
+        self.check()
+        return {"result": {"status": "proposal", "skill": "be-delusional",
+                           "commit": state["graph"]["commit"], "proposal": proposal.model_dump()}}
+
+    def research(self, state):
+        name = self.route["research"]
+        skill = self.grant(name, "skill")
+        if self.evidence:
+            with self.trace.step("public_evidence", sources=len(self.evidence.sources)):
+                options = self.grant("public_evidence")
+                self.event("public_evidence")
+                evidence = self.evidence.model_dump()
+                if len(evidence["sources"]) < options.get("min_sources", 2):
+                    raise ValueError("Insufficient public evidence for this tool version")
+                for source in evidence["sources"]:
+                    if set(source) != {"id", "url", "title", "summary"} or urlparse(source["url"]).scheme != "https":
+                        raise ValueError("Expected reviewed public source summaries with HTTPS URLs")
+                if len({s["url"] for s in evidence["sources"]}) != len(evidence["sources"]):
+                    raise ValueError("Duplicate public sources")
+        else:
+            options = self.grant("public_search")
+            with self.trace.step("public_search"):
+                evidence = self.model_call("public_search", self.model.search, self.request.public_topic, skill, options)
+        analysis = self.model_call(name, self.model.analyze, skill, evidence)
+        sources = {item["id"] for item in evidence["sources"]}
+        if len(sources) != len(evidence["sources"]):
+            raise ValueError("Duplicate source IDs")
+        cited = {ref for finding in analysis.comparisons for ref in finding.source_ids}
+        if len(cited) < 2 or cited - sources or len({f.subject.casefold() for f in analysis.comparisons}) < 2:
+            raise ValueError("Research lacks distinct, cited comparisons")
+        return {"research": {"kind": name, "topic": self.request.public_topic, "sources": evidence["sources"],
+                             "analysis": analysis.model_dump()}}
+
+    def draft(self, state):
+        skills = [self.grant(name, "skill") for name in self.route["skills"]]
+        skills.append(self.instructions("draft"))
+        context = {
+            "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
+            "approved_sources": state["sources"],
+            "triage": state["triage"],
+            "extension_results": state.get("extension_results", {}),
+            "review_feedback": state.get("feedback", []),
+            "memory": state["memory"], "prior_episodes": state["episodes"],
+            "research": state.get("research"), "layer": state.get("layer")
+        }
+        if state.get("draft_error"):
+            context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
+        draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)
+        return {"draft": draft.model_dump(), "questions": draft.questions, "draft_error": ""}
+
+    def clarify(self, state):
+        self.check()
+        asked = state.get("asked", [])
+        questions = sorted(" ".join(q.casefold().split()) for q in state["questions"])
+        fingerprint = policy.digest(questions)
+        if fingerprint in asked or len(asked) >= 2:
+            reason = "repeated_question" if fingerprint in asked else "clarification_limit"
+            return {"result": {"status": "blocked", "reason": reason, "questions": state["questions"]}}
+        details = {"questions": state["questions"]}
+        if state.get("choices") and not state.get("draft"):
+            details["decisions"] = state["choices"]
+        answer = interrupt(details)
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("Supply a nonempty owner answer")
+        if tools.intake_findings(self.grant("intake_guard", "script"), self.job["title"], answer):
+            raise ValueError("Clarification requires a safe, consistent answer")
+        inputs = state["inputs"]
+        return {"inputs": {**inputs, f"answer_{len(inputs)}": answer.strip()}, "questions": [],
+                "feedback": state["questions"], "draft": None, "choices": [], "asked": [*asked, fingerprint]}
+
+    def assess(self, state):
+        skill = self.grant("architecture_choice", "skill")
+        comparison = self.model_call("architecture_choice", self.model.assess, skill, {
+            "layer": self.request.layer, "criteria": self.request.criteria,
+            "graph": state["graph"], "inputs": state["inputs"]
+        })
+        choice = spec.decision(self.request.criteria, comparison, self.nodes(state))
+        if choice in ("needs_evidence", "neither_satisfies_requirements"):
+            return {"questions": ["Resolve the layer criteria or provide missing evidence."]}
+        return {"layer": {"name": self.request.layer, "decision": choice,
+                          "assessments": [item.model_dump() for item in comparison]}}
+
+    def nodes(self, state):
+        return {node["id"] for node in state["graph"]["nodes"]}
+
+    def check_draft(self, state):
+        self.grant("spec", "script")
+        draft = spec.NativeDraft.model_validate(state["draft"])
+        try:
+            order = self.validate_structure(state, draft)
+        except ValueError as error:
+            if state.get("repaired"):
+                return {"result": {"status": "blocked", "reason": "invalid_draft", "issue": str(error)}}
+            return {"draft_error": str(error), "repaired": True}
+        return {"task_order": order}
+
+    def validate_structure(self, state, draft):
+        if "scenario-design" in self.route["native"]["draft"]:
+            if not draft.scenarios:
+                raise ValueError("Feature plans need an end-to-end scenario")
+            covered = {check for scenario in draft.scenarios for check in scenario.checks}
+            if any(not covered.intersection(task.checks) for task in draft.tasks):
+                raise ValueError("Every feature task needs a linked end-to-end scenario")
+        nodes = {node["id"]: node["source_file"] for node in state["graph"]["nodes"]}
+        return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]))
+
+    def validate(self, state):
+        self.grant("dispatch", "script")
+        # Never leave a scheduled handoff behind if policy or spec persistence fails.
+        with self.db.transaction():
+            return self.save_plan(state)
+
+    def save_plan(self, state):
+        with self.trace.step("dispatch") as step:
+            draft = spec.NativeDraft.model_validate(state["draft"])
+            execution = dispatch.schedule(draft, state["graph"])
+            execution["developer_image"] = self.policy["images"]["developer"]
+            developer = policy.resolve(self.db, self.scope, self.job["repository"], agent="developer")
+            execution["developer_policy_hash"] = policy.digest(developer)
+            execution["delivery_policy_hash"] = policy.digest(
+                policy.resolve(self.db, self.scope, self.job["repository"], agent="delivery"))
+            execution["quality_policy_hashes"] = {
+                role: policy.digest(policy.resolve(self.db, self.scope, self.job["repository"], agent=role))
+                for role in ("reviewer", "tester")
+            }
+            for number, wave in enumerate(execution["waves"], 1):
+                for handoff in wave["handoffs"]:
+                    with self.trace.step("handoff", task_id=handoff["task"], wave=number,
+                                         developer=handoff["developer"], checks=len(handoff["checks"]),
+                                         max_attempts=handoff["max_attempts"], pattern=handoff["pattern"],
+                                         depends_on=handoff["depends_on"]) as task:
+                        handoff["developer_image"] = execution["developer_image"]
+                        task.finish("scheduled", "awaiting_approval")
+            step.details.update(waves=len(execution["waves"]), developers=execution["developer_count"])
+            self.event("dispatch", "scheduled")
+        result = {
+            "version": 4, "request": self.job, "kind": self.request.kind, "model": self.model.name,
+            "developer_context": {"api": self.request.api, "security": self.request.security or
+                                  self.request.kind == "security", "complex": self.request.complex},
+            "metrics": [metric.model_dump() for metric in self.request.metrics],
+            "github_issue": self.request.github_issue,
+            "recalled_episode_ids": [row["id"] for row in state["episodes"]],
+            "execution": execution,
+            "git_image": self.policy["images"]["git"],
+            "triage": state["triage"], "native_skills": self.route["native"],
+            "skipped_skills": self.route["skipped_skills"],
+            "skipped_extensions": self.route["skipped_extensions"],
+            "capability_versions": {name: grant["version"] for name, grant in self.policy["grants"].items()
+                                    if grant["enabled"] and grant["version"] is not None},
+            "inputs": state["inputs"], "commit": state["graph"]["commit"],
+            "policy_hash": self.hash, "skills": self.route["skills"],
+            "evidence": [node for node in state["graph"]["nodes"]
+                         if any(node["id"] in task.nodes for task in draft.tasks)],
+            "research": state.get("research"), "layer": state.get("layer"),
+            "task_order": state["task_order"], **state["draft"]
+        }
+        self.check()
+        checksum = policy.digest(result)
+        updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
+            WHERE id=%s AND (spec_hash IS NULL OR spec_hash=%s)""",
+            (Jsonb(result), checksum, self.id, checksum))
+        if not updated.rowcount:
+            raise ValueError("This revision already has a different spec")
+        return {"result": {"spec": result, "hash": checksum}}
+
+    def node(self, name, action):
+        @wraps(action)
+        def run(state):
+            with self.trace.step(name) as step:
+                result = action(state)
+                outcome = result.get("result", {})
+                if outcome.get("status") == "blocked":
+                    step.finish("blocked", outcome.get("reason", "review_blocked"))
+                elif outcome.get("status") in ("already_implemented", "human_review", "out_of_scope"):
+                    step.finish("stopped", outcome.get("reason", outcome["status"]))
+                elif result.get("questions"):
+                    step.finish("waiting", "clarification_required")
+                    step.details["questions"] = len(result["questions"])
+                elif result.get("triage", {}).get("skipped"):
+                    step.finish("skipped", "inactive_skill")
+                elif name == "recall":
+                    step.details["episode_ids"] = [row["id"] for row in result["episodes"]]
+                elif name == "prepare":
+                    step.details["snapshot"] = "reuse" if "graph" in state else "fresh"
+                elif name == "research":
+                    step.details.update(kind=result["research"]["kind"], sources=len(result["research"]["sources"]))
+                elif name == "draft":
+                    step.details.update(tasks=len(result["draft"]["tasks"]), requirements=len(result["draft"]["requirements"]))
+                elif result.get("draft_error"):
+                    step.finish("failed", "draft_repair_required")
+                    step.details["issue"] = result["draft_error"]
+                elif name == "check_draft":
+                    step.details.update(tasks=len(result["task_order"]), checks=len(state["draft"]["acceptance"]))
+                elif name == "validate":
+                    step.details["spec_hash"] = outcome["hash"]
+                return result
+        return run
+
+    def graph(self, saver):
+        flow = StateGraph(State)
+
+        def add(name, action=None):
+            flow.add_node(name, self.node(name, action or getattr(self, name)))
+
+        for name in ("recall", "context", "clarify"):
+            add(name)
+        add("intake_review", self.review)
+        flow.add_edge(START, "recall")
+        flow.add_edge("recall", "intake_review")
+        flow.add_conditional_edges("clarify", lambda s: END if s.get("result") else "intake_review",
+                                   [END, "intake_review"])
+        after_context = "context"
+        if self.route["extensions"]:
+            add("extensions")
+            flow.add_edge("context", "extensions")
+            after_context = "extensions"
+        flow.add_conditional_edges("intake_review", lambda s: s["review"],
+                                   {"pass": "prepare", "block": END, "clarify": "clarify"})
+        add("prepare", lambda state: {})
+        if self.request.skill:
+            add("rewrite")
+            flow.add_conditional_edges("prepare", lambda s: "rewrite" if "graph" in s else "context",
+                                       ["rewrite", "context"])
+            flow.add_edge(after_context, "rewrite")
+            flow.add_edge("rewrite", END)
+            return flow.compile(checkpointer=saver)
+        for name in ("triage", "draft", "check_draft", "validate"):
+            add(name)
+        if self.request.layer:
+            add("assess")
+        add("handoff_review", self.review)
+        first = "assess" if self.request.layer else "draft"
+        resumed = "extensions" if self.route["extensions"] else "triage"
+        flow.add_conditional_edges("prepare", lambda s: resumed if "graph" in s else "context",
+                                   [resumed, "context"])
+        flow.add_edge(after_context, "triage")
+
+        def next_stage(state):
+            if state["triage"]["status"] == "needs_info":
+                return "clarify"
+            if state["triage"]["status"] != "ready":
+                return END
+            if self.route["research"] and "research" not in state:
+                return "research"
+            return first
+        targets = ["clarify", END, first]
+        if self.route["research"]:
+            add("research")
+            flow.add_edge("research", first)
+            targets.append("research")
+        flow.add_conditional_edges("triage", next_stage, targets)
+        flow.add_conditional_edges("handoff_review", lambda s: s["review"],
+                                   {"pass": "validate", "block": END, "clarify": "clarify"})
+        if self.request.layer:
+            flow.add_conditional_edges("assess", lambda s: "clarify" if s["questions"] else "draft",
+                                       ["clarify", "draft"])
+        flow.add_conditional_edges("draft", lambda s: "clarify" if s["questions"] else "check_draft",
+                                   ["clarify", "check_draft"])
+        flow.add_conditional_edges("check_draft", lambda s: END if s.get("result") else
+                                   "draft" if s.get("draft_error") else "handoff_review",
+                                   [END, "draft", "handoff_review"])
+        flow.add_edge("validate", END)
+        return flow.compile(checkpointer=saver)

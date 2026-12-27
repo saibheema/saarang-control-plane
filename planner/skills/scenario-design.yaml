@@ -1,0 +1,5 @@
+name: scenario-design
+instructions: |-
+  Specify an end-to-end scenario for the feature across its public boundary.
+      Include real user behavior, a failure path and an observable result. Identify an independent
+      verification opportunity. Never claim the proposed scenario is a hidden or executed test.

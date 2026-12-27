@@ -1,0 +1,109 @@
+"""PostgreSQL integration checks. All changes roll back after each test."""
+import os
+import unittest
+from uuid import uuid4
+
+import psycopg
+from psycopg.rows import dict_row
+
+from . import policy, versions
+from .memory import Memory
+from .trace import Trace
+
+
+@unittest.skipUnless(os.getenv("SAARANG_PLANNER_DB"), "Requires a local planner database")
+class SharedMemory(unittest.TestCase):
+    def setUp(self):
+        self.db = psycopg.connect(os.environ["SAARANG_PLANNER_DB"], row_factory=dict_row, autocommit=True)
+        self.addCleanup(self.db.close)
+        self.enterContext(self.db.transaction(force_rollback=True))
+        policy.setup(self.db)
+        self.prefix = uuid4().hex
+        parent = None
+        for level in ("org", "division", "project", "repo"):
+            scope = self.prefix + level
+            self.db.execute("INSERT INTO scopes VALUES (%s,%s,%s,%s)",
+                            (scope, level, parent, "test/repo" if level == "repo" else None))
+            parent = scope
+        self.scope = scope
+        self.run_id = self.new_run(1)
+        for agent in ("planner", "developer", "reviewer"):
+            for name in ("memory", "memory_read", "memory_write"):
+                self.db.execute("INSERT INTO agent_grants VALUES (%s,%s,%s,true)", (scope, agent, name))
+        trace = Trace(self.db, self.run_id)
+        trace.memory = Memory(self.db, self.run_id, "planner")
+        for task in ("T1", "T2"):
+            with trace.step("handoff", task_id=task) as step:
+                step.finish("scheduled", "awaiting_approval")
+
+    def new_run(self, revision, request="story:one"):
+        name = uuid4().hex
+        self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route)
+                           VALUES (%s,%s,%s,%s,%s,'{}')""", (name, self.scope, request, revision, "test"))
+        return name
+
+    def test_task_sharing_and_retry(self):
+        writer = Memory(self.db, self.run_id, "developer", task_id="T1")
+        reader = Memory(self.db, self.run_id, "reviewer", task_id="T1")
+        first = writer.record("check-1", "test", "failed", evidence_ref="result-1")
+        self.assertEqual(first, writer.record("check-1", "test", "failed", evidence_ref="result-1"))
+        with self.assertRaises(ValueError):
+            writer.record("check-1", "test", "passed")
+        self.assertEqual([(r["agent"], r["outcome"]) for r in reader.recall()],
+                         [("developer", "failed"), ("planner", "scheduled")])
+        sibling = Memory(self.db, self.run_id, "reviewer", task_id="T2")
+        self.assertEqual([r["outcome"] for r in sibling.recall()], ["scheduled"])
+        with self.assertRaises(PermissionError):
+            Memory(self.db, self.run_id, "reviewer", task_id="T3")
+
+    def test_planner_recall_excludes_unrelated_requests_and_current_run(self):
+        current = Memory(self.db, self.new_run(2), "planner")
+        current.record("start", "preflight", "passed")
+        self.assertEqual([r["revision"] for r in current.recall()], [1, 1])
+        self.assertEqual(Memory(self.db, self.new_run(2, "story:two"), "planner").recall(), [])
+
+    def test_developer_trace_shared_with_reviewer(self):
+        trace = Trace(self.db, self.run_id)
+        trace.memory = Memory(self.db, self.run_id, "developer", task_id="T1")
+        with trace.step("sandbox", task_id="T1") as step:
+            step.finish("failed", "test_failed")
+        reviewer = Memory(self.db, self.run_id, "reviewer", task_id="T1")
+        latest = reviewer.recall()[0]
+        self.assertEqual((latest["agent"], latest["action"], latest["outcome"]),
+                         ("developer", "sandbox", "failed"))
+        self.assertIsNotNone(latest["step_id"])
+
+    def test_denied_and_revoked_access(self):
+        agent = Memory(self.db, self.run_id, "reviewer", task_id="T1")
+        self.db.execute("UPDATE agent_grants SET enabled=false WHERE scope=%s AND agent='reviewer'",
+                        (self.scope,))
+        with self.assertRaises(PermissionError):
+            agent.recall()
+        with self.assertRaises(PermissionError):
+            agent.record("check-1", "review", "passed")
+
+    def test_repository_release_override_and_org_denial(self):
+        org = self.prefix + "org"
+        for scope in (org, self.scope):
+            self.db.execute("INSERT INTO agent_grants VALUES (%s,'developer','dev_router',true)", (scope,))
+        previous = self.db.execute("SELECT version FROM active_capabilities WHERE capability='dev_router'").fetchone()
+        self.assertIsNotNone(previous)
+        version = versions.publish(self.db, "dev_router", "tool", settings={"max_files": 7})
+        self.db.execute("INSERT INTO agent_releases VALUES (%s,'developer','dev_router',%s)",
+                        (org, previous["version"]))
+        self.db.execute("INSERT INTO agent_releases VALUES (%s,'developer','dev_router',%s)",
+                        (self.scope, version))
+
+        def resolve():
+            grants = policy.resolve(self.db, self.scope, "test/repo", agent="developer")
+            return policy.require(grants, "dev_router", "tool")
+
+        self.assertEqual(resolve()["max_files"], 7)
+        versions.set_active(self.db, "dev_router", version, False)
+        with self.assertRaises(PermissionError):
+            resolve()
+        self.db.execute("DELETE FROM agent_releases WHERE scope=%s", (self.scope,))
+        self.assertNotEqual(resolve().get("max_files"), 7)
+        self.db.execute("UPDATE agent_grants SET enabled=false WHERE scope=%s AND agent='developer'", (org,))
+        with self.assertRaises(PermissionError):
+            resolve()

@@ -1,0 +1,6 @@
+name: to-spec
+instructions: |-
+  Synthesize an agreed feature into the shared contract. State the user problem,
+      solution, actors, boundaries and explicit implementation decisions. Identify the public
+      behavior to exercise, the test boundary and relevant existing test examples. Trace every
+      decision to evidence. Do not publish the spec or ask a second interview.

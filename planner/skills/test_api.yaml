@@ -1,0 +1,5 @@
+name: test_api
+instructions: >-
+  Exercise request and response behavior through the documented interface. Check types,
+  valid boundaries, malformed input and repeat calls where the approved contract defines
+  their behavior.

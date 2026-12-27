@@ -1,0 +1,5 @@
+name: review_code
+instructions: >-
+  Review the actual change for correctness, edge cases, state transitions and regressions.
+  Report only reproducible defects. Cite the changed file and exact line in the candidate.
+  Explain the failing input and impact. Ignore stylistic preferences.

@@ -1,0 +1,5 @@
+name: harness-evidence
+instructions: |-
+  Use the pinned source to locate the existing test harness and public
+      interfaces. Identify a concrete way to verify the desired behavior. Distinguish existing
+      tests from proposed tests and do not report execution without results.

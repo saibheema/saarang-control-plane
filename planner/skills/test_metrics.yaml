@@ -1,0 +1,5 @@
+name: test_metrics
+instructions: >-
+  Only use numeric requirements supplied by the approved spec. Design a deterministic
+  example relevant to the target when possible. Leave metric measurement to the repository
+  probe and never claim a measured value.

@@ -4,5 +4,7 @@
 !infra/
 !infra/gke/
 !infra/gke/worker.py
+!planner/
+!planner/requirements.txt
 **/__pycache__/
 **/*.pyc
