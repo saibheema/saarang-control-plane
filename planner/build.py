@@ -14,7 +14,7 @@ from saarang import project
 
 from . import developer, images, policy, reviewer, router, spec, tester, tools
 from .memory import Memory
-from .trace import Trace
+from .trace import Trace, check_pause
 
 
 class UnitTest(BaseModel):
@@ -96,6 +96,7 @@ class Build:
         self.validate_schedule()
 
     def check(self, db):
+        check_pause(db, self.run_id)
         if time.monotonic() >= self.deadline:
             raise TimeoutError("Build time limit reached")
         if self.current_job() != self.job:
@@ -158,12 +159,49 @@ class Build:
             raise PermissionError("Repository changed. Replan and approve again.")
         return files
 
+    def checkpoint(self, db, handoff, source, state):
+        payload = {"input": policy.digest([self.checksum, handoff, source]),
+                   "edits": state["edits"], "receipt": state["receipt"]}
+        db.execute("""INSERT INTO build_checkpoints(run_id,task_id,payload,digest)
+                      VALUES (%s,%s,%s,%s) ON CONFLICT (run_id,task_id) DO UPDATE
+                      SET payload=excluded.payload,digest=excluded.digest""",
+                   (self.run_id, handoff["task"], Jsonb(payload), policy.digest(payload)))
+
+    def restore(self, db, trace, handoff, source):
+        task = handoff["task"]
+        saved = db.execute("SELECT payload,digest FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
+                           (self.run_id, task)).fetchone()
+        if not saved:
+            return None
+        with trace.step("restore", task_id=task) as step:
+            payload = saved["payload"]
+            if (policy.digest(payload) != saved["digest"] or
+                    payload["input"] != policy.digest([self.checksum, handoff, source])):
+                raise PermissionError("Task checkpoint changed")
+            edits, receipt = payload["edits"], payload["receipt"]
+            if (not set(edits) <= set(handoff["write_paths"]) or not receipt["passed"]
+                    or receipt["candidate"] != policy.digest(edits)
+                    or receipt["base"] != handoff["base_commit"] or receipt["task"] != task
+                    or receipt["developer_image"] != handoff["developer_image"]
+                    or receipt["acceptance_ids"] != [check["id"] for check in handoff["checks"]]):
+                raise PermissionError("Invalid task checkpoint")
+            self.validate_units(handoff, receipt["unit_tests"], edits)
+            if "review" in receipt and (not receipt["review"]["passed"] or
+                                        receipt["review"]["candidate"] != receipt["candidate"]):
+                raise PermissionError("Invalid checkpoint review")
+            step.details.update(candidate=receipt["candidate"], reviewed="review" in receipt)
+            return {"edits": edits, "receipt": receipt}
+
     def implement(self, handoff, files):
         task = handoff["task"]
         with connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row) as db:
             trace = Trace(db, self.run_id)
             trace.memory = Memory(db, self.run_id, "developer", task_id=task)
             source = {path: files[path] for path in handoff["read_paths"]}
+            self.check(db)
+            saved = self.restore(db, trace, handoff, source)
+            if saved and "review" in saved["receipt"]:
+                return saved["edits"], saved["receipt"]
             attempts = db.execute("""SELECT count(*) AS used FROM planner_steps
                 WHERE run_id=%s AND task_id=%s AND step='implement'""", (self.run_id, task)).fetchone()["used"]
 
@@ -222,7 +260,9 @@ class Build:
                 receipt = developer.verify_candidate(self.grants, sandbox, {**source, self.test: files[self.test]},
                                                      state["edits"], trace=trace)
                 if receipt["passed"]:
-                    return {"receipt": {**state["receipt"], **receipt}, "retry": False}
+                    result = {"edits": state["edits"], "receipt": {**state["receipt"], **receipt}, "retry": False}
+                    self.checkpoint(db, handoff, source, result)
+                    return result
                 if receipt.get("status") == "stopped":
                     raise ValueError("Candidate stopped: " + receipt["reason"])
                 return {"retry": True, "previous": {"edits": state["edits"],
@@ -235,21 +275,23 @@ class Build:
                                           state["edits"], state["receipt"])
                 if not verdict["passed"]:
                     raise ValueError("Reviewer requested changes. See the task trace.")
-                return {"receipt": {**state["receipt"], "review": verdict}}
+                result = {"edits": state["edits"], "receipt": {**state["receipt"], "review": verdict}}
+                self.checkpoint(db, handoff, source, result)
+                return result
 
             graph = StateGraph(TaskState)
             graph.add_node("route", select)
             graph.add_node("propose", propose)
             graph.add_node("verify", verify)
             graph.add_node("review", review)
-            graph.add_edge(START, "route")
+            graph.add_edge(START, "review" if saved else "route")
             graph.add_edge("route", "propose")
             graph.add_conditional_edges("propose", lambda s: "route" if s["retry"] else "verify",
                                         ["route", "verify"])
             graph.add_conditional_edges("verify", lambda s: "route" if s["retry"] else "review",
                                         ["route", "review"])
             graph.add_edge("review", END)
-            result = graph.compile().invoke({"attempt": attempts, "previous": None},
+            result = graph.compile().invoke(saved or {"attempt": attempts, "previous": None},
                                             {"recursion_limit": 3 * handoff["max_attempts"] + 2})
             return result["edits"], result["receipt"]
 

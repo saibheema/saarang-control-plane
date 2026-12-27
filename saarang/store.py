@@ -1,4 +1,4 @@
-import fcntl
+from . import audit, runtime
 import hashlib
 import json
 import os
@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, job INTEGER REFERENCES jobs(id),
-    created REAL NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
+    created REAL NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL,
+    run_id TEXT, revision INTEGER, attempt INTEGER, stage TEXT, status TEXT
 );
 CREATE INDEX IF NOT EXISTS events_job_kind ON events(job,kind);
 CREATE TABLE IF NOT EXISTS stories (
@@ -145,11 +146,15 @@ def digest(value):
 
 def lease_time():
     # Use elapsed time including suspend on macOS and Linux.
+    if os.name == "nt":
+        return runtime.windows_elapsed()
     clock = time.CLOCK_MONOTONIC if sys.platform == "darwin" else time.CLOCK_BOOTTIME
     return time.clock_gettime(clock)
 
 
 def boot_id():
+    if os.name == "nt":
+        return runtime.windows_boot_id()
     if sys.platform == "darwin":
         return subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
                                        text=True, timeout=project.docker_timeout(5)).strip()
@@ -165,8 +170,10 @@ def approval(job, generation=None):
 
 
 def event(db, job, kind, detail=None):
-    db.execute("INSERT INTO events(job,created,kind,detail) VALUES (?,?,?,?)",
-               (job, time.time(), kind, encode(detail)))
+    row = db.execute("SELECT ticket,revision,attempt FROM jobs WHERE id=?", (job,)).fetchone() if job else None
+    context = audit.metadata(row, kind, detail)
+    db.execute("""INSERT INTO events(job,created,kind,detail,run_id,revision,attempt,stage,status)
+                  VALUES (?,?,?,?,?,?,?,?,?)""", (job, time.time(), kind, encode(detail), *context))
 
 
 def event_cursor(row):
@@ -257,6 +264,12 @@ class Store:
             db.execute(f"PRAGMA busy_timeout={int(database_timeout()*1000)}")
             # Hold the same write lock across schema creation and all migrations.
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            # Old events have no reliable attempt context. Keep their history intact.
+            columns = {col[1] for col in db.execute("PRAGMA table_info(events)")}
+            for name, datatype in (("run_id", "TEXT"), ("revision", "INTEGER"), ("attempt", "INTEGER"),
+                                   ("stage", "TEXT"), ("status", "TEXT")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE events ADD COLUMN {name} {datatype}")
             # Existing journals predate the send marker. Treat them as possibly sent.
             if not db.execute("PRAGMA user_version").fetchone()[0]:
                 db.execute("INSERT OR IGNORE INTO sent_dispatches SELECT request FROM dispatches")
@@ -847,7 +860,7 @@ class Store:
             deadline = lease_time() + 12
             while True:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    runtime.lock_exclusive(lock)
                     break
                 except BlockingIOError:
                     if lease_time() >= deadline:

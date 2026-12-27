@@ -1,9 +1,21 @@
 """Planner steps record safe metadata and stable exit reasons, never prompts or raw tool output."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
+from uuid import uuid4
 
 from langgraph.errors import GraphInterrupt
 from psycopg.types.json import Jsonb
+
+
+active_step = ContextVar("active_step", default=None)
+
+
+def record_usage(model, usage):
+    step = active_step.get()
+    if step is not None:
+        step.details.update(provider="codex", model=model, usage=usage, cost=None)
 
 
 EXITS = {
@@ -45,10 +57,34 @@ EXITS = {
     "publish": "Verify the approved tree, publish one reviewable PR or reconcile the original intent",
     "watch": "Record new feedback and stop polling when GitHub closes or merges the PR",
     "recheck": "Repeat independent checks on the exact published candidate",
+    "hawkeye": "Verify the approved workflow, candidate and every original acceptance check",
+    "restore": "Verify the saved task, input snapshot, candidate digest and test receipt",
     "model": "Return a schema-valid response within the model budget and provider timeout",
     "sandbox": "Pass the protected test or stop on repeated candidate, attempt limit or invalid access",
     "merge_preview": "Report conflicting paths or a candidate tree requiring integration tests",
 }
+
+
+class Paused(RuntimeError):
+    pass
+
+
+def check_pause(db, run_id):
+    if db.execute("SELECT paused FROM planner_runs WHERE id=%s", (run_id,)).fetchone()["paused"]:
+        raise Paused("Run paused. Resume it before continuing.")
+
+
+def control(db, run_id, pause):
+    with db.transaction():
+        row = db.execute("""UPDATE planner_runs SET paused=%s WHERE id=%s AND paused<>%s
+                            RETURNING id""", (pause, run_id, pause)).fetchone()
+        if not row and not db.execute("SELECT id FROM planner_runs WHERE id=%s", (run_id,)).fetchone():
+            raise ValueError("Unknown run")
+        status = "paused" if pause else "resumed"
+        if row:
+            db.execute("""INSERT INTO run_log(run_id,event_key,event,details)
+                          VALUES (%s,%s,%s,'{}')""", (run_id, status + ":" + uuid4().hex, status))
+        return {"run_id": run_id, "status": status, "changed": bool(row)}
 
 
 class ModelBudgetExceeded(ValueError):
@@ -87,10 +123,14 @@ class Trace:
             RETURNING id""", (self.run_id, name, task_id, EXITS[name], Jsonb(details),
                               self.run_id, name, task_id)).fetchone()
         record = Step(details=details)
+        token = active_step.set(record)
         try:
             yield record
         except GraphInterrupt:
             record.finish("waiting", "owner_input_required")
+            raise
+        except Paused:
+            record.finish("waiting", "operator_pause")
             raise
         except ModelBudgetExceeded:
             record.finish("stopped", "model_call_limit")
@@ -103,6 +143,7 @@ class Trace:
             record.finish("failed", type(error).__name__)
             raise
         finally:
+            active_step.reset(token)
             with self.db.transaction():
                 self.db.execute("""UPDATE planner_steps SET status=%s,reason=%s,details=%s,
                                    finished_at=clock_timestamp() WHERE id=%s AND status='running'""",
@@ -119,11 +160,76 @@ def history(db, scope, job, *, run_id=None, task_id=None):
         GROUP BY r.id ORDER BY max(s.id) DESC LIMIT 1
         """, (scope, job["id"], job["revision"], run_id, run_id)).fetchone()
     if not row:
-        return {"run_id": None, "steps": []}
+        return {"run_id": None, "steps": [], "timeline": []}
     steps = db.execute("""
         SELECT id,step,task_id,attempt,status,reason,exit_criteria,details,
                started_at::text AS started_at,finished_at::text AS finished_at,
                round(extract(epoch FROM finished_at-started_at)*1000)::bigint AS duration_ms
         FROM planner_steps WHERE run_id=%s AND (%s::text IS NULL OR task_id=%s) ORDER BY id
         """, (row["id"], task_id, task_id)).fetchall()
-    return {"run_id": row["id"], "steps": steps}
+    run_id = row["id"]
+    context = {"run_id": run_id, "request_id": job["id"], "revision": job["revision"], "scope": scope}
+    timeline = []
+    for step in steps:
+        name = step["step"]
+        actor = "planner"
+        if name in ("build", "route_model", "implement", "sandbox", "restore", "integrate", "merge_preview"):
+            actor = "developer"
+        elif name in ("review", "review_static"):
+            actor = "reviewer"
+        elif name.startswith("test_") or name in ("security_scan", "measure"):
+            actor = "tester"
+        elif name in ("publish", "watch", "recheck"):
+            actor = "delivery"
+        elif name in ("approve", "clarify"):
+            actor = "owner"
+        elif name == "hawkeye":
+            actor = "hawkeye"
+        entry = {**context, "stage": name, "agent": actor, "task_id": step["task_id"], "attempt": step["attempt"]}
+        key = f"step:{step['id']}"
+        timeline.append({**entry, "id": key + ":start", "timestamp": step["started_at"], "status": "running"})
+        if step["finished_at"]:
+            timeline.append({**entry, "id": key + ":end", "timestamp": step["finished_at"],
+                             "status": step["status"], "reason": step["reason"]})
+    if task_id is None:
+        events = db.execute("""SELECT id,event,created_at::text AS timestamp FROM run_log
+                               WHERE run_id=%s ORDER BY id""", (run_id,)).fetchall()
+        for event in events:
+            timeline.append({**context, "id": f"log:{event['id']}", "timestamp": event["timestamp"],
+                             "stage": "control" if event["event"] in ("paused", "resumed") else "delivery",
+                             "agent": "owner" if event["event"] in ("paused", "resumed", "approved") else "delivery",
+                             "status": event["event"], "task_id": None, "attempt": None})
+    timeline.sort(key=lambda entry: datetime.fromisoformat(entry["timestamp"]))
+    result = {"run_id": run_id, "steps": steps, "timeline": timeline}
+    if task_id is None:
+        from .metrics import report
+
+        result["metrics"] = report(db, run_id, steps, timeline)
+    return result
+
+
+def for_jobs(scope, jobs):
+    """Read only the current repository, ticket and revision from the configured planner."""
+    import os
+    import psycopg
+    from psycopg.conninfo import conninfo_to_dict
+    from psycopg.rows import dict_row
+
+    result = {}
+    summaries = {}
+    url = os.environ["SAARANG_PLANNER_DB"]
+    options = conninfo_to_dict(url).get("options", "")
+    options += " -c default_transaction_read_only=on -c statement_timeout=2000"
+    with psycopg.connect(url, row_factory=dict_row, connect_timeout=2, options=options) as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        repository = db.execute("SELECT repository FROM scopes WHERE id=%s", (scope,)).fetchone()
+        for job in jobs:
+            if (job["executor"] != "repository" or not repository
+                    or repository["repository"] != job["repository"]):
+                continue
+            selected = {"id": job["ticket"], "revision": job["revision"]}
+            report = history(db, scope, selected)
+            result[job["id"]] = report["timeline"]
+            if report["run_id"]:
+                summaries[job["id"]] = report["metrics"]
+    return result, summaries

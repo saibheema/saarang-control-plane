@@ -1,5 +1,5 @@
 """Shared factory API and web UI, also available as an offline local demo."""
-import fcntl
+from . import runtime
 import json
 import os
 import secrets
@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import providers
 from . import cloud, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
@@ -28,13 +29,14 @@ class Runner:
 
     def __init__(self, path, cloud_enabled=False, desktop=False, factory=False):
         self.factory = factory
+        self.planner_scope = None if factory else os.getenv("SAARANG_PLANNER_SCOPE")
         self.cleanup_lock = threading.Lock()
         budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
         try:
             self.store = Store(path, cloud_enabled)
             self.owner = self.store.path.with_suffix(".runner.lock").open("a")
             try:
-                fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                runtime.lock_exclusive(self.owner)
                 self.desktop = desktop
                 self.saved_settings = {}
                 self.overrides = []
@@ -159,7 +161,7 @@ class Runner:
                 self.fault = None
                 if fixture.advance(self.store, generation):
                     self.wake.set()
-                else:
+                elif not self.planner_scope:
                     token = self.store.claim(generation, "repository")
                     if token and self.store.run_claim(token):
                         self.wake.set()
@@ -232,7 +234,7 @@ class Runner:
         with path.open("a") as lock:
             while True:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    runtime.lock_exclusive(lock)
                     return
                 except BlockingIOError:
                     if time.monotonic() > deadline:
@@ -336,7 +338,7 @@ class Runner:
                     raise Conflict(str(error)) from error
                 self.store.track_worker(name, False)
                 self.fault = None
-        elif route == "/story" and self.factory:
+        elif route == "/story" and (self.factory or self.planner_scope):
             self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
         elif route == "/file":
             self.store.file(payload["task"], ticket=payload.get("ticket"),
@@ -382,6 +384,17 @@ class Runner:
             data["restart_required"] = self.restart_required
             data["overrides"] = self.overrides
             data["fault"] = self.settings_fault or self.fault or self.sync_fault
+        data["coding_provider"] = providers.coding_provider().name
+        scope = self.planner_scope
+        data["planner_scope"] = scope
+        if scope and any(job["executor"] == "repository" for job in data["jobs"]):
+            try:
+                from planner.trace import for_jobs
+
+                data["planner_timelines"], data["planner_metrics"] = for_jobs(scope, data["jobs"])
+            except Exception:
+                # Keep the local queue usable without exposing database connection details.
+                data["planner_error"] = "Planner history unavailable. Check the local database and scope."
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
@@ -605,7 +618,7 @@ def create_server(path, cloud_enabled=False, desktop=False):
     return server
 
 
-def serve(path, desktop=False, cloud_enabled=False):
+def serve(path, desktop=False, cloud_enabled=False, open_browser=False):
     ending = threading.Event()
 
     def terminate(*_):
@@ -619,7 +632,11 @@ def serve(path, desktop=False, cloud_enabled=False):
                     sys.stdin.buffer.read()
                     ending.set()
                 threading.Thread(target=watch_parent, daemon=True).start()
-            print(server.origin + "/#" + server.token, flush=True)
+            url = server.origin + "/#" + server.token
+            print(url, flush=True)
+            if open_browser:
+                import webbrowser
+                webbrowser.open(url)
             server.timeout = 0.25
             while not ending.is_set():
                 server.handle_request()

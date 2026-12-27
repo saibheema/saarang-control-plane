@@ -8,9 +8,9 @@ import os
 import re
 import selectors
 import shutil
+import threading
 import shlex
 import sqlite3
-import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +19,8 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import quote
+
+from . import runtime
 
 
 class PlanningError(RuntimeError):
@@ -159,15 +161,19 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
     deadline = time.monotonic() + timeout
     try:
         require_active(active)
-        child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT if include_errors else subprocess.DEVNULL,
-                                 start_new_session=True, pass_fds=() if lock_fd is None else (lock_fd,))
+        with runtime.inherit(lock_fd) as (_, options):
+            child = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT if include_errors else subprocess.DEVNULL,
+                                     start_new_session=os.name != "nt", **options)
     except (PlanningError, OSError, sqlite3.OperationalError) as error:
         raise NotLaunched("Repository command did not start") from error
     with child as process:
         try:
             output = bytearray()
             pending = memoryview((payload or "").encode())
+            if os.name == "nt":
+                return run_windows(process, command, pending, active, deadline, observe)
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 if pending:
@@ -196,12 +202,44 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
             return subprocess.CompletedProcess(command, process.returncode, output.decode("utf-8"), "")
         except BaseException:
             # The leader may have exited while a descendant still owns the output pipe.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            runtime.terminate(process)
             process.wait()
             raise
+
+
+def run_windows(process, command, pending, active, deadline, observe):
+    # Windows selectors support sockets only. Keep cancellation and output
+    # limits on the supervising thread while a potentially full stdin drains.
+    def write():
+        try:
+            with process.stdin:
+                process.stdin.write(pending)
+        except BrokenPipeError:
+            pass
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    output = bytearray()
+    while True:
+        require_active(active)
+        if time.monotonic() >= deadline:
+            raise PlanningError("Repository operation timed out")
+        if runtime.readable(process.stdout, 0.1):
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                break
+            output.extend(chunk)
+            if observe:
+                observe(output)
+            if len(output) > 1024 * 1024:
+                raise PlanningError("Repository operation exceeded the output limit")
+    while process.poll() is None:
+        require_active(active)
+        if time.monotonic() >= deadline:
+            raise PlanningError("Repository operation timed out")
+        time.sleep(0.05)
+    writer.join(timeout=0.1)
+    return subprocess.CompletedProcess(command, process.returncode, output.decode("utf-8"), "")
 
 
 def github(path, active):
@@ -210,11 +248,10 @@ def github(path, active):
 
 def github_request(path, active, body=None):
     """Use the host's GitHub CLI. A separate read-only credential is never used for writes."""
-    gh = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
+    gh = runtime.executable("gh")
     if not gh:
         raise PlanningError("Install GitHub CLI to access the configured repository")
-    environment = {key: os.environ[key] for key in ("HOME", "PATH", "GH_CONFIG_DIR", "GH_TOKEN")
-                   if key in os.environ}
+    environment = runtime.environment("GH_CONFIG_DIR", "GH_TOKEN")
     environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
     if body is None and os.environ.get("SAARANG_GITHUB_READ_FILE"):
         environment["GH_TOKEN"] = Path(os.environ["SAARANG_GITHUB_READ_FILE"]).read_text().strip()
@@ -283,6 +320,12 @@ def commit_sources(repository, commit, files, active, *, max_bytes=24000, reader
 
 def model(prompt, active, lock_fd, *, model_name=None, effort=None):
     """One bounded, read-only model call with no checkout or inherited tracker key."""
+    from .providers import coding_provider
+
+    return coding_provider().generate(prompt, active, lock_fd, model_name=model_name, effort=effort)
+
+
+def codex_model(prompt, active, lock_fd, *, model_name=None, effort=None):
     binary = shutil.which("codex")
     if not binary and sys.platform == "darwin":
         # Finder launches normally omit Homebrew and the ChatGPT CLI from PATH.
@@ -298,8 +341,7 @@ def model(prompt, active, lock_fd, *, model_name=None, effort=None):
                "--web-search", "disabled", "--json", "-"]
     if model_name:
         command[2:2] = ["--model", model_name, "--effort", effort]
-    environment = {key: os.environ[key] for key in ("HOME", "PATH", "LANG", "TMPDIR", "CODEX_HOME")
-                   if key in os.environ}
+    environment = runtime.environment("CODEX_HOME")
     if os.environ.get("SAARANG_CODEX_KEY_FILE"):
         environment["CODEX_API_KEY"] = Path(os.environ["SAARANG_CODEX_KEY_FILE"]).read_text().strip()
     with tempfile.TemporaryDirectory() as directory:
@@ -470,7 +512,7 @@ def verify(files, plan, active, lock_fd, track=None, report=None):
         if case_digest(cases()) != plan["case_digest"]:
             raise PlanningError("Acceptance cases changed during verification")
         return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
-    docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
+    docker = runtime.executable("docker")
     if not docker:
         raise PlanningError("Install Docker to verify a repository candidate")
     target = docker_target(docker) if track else None
@@ -557,14 +599,16 @@ def same_value(actual, expected):
 
 
 def docker_env():
-    return {key: os.environ[key] for key in ("HOME", "PATH", "TMPDIR", "LANG") if key in os.environ}
+    return runtime.environment()
 
 
 def docker_target(docker, host=None):
     if not host:
         host = subprocess.check_output([docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
                                        text=True, timeout=docker_timeout(4)).strip()
-    if not host.startswith("unix:///"):
+    local_pipe = os.name == "nt" and host in (
+        "npipe:////./pipe/docker_engine", "npipe:////./pipe/dockerDesktopLinuxEngine")
+    if not host.startswith("unix:///") and not local_pipe:
         raise PlanningError("Verification requires a local Docker socket")
     daemon = subprocess.check_output([docker, "--host", host, "info", "--format", "{{.ID}}"],
                                      text=True, timeout=docker_timeout(4), env=docker_env()).strip()
@@ -601,7 +645,7 @@ def cleanup(name, target, track=None, confirm_absent=False):
         from . import kube
         kube.cleanup(name, target, confirm_absent, track)
         return
-    docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
+    docker = runtime.executable("docker")
     if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):
         raise PlanningError("Cannot confirm Docker worker termination")
     identity = check_daemon(docker, target)

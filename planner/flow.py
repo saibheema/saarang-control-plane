@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from . import dispatch, images, policy, spec, tools
 from .memory import Memory
-from .trace import ModelBudgetExceeded, Trace
+from .trace import ModelBudgetExceeded, Trace, check_pause
 
 
 class State(TypedDict, total=False):
@@ -363,7 +363,7 @@ class Planner:
             "developer_context": {"api": self.request.api, "security": self.request.security or
                                   self.request.kind == "security", "complex": self.request.complex},
             "metrics": [metric.model_dump() for metric in self.request.metrics],
-            "github_issue": self.request.github_issue,
+            "github_issue": self.request.github_issue, "hawkeye_script": self.request.hawkeye_script,
             "recalled_episode_ids": [row["id"] for row in state["episodes"]],
             "execution": execution,
             "git_image": self.policy["images"]["git"],
@@ -391,6 +391,7 @@ class Planner:
     def node(self, name, action):
         @wraps(action)
         def run(state):
+            check_pause(self.db, self.id)
             with self.trace.step(name) as step:
                 result = action(state)
                 outcome = result.get("result", {})

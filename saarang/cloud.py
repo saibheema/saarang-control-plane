@@ -3,7 +3,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -12,7 +11,7 @@ import uuid
 from contextvars import ContextVar
 from pathlib import Path
 
-from . import fixture
+from . import fixture, runtime
 
 REPO = "saibheema/saarang-control-plane"
 REF = "saarang-worker-v1"
@@ -48,23 +47,22 @@ def locked_request(command, payload, env, lock_fd, timeout):
     """The host bounds the entire process group. The supervisor covers host failure."""
     supervisor = Path(__file__).with_name("locked_cli.py")
     deadline = time.monotonic() + timeout
-    command = [sys.executable, "-I", str(supervisor), str(deadline), str(lock_fd), *command]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, env=env, pass_fds=(lock_fd,), start_new_session=True) as process:
+    with runtime.inherit(lock_fd) as (descriptor, options):
+        command = [sys.executable, "-I", str(supervisor), str(deadline), descriptor, *command]
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, env=env, start_new_session=os.name != "nt", **options)
+    with child as process:
         try:
             output, error = process.communicate(payload, timeout=max(0, deadline-time.monotonic()))
         except subprocess.TimeoutExpired:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            runtime.terminate(process)
             process.communicate()
             raise
         return subprocess.CompletedProcess(command, process.returncode, output, error)
 
 
 def gh(*args, payload=None, lock_fd=None):
-    binary = shutil.which("gh", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
+    binary = shutil.which("gh") or runtime.executable("gh")
     if not binary:
         raise CloudError("Install and sign in to GitHub CLI")
     env = dict(os.environ, GH_PROMPT_DISABLED="1", GH_HOST="github.com")
@@ -541,9 +539,8 @@ def same_status(first, second):
 
 def request_cancellation(run_id, store):
     if store:
-        import fcntl
         with store.path.with_name(store.path.name + ".worker.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            runtime.lock_exclusive(lock)
             api(f"{RUNS}/{run_id}/cancel", {}, lock_fd=lock.fileno())
     else:
         api(f"{RUNS}/{run_id}/cancel", {})

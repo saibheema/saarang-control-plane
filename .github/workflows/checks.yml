@@ -28,29 +28,48 @@ jobs:
           TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
       - run: docker build control-plane
       - run: python -m pip install -r planner/requirements.txt
+      - run: npm install --no-save --no-package-lock playwright@1.61.0
+      - run: npx playwright install --with-deps chromium
       - run: python -m unittest discover -s planner -t . -v
         env:
           SAARANG_PLANNER_DB: postgresql://postgres@127.0.0.1:5432/postgres
+          SAARANG_TEST_BROWSER: "1"
+          SAARANG_PYTHON: python
   offline:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m unittest discover -s tests -v
+      - if: runner.os != 'Windows'
+        run: python -m unittest discover -s tests -v
+      - if: runner.os == 'Windows'
+        run: python -m unittest discover -s tests -p test_portable.py -v
       - run: python -m saarang demo
       - if: runner.os == 'macOS'
         run: sh mac/build.sh
-      - if: runner.os == 'Linux'
-        run: npm install --no-save --no-package-lock playwright@1.61.0
+      - run: npm install --no-save --no-package-lock playwright@1.61.0
       - if: runner.os == 'Linux'
         run: npx playwright install --with-deps chromium
-      - if: runner.os == 'Linux'
+      - if: runner.os != 'Linux'
+        run: npx playwright install chromium
+      - run: node tests/browser_smoke.cjs
+        env:
+          SAARANG_PYTHON: python
+      - if: runner.os != 'Windows'
         run: node tests/desktop.cjs
+        env:
+          SAARANG_PYTHON: python
+      - if: runner.os == 'Linux'
+        run: docker compose up --build -d --wait
+      - if: runner.os == 'Linux'
+        run: node tests/browser_smoke.cjs --compose
+      - if: always() && runner.os == 'Linux'
+        run: docker compose down --volumes
       - if: runner.os == 'Linux'
         run: docker build -t saarang-factory:local .
       - if: runner.os == 'Linux'

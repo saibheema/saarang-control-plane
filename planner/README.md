@@ -1,12 +1,14 @@
 # Saarang planner pilot
 
+**Codex CLI is the only supported coding agent.** Start with the [offline quickstart](../QUICKSTART.md) or use a separate, dedicated PostgreSQL database for this optional live workflow.
+
 The planner reads an existing story or Linear ticket revision from the Saarang SQLite journal in read-only mode. It stores policy, checkpoints, research, specs and approvals in a dedicated PostgreSQL database. The build command consumes an approved spec and can publish a verified candidate for human review. Use a disposable journal with the runner Off for the pilot.
 
 ## Local setup
 
-Use Python 3.11+, Docker, PostgreSQL, and GitHub CLI with read access. The Docker image runs Graphify without network access. The Python process acts as the trusted host. The planning model receives only the supplied context and has no direct tools. The separate research call can search the public web when granted.
+Use Python 3.11+, Docker, PostgreSQL, and GitHub CLI with read access. The Docker image runs Graphify without network access. The Python process acts as the trusted host. The planning model receives only the supplied context and has no direct tools. For research, provide a reviewed evidence bundle.
 
-From the repository root, install the isolated dependencies and build the indexer.
+From the repository root, install the isolated dependencies and build the indexer. The [testing guide](../TESTING.md#independent-agent-suites) lists the individual agent commands, global integration suite and expected results.
 
 ```sh
 python -m pip install -r planner/requirements.txt
@@ -15,9 +17,9 @@ docker build -t saarang-planner-index:local planner
 docker image inspect saarang-planner-index:local --format '{{.Id}}'
 ```
 
-Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved model supporting JSON mode and web search. Set `OPENAI_API_KEY` for live planning. The route preview needs only the database. The current intake module uses Unix file locking, so use WSL for a Windows host.
+Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved Codex model. The route preview needs only the database.
 
-Alternatively set `SAARANG_PLANNER_PROVIDER=codex` and use the signed-in Codex CLI. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
+Use the signed-in Codex CLI. The default provider is Codex. Set `SAARANG_CODING_PROVIDER=codex` to select it explicitly. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
 
 Initialize a fresh hierarchy once. The four scope names must be globally unique. Select only files approved for model input. The optional `--research` grants public research for this repo.
 
@@ -333,8 +335,7 @@ more than two writable files, more than five acceptance checks or over 32,000 by
 select GPT Reserve at medium effort. The reviewer and tester default to Luna at low effort.
 The `implement` trace records the model, reason, tier,
 effort and selected skill versions. The developer model grant must allow the selected name.
-For other providers, register supported model IDs in the router profile. The effort setting
-applies to Codex calls.
+Register model IDs available to your Codex account in the router profile. The effort setting applies to Codex calls.
 
 ```sh
 python -m planner register-tool dev_router --settings '{"standard":"gpt-6-luna","advanced":"gpt-reserve","max_checks":5}'
@@ -560,3 +561,29 @@ COMMIT;
 ```
 
 The pilot sends selected issue text, approved source files, graph metadata and approved memory to the configured model. The code snapshot is stored in checkpoints. Restrict access to the dedicated database. Research receives the public topic, the selected research skill and any approved source bundle. Keep credentials and private details out of public topics and research instructions. Graphify indexes only approved paths, so dependency coverage is limited to that snapshot.
+
+## Local execution, recovery and evidence
+
+To file a story from the local browser, set `SAARANG_PLANNER_SCOPE` to the initialized repository scope and `SAARANG_REPOSITORY` to its repository. Start `python -m saarang serve --open-browser` from the planner environment. The local UI submits stories to SQLite and displays the current revision's PostgreSQL trace. Use the planner CLI to execute those stories. The local runner leaves repository jobs for the planner when this setting is present.
+
+```sh
+python -m planner trace repo 1 --db PATH
+python -m planner pause RUN_ID
+python -m planner resume RUN_ID
+python -m planner build repo 1 APPROVED_HASH --db PATH
+python -m planner build-batch repo --db PATH --workers 2 --job 1 HASH_1 --job 2 HASH_2
+```
+
+Pause is cooperative. A model or sandbox already in progress can finish before the next checkpoint. Resume clears the pause, then rerun the original plan or build command. The build verifies its approved inputs again. It restores a tested task for review, a reviewed task for integration, or an integrated wave for the next wave. A failed review requires another review of the same candidate. To change the candidate, revise the story and approve a new plan. Batch builds accept up to 32 distinct jobs and 1–4 concurrent tickets. Each ticket retains the per-wave developer limit. Publication is an individual opt-in command.
+
+Execution shows the latest stage and progress. Open the job to see its timeline. Benchmarks uses the currently selected run per job. It counts distinct attempted tasks, integrated tasks with acceptance evidence, observed model calls, token totals, and recorded interventions. Elapsed time spans the first and last recorded event, including waiting. Missing usage or pricing is unknown.
+
+### Optional Hawkeye evidence gate
+
+Add `"hawkeye_script":"approved-script-id"` to the request before planning. After the approved build, export a manifest using `python -m planner hawkeye-manifest RUN_ID`. Run the approved workflow independently on that candidate. Import its trusted local export using `python -m planner hawkeye-verify RUN_ID result.json`. This is a local contract for a Hawkeye run export. The operator controls the source of the export. There is no remote call or signature verification.
+
+The export must include `id`, `scriptId`, `status` equal to `success`, `completedAt` in epoch milliseconds and `evidence`. The evidence object contains `manifest_digest` and `checks`, keyed by every original acceptance ID. Each value contains `passed: true` and a 64-character lowercase SHA-256 `observation_digest`. The digest binds the script, approval, revision, commit, candidate, snapshot and exact acceptance conditions. The verdict is stored separately from developer output. Missing or inconsistent evidence blocks publication for gated plans. Operator approval and human PR review still apply.
+
+### Synthetic comparison
+
+Run `python -m planner.benchmark` with `SAARANG_PLANNER_DB` pointing to a disposable local PostgreSQL database. It creates a temporary schema, replays deterministic Codex CLI responses for both arms and runs the identical independent acceptance suite in fresh directories. It reports measured local execution time, synthetic token counts and unknown cost. This is a harness check, with no live model quality or price measurement.

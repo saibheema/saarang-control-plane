@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -140,6 +141,8 @@ def run(db, args):
                       (planner.id,)).fetchone()["locked"]:
         raise ValueError("This planner is already running")
     planner.trace.recover()
+    if db.execute("SELECT 1 FROM planner_runs WHERE id=%s", (planner.id,)).fetchone():
+        trace.check_pause(db, planner.id)
     blocked = planner.start()
     if blocked:
         return blocked
@@ -187,6 +190,34 @@ def execute(planner, args, graph):
     return output["result"]
 
 
+def batch_build(args):
+    """Run distinct, approved tickets with their own connections and isolated workspaces."""
+    from .build import Build
+
+    jobs = [(int(job), checksum) for job, checksum in args.job]
+    if not 1 <= args.workers <= 4 or len(jobs) > 32 or len({job for job, _ in jobs}) != len(jobs):
+        raise ValueError("Use distinct jobs, up to 32 per batch and 1–4 workers")
+    if any(job <= 0 or not re.fullmatch("[a-f0-9]{64}", checksum) for job, checksum in jobs):
+        raise ValueError("Require positive job IDs and approved spec hashes")
+
+    def execute_job(pair):
+        job, checksum = pair
+
+        def current():
+            return intake(args.db, job)
+
+        try:
+            with psycopg.connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row) as db:
+                agent = Build(db, args.scope, current(), checksum, current)
+                return {"job": job, **agent.run()}
+        except Exception as error:
+            # A failed ticket must not cancel or leak repository data into other results.
+            return {"job": job, "status": "failed", "error": type(error).__name__}
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        return list(pool.map(execute_job, jobs))
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -197,6 +228,11 @@ def main():
     init.add_argument("--research", action="store_true")
     commands.add_parser("install-skills").add_argument("scope")
     commands.add_parser("enable-agents").add_argument("scope")
+    batch = commands.add_parser("build-batch")
+    batch.add_argument("scope")
+    batch.add_argument("--db", type=Path, required=True)
+    batch.add_argument("--job", nargs=2, action="append", required=True, metavar=("ID", "HASH"))
+    batch.add_argument("--workers", type=int, default=2)
     builder = commands.add_parser("build")
     builder.add_argument("scope")
     builder.add_argument("job", type=int)
@@ -204,6 +240,12 @@ def main():
     builder.add_argument("--publish", action="store_true", help="Open a human-review PR after the verified build")
     builder.add_argument("--wait", action="store_true", help="Keep watching the published PR until it closes")
     builder.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
+    for action in ("pause", "resume"):
+        commands.add_parser(action).add_argument("run")
+    commands.add_parser("hawkeye-manifest").add_argument("run")
+    evidence = commands.add_parser("hawkeye-verify")
+    evidence.add_argument("run")
+    evidence.add_argument("file", type=Path)
     history = commands.add_parser("trace")
     history.add_argument("scope")
     history.add_argument("job", type=int)
@@ -275,6 +317,11 @@ def main():
             rows = db.execute("""SELECT event,details,created_at::text AS created_at
                                  FROM run_log WHERE run_id=%s ORDER BY id""", (args.run,)).fetchall()
             print(json.dumps(rows, indent=2))
+        elif args.command == "build-batch":
+            results = batch_build(args)
+            print(json.dumps(results, indent=2))
+            if any(item["status"] == "failed" for item in results):
+                raise SystemExit(1)
         elif args.command == "build":
             from .build import Build
 
@@ -296,11 +343,29 @@ def main():
                 db.execute("SELECT pg_advisory_unlock(hashtextextended(%s,0))", (agent.run_id,))
                 args.run, args.once, args.interval = agent.run_id, False, 60
                 watch(db, args)
+        elif args.command in ("pause", "resume"):
+            print(json.dumps(trace.control(db, args.run, args.command == "pause")))
+        elif args.command in ("hawkeye-manifest", "hawkeye-verify"):
+            from . import hawkeye
+            from saarang.project import read_json
+
+            if args.command == "hawkeye-manifest":
+                result = hawkeye.manifest(db, args.run)
+                result["manifest_digest"] = policy.digest(result)
+            else:
+                if args.file.stat().st_size > 1024 * 1024:
+                    raise ValueError("Evidence exceeds 1 MiB")
+                result = hawkeye.record(db, args.run, read_json(args.file.read_bytes()))
+            print(json.dumps(result, indent=2))
         elif args.command == "trace":
             job = intake(args.db, args.job)
             grants = policy.resolve(db, args.scope, job["repository"])
             policy.require(grants, "trace", "script")
-            print(json.dumps(trace.history(db, args.scope, job, run_id=args.run, task_id=args.task), indent=2))
+            report = trace.history(db, args.scope, job, run_id=args.run, task_id=args.task)
+            report["job"] = args.job
+            for entry in report["timeline"]:
+                entry["job"] = args.job
+            print(json.dumps(report, indent=2))
         elif args.command == "register-image":
             version = images.register(db, args.scope, args.image, active=not args.inactive)
             print(json.dumps({"scope": args.scope, "version": version}))

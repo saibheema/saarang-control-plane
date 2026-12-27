@@ -312,7 +312,7 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
         patch.object(linear, "run_preview", linear.read_issues):
     server.serve(Path(sys.argv[1]), desktop=True)
 `;
-  const server = spawn("python3", ["-c", host, join(root, "demo.sqlite")],
+  const server = spawn(process.env.SAARANG_PYTHON || (process.platform === "win32" ? "python" : "python3"), ["-c", host, join(root, "demo.sqlite")],
                        {env: {...process.env, SAARANG_REPOSITORY: "owner/project",
                               SAARANG_LINEAR_WRITE: "1",
                               LINEAR_STATE_ID: "22222222-2222-4222-8222-222222222222",
@@ -496,7 +496,7 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     console.log("Desktop workflow passed");
   } finally {
     if (browser) await browser.close();
-    server.kill();
+    server.stdin.end();
     await once(server, "exit");
     rmSync(root, {recursive: true, force: true});
   }

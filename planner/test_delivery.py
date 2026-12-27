@@ -1,4 +1,3 @@
-import hashlib
 import os
 import tempfile
 import unittest
@@ -7,83 +6,17 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-import psycopg
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import delivery, policy
-
-
-class GitHub:
-    def __init__(self, repo):
-        self.repo = repo
-        self.base = "a"*40
-        self.head = "b"*40
-        self.ref = None
-        self.pull = None
-        self.writes = []
-        self.comments = []
-        self.reviews = []
-        self.lost = False
-        self.change = "def value(): return 1\n"
-
-    def __call__(self, path, body=None):
-        if body:
-            self.writes.append(path)
-        if path == "user":
-            return {"login": "owner"}
-        if path == "repos/" + self.repo:
-            return {"full_name": self.repo, "permissions": {"push": True}, "archived": False,
-                    "default_branch": "main"}
-        if path.endswith("/commits/main"):
-            return {"sha": self.base, "commit": {"tree": {"sha": "c"*40}}}
-        if "/git/commits/" in path:
-            sha = path.split("/")[-1]
-            return {"sha": sha, "parents": [] if sha == self.base else [{"sha": self.base}],
-                    "tree": {"sha": "c"*40 if sha == self.base else "d"*40}}
-        if "/git/trees/" in path:
-            sha = path.split("/")[-1].split("?")[0]
-            data = ("def value(): return 0\n" if sha == "c"*40 else self.change).encode()
-            blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
-            return {"sha": sha, "truncated": False,
-                    "tree": [{"path": "app.py", "type": "blob", "mode": "100644", "sha": blob}]}
-        if path.endswith("/git/trees"):
-            return {"sha": "d"*40}
-        if path.endswith("/git/commits"):
-            return {"sha": self.head}
-        if path.endswith("/git/refs"):
-            self.ref = {"ref": body["ref"], "object": {"type": "commit", "sha": body["sha"]}}
-            return self.ref
-        if "/git/matching-refs/" in path:
-            return [self.ref] if self.ref else []
-        if "/pulls?" in path:
-            return [self.pull] if self.pull else []
-        if path.endswith("/pulls"):
-            self.pull = {"number": 9, "html_url": f"https://github.com/{self.repo}/pull/9",
-                         "user": {"login": "owner"}, "draft": body["draft"], "state": "open",
-                         "head": {"sha": self.head, "ref": body["head"], "repo": {"full_name": self.repo}},
-                         "base": {"sha": self.base, "ref": body["base"], "repo": {"full_name": self.repo}}}
-            if self.lost:
-                raise TimeoutError("Lost response")
-            return self.pull
-        if path.endswith("/pulls/9"):
-            return self.pull
-        if "/issues/9/comments?" in path:
-            return self.comments
-        if "/pulls/9/comments?" in path:
-            return []
-        if "/pulls/9/reviews?" in path:
-            return self.reviews
-        if path.endswith("/permission"):
-            return {"permission": "read" if "stranger" in path else "write"}
-        raise AssertionError(path)
+from .github_fixture import GitHub
+from .workflow_fixture import WorkflowFixture, isolated_database
 
 
 @unittest.skipUnless(os.getenv("SAARANG_PLANNER_DB"), "Requires a local planner database")
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
-        self.db = psycopg.connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row)
-        self.addCleanup(self.db.close)
+        self.db = isolated_database(self, Path(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(self.db.transaction(force_rollback=True))
         policy.setup(self.db)
         self.run_id = uuid4().hex
@@ -201,3 +134,30 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.agent.watch(fail)["status"], "blocked")
         self.assertEqual(self.agent.watch(fail)["status"], "blocked")
         self.assertEqual(calls, [1])
+
+
+class DeliveryIntegration(WorkflowFixture):
+    def test_restart_after_publish_reuses_verified_wave_and_original_pr(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        first = self.build(checksum)
+        before = list(self.calls)
+        self.assertEqual(self.build(checksum), first)
+        self.assertEqual(self.calls, before)
+        self.assertEqual(len(self.repo.writes), 4)
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_waves").fetchone()["n"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM run_log").fetchone()["n"], 5)
+
+    def test_pause_prevents_publication_before_any_write(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run_id = self.trace()["run_id"]
+        self.cli("pause", run_id)
+        from .trace import Paused
+
+        with self.assertRaises(Paused):
+            self.build(checksum)
+        self.assertEqual(self.repo.writes, [])
+        self.cli("resume", run_id)
+        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
+        self.assertEqual(len(self.repo.writes), 4)

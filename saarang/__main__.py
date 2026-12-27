@@ -3,7 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from . import fixture
+from . import fixture, providers
 from .store import Store
 
 
@@ -29,21 +29,26 @@ def main():
     parser.add_argument("--run", type=int)
     parser.add_argument("--request")
     parser.add_argument("--desktop", action="store_true")
+    parser.add_argument("--open-browser", action="store_true", help="Open the loopback UI in your default browser")
     parser.add_argument("--cloud", action="store_true")
     parser.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
     args = parser.parse_args()
+    try:
+        providers.coding_provider()
+    except ValueError as error:
+        parser.error(str(error))
     if args.command == "demo":
         demo()
     elif args.command in recovery:
-        import fcntl
+        from . import runtime
         from . import cloud
         if not args.request:
             parser.error("Specify a request ID or Docker worker name with --request")
         store = Store(args.db, cloud_enabled=True)
         worker_path = store.path.with_name(store.path.name + ".worker.lock")
         with store.path.with_suffix(".runner.lock").open("a") as lock, worker_path.open("a") as worker:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            runtime.lock_exclusive(lock)
+            runtime.lock_exclusive(worker)
             if args.command == "acknowledge-worker":
                 from . import project
                 if args.request not in store.pending_workers():
@@ -103,7 +108,7 @@ def main():
             store.acknowledge_missing(args.request, candidate)
     else:
         from .server import serve
-        serve(args.db, args.desktop, args.cloud)
+        serve(args.db, args.desktop, args.cloud, args.open_browser)
 
 
 if __name__ == "__main__":

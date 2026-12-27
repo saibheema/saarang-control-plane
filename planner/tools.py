@@ -5,10 +5,10 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse
 
-from openai import OpenAI
 from pydantic import TypeAdapter
+
+from saarang.providers import coding_provider
 
 from .spec import Assessment, NativeDraft, Research, Review, Stretch, Triage
 
@@ -121,35 +121,11 @@ if __name__ == "__main__":
 
 class Model:
     def __init__(self, settings=None):
-        self.provider = os.getenv("SAARANG_PLANNER_PROVIDER", "openai")
-        if self.provider not in ("openai", "codex"):
-            raise ValueError("Select openai or codex")
-        if self.provider == "openai":
-            self.client = OpenAI(timeout=90, max_retries=0)
+        self.provider = coding_provider().name
         self.name = (settings or {}).get("name") or os.environ["SAARANG_PLANNER_MODEL"]
 
     def search(self, topic, skill, settings):
-        if self.provider == "codex":
-            raise ValueError("Supply reviewed public evidence for Codex planning")
-        # Public topic is explicitly supplied by the operator. Never send the ticket,
-        # repository, memory or model-generated queries to the research tool.
-        response = self.client.responses.create(
-            model=self.name, store=False, tools=[{"type": "web_search"}], tool_choice="required",
-            instructions=skill + " Use only the public topic provided. Cite reliable public sources.",
-            input=topic, max_output_tokens=settings.get("max_output_tokens", 3500))
-        citations = {}
-        for item in response.output:
-            if item.type == "message":
-                for part in item.content:
-                    if part.type == "output_text":
-                        for citation in part.annotations:
-                            if citation.type == "url_citation" and urlparse(citation.url).scheme == "https":
-                                citations[citation.url] = citation.title
-        if len(citations) < 2 or not response.output_text:
-            raise ValueError("Research requires at least two cited public sources")
-        return {"text": response.output_text, "sources": [
-            {"id": str(i), "url": url, "title": title}
-            for i, (url, title) in enumerate(citations.items(), 1)]}
+        raise ValueError("Supply reviewed public evidence for Codex planning")
 
     def structured(self, schema, instructions, data, *, effort="xhigh"):
         adapter = TypeAdapter(schema)
@@ -159,17 +135,18 @@ class Model:
                          "A scheduled handoff is not completed work. Verify prior outcomes against current "
                          "sources and requirements. Return a single JSON object or array matching the schema. "
                          "Do not use Markdown fences or commentary. Escape newlines in JSON strings.")
-        if self.provider == "codex":
-            from saarang import project
+        from saarang import project
 
-            output, _ = project.model(instructions + "\n" + payload, lambda: True, None,
-                                      model_name=self.name, effort=effort)
-            return adapter.validate_python(output)
-        response = self.client.responses.create(
-            model=self.name, store=False, max_output_tokens=6000,
-            instructions=instructions, input=payload,
-            text={"format": {"type": "json_object"}})
-        return adapter.validate_json(response.output_text)
+        from .trace import record_usage
+
+        try:
+            output, usage = project.model(instructions + "\n" + payload, lambda: True, None,
+                                          model_name=self.name, effort=effort)
+        except project.InvalidModelOutput as error:
+            record_usage(self.name, error.usage)
+            raise
+        record_usage(self.name, usage)
+        return adapter.validate_python(output)
 
     def analyze(self, skill, evidence):
         return self.structured(Research, skill + " Base the analysis on the exact public topic. "

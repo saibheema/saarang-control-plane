@@ -20,6 +20,7 @@ class Request(BaseModel):
     criteria: list[str] = Field(default_factory=list)
     complex: bool = False
     api: bool = False
+    hawkeye_script: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
     github_issue: int | None = Field(default=None, ge=1, le=2147483647)
     metrics: list[spec.Metric] = Field(default_factory=list, max_length=20)
     skill: Literal["be-delusional", "bedelusional"] | None = None

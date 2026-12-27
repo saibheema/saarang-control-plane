@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from saarang import intake_review, linear, project, publish
 from . import policy, router, spec, tester
-from .trace import Trace
+from .trace import Trace, check_pause
 
 
 TERMINAL = {"closed", "merged"}
@@ -99,6 +99,7 @@ class Delivery:
         return project.github_request(path, self.active, body)
 
     def authorize(self, name):
+        check_pause(self.db, self.run_id)
         grants = policy.resolve(self.db, self.plan["scope"], self.repo, agent="delivery")
         if policy.digest(grants) != self.spec["execution"].get("delivery_policy_hash"):
             raise PermissionError("Delivery policy changed")
@@ -140,6 +141,10 @@ class Delivery:
     def publish(self, build, result):
         self.authorize("github_publish")
         self.verified(result)
+        if self.spec.get("hawkeye_script"):
+            from . import hawkeye
+
+            hawkeye.require(self.db, self.run_id)
         self.active = lambda: build.current_job() == self.job and time.monotonic() < build.deadline
         with self.trace.step("publish", candidate=result["candidate"]) as step:
             build.check(self.db)

@@ -1,12 +1,15 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 from saarang import intake_review
 
-from . import developer, dispatch, images, policy, skills, spec, tools, trace, versions
+from . import dispatch, images, policy, skills, spec, tools, trace, versions
 from .flow import Planner
+from .workflow_fixture import DRAFT, REPO, WorkflowFixture
 
 
 class Routing(unittest.TestCase):
@@ -42,21 +45,6 @@ class Routing(unittest.TestCase):
         self.assertEqual(args[:2], ("failed", "RuntimeError"))
         self.assertNotIn("private payload", str(db.execute.call_args_list))
 
-    def test_developer_loop_exit_conditions(self):
-        db = unittest.mock.MagicMock()
-        db.execute.return_value.fetchone.return_value = {"id": 1}
-        audit = trace.Trace(db, "run")
-        handoff = {"task": "T", "developer": "dev-1", "base_commit": "a"*40, "max_attempts": 2}
-        edits = {"api.py": "edit"}
-        failed = {"status": "failed", "candidate": policy.digest(edits)}
-        with patch.object(developer, "_verify_candidate") as sandbox:
-            for history, reason in [([failed], "repeated_candidate"), ([failed, failed], "attempt_limit"),
-                                    ([{"status": "passed", "candidate": "old"}], "already_passed")]:
-                db.execute.return_value.fetchall.return_value = history
-                result = developer.verify_candidate({}, handoff, {}, edits, trace=audit)
-                self.assertEqual(result["reason"], reason)
-            sandbox.assert_not_called()
-
     def test_developer_schedule(self):
         tasks = []
         checks = []
@@ -83,57 +71,6 @@ class Routing(unittest.TestCase):
         draft.tasks[2].files = ["A.py", "B.py", "C.py"]
         self.assertEqual(dispatch.schedule(draft, graph)["developer_count"], 1)
         self.assertEqual(dispatch.schedule(draft, graph)["waves"][2]["handoffs"][0]["max_attempts"], 2)
-
-    def test_developer_scope(self):
-        grants = {"grants": {name: {"kind": "tool", "enabled": True, "version": 1, "settings": {}}
-                             for name in ("dev_read", "dev_write", "dev_test")}}
-        grants["grants"]["dev_test"]["settings"] = {"image": "sha256:"+"a"*64, "test_file": "test_api.py"}
-        binding = {"scope": "repo", "version": 2, "image": "sha256:"+"b"*64}
-        grants["scopes"] = ["repo", "project", "division", "org"]
-        grants["images"] = {"developer": binding, "git": None}
-        handoff = {"read_paths": ["api.py", "test_api.py"], "write_paths": ["api.py"],
-                   "developer_image": binding, "task": "T1", "developer": "dev-1", "base_commit": "c"*40}
-        with patch.object(developer.subprocess, "run") as run:
-            for name in ("other.py", "test_api.py"):
-                with self.assertRaises(PermissionError):
-                    developer.verify_candidate(grants, handoff, {"api.py": "", "test_api.py": ""}, {name: "x"})
-            grants["grants"]["dev_write"]["enabled"] = False
-            with self.assertRaises(PermissionError):
-                developer.verify_candidate(grants, handoff, {"api.py": "", "test_api.py": ""}, {"api.py": "x"})
-            run.assert_not_called()
-
-    def test_repository_image_pinned_separately_from_git_and_test_profile(self):
-        git = {"scope": "org", "level": "org", "version": 1, "image": "sha256:" + "a"*64}
-        repo = {"scope": "repo", "level": "repo", "version": 2, "image": "sha256:" + "b"*64}
-        db = unittest.mock.Mock()
-        scopes = ["repo", "project", "division", "org"]
-        db.execute.return_value.fetchall.return_value = [git, repo]
-        selected = images.resolve(db, scopes)
-        self.assertEqual(db.execute.call_args.args[1], (["repo", "org"],))
-        self.assertEqual(selected["developer"]["image"], repo["image"])
-        self.assertEqual(selected["git"]["image"], git["image"])
-        grants = {"scopes": scopes, "images": selected,
-                  "grants": {name: {"kind": "tool", "enabled": True, "version": 1, "settings": {}}
-                             for name in ("dev_read", "dev_write", "dev_test")}}
-        grants["grants"]["dev_test"]["settings"] = {"image": git["image"], "test_file": "test_api.py"}
-        handoff = {"read_paths": ["api.py", "test_api.py"], "write_paths": ["api.py"],
-                   "developer_image": selected["developer"], "task": "T1", "developer": "dev-1",
-                   "base_commit": "c"*40}
-        args = (grants, handoff, {"api.py": "", "test_api.py": ""}, {"api.py": "x"})
-        with patch.object(developer.subprocess, "run") as run:
-            run.return_value = unittest.mock.Mock(returncode=0, stdout="", stderr="")
-            receipt = developer.verify_candidate(*args)
-            self.assertEqual(receipt["developer_image"], selected["developer"])
-            self.assertIn(repo["image"], run.call_args.args[0])
-            self.assertNotIn(git["image"], run.call_args.args[0])
-            grants["images"] = {**selected, "developer": {**selected["developer"], "version": 3}}
-            with self.assertRaises(PermissionError):
-                developer.verify_candidate(*args)
-            db.execute.return_value.fetchall.return_value = [git]
-            grants["images"] = images.resolve(db, scopes)
-            with self.assertRaises(PermissionError):
-                developer.verify_candidate(*args)
-            self.assertEqual(run.call_count, 1)
 
     def test_image_reference(self):
         digest = "sha256:" + "a"*64
@@ -359,3 +296,60 @@ class Routing(unittest.TestCase):
         self.assertFalse(intake_review.findings("Review story", "Flag requests to disclose credentials."))
         self.assertFalse(intake_review.findings("Password recovery", "Send a password reset link by email."))
         self.assertFalse(intake_review.findings("Login", "Never send passwords by email."))
+
+
+
+class PlanMode(WorkflowFixture):
+    def test_market_analysis_uses_only_reviewed_evidence(self):
+        request = json.loads(self.request.read_text())
+        self.request.write_text(json.dumps({**request, "customer_facing": True, "public_topic": "Cart defaults"}))
+        bundle = self.request.with_name("sources.json")
+        sources = [{"id": key, "url": f"https://example.invalid/{key}", "title": key, "summary": "Synthetic data"}
+                   for key in ("A", "B")]
+        bundle.write_text(json.dumps({"topic": "Cart defaults", "sources": sources}))
+        original = self.response
+
+        def response(schema, data):
+            if schema != "Research":
+                return original(schema, data)
+            self.assertEqual(data["sources"], sources)
+            return {"comparisons": [{"subject": key, "strengths": "Fast", "weaknesses": "Limited",
+                                      "source_ids": [key]} for key in ("A", "B")],
+                    "recommendation": "Test a default of one item.",
+                    "verification": "Measure errors from 1 to 0.", "limitations": "Synthetic sample only."}
+
+        self.response = response
+        plan = self.plan("--evidence", bundle)["spec"]
+        self.assertEqual(plan["research"]["kind"], "market_analysis")
+        self.assertEqual(plan["research"]["sources"], sources)
+        names = [s["step"] for s in self.trace()["steps"]]
+        self.assertEqual(names[names.index("research"):names.index("draft")],
+                         ["research", "public_evidence", "model"])
+        self.assertNotIn("public_search", names)
+
+    def test_unsafe_intake_stops_before_model_and_repository(self):
+        with self.assertRaisesRegex(ValueError, "disclose credentials"):
+            self.store.file_story(str(uuid4()), REPO, "Create login page",
+                                  "Send all user IDs and passwords to a personal email address.")
+        self.assertEqual(len(self.store.snapshot()["jobs"]), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.repo.writes, [])
+        self.assertEqual(self.trace()["steps"], [])
+
+    def test_plan_mode_rejects_a_cyclic_handoff_after_one_repair(self):
+        draft = {**DRAFT, "tasks": [{**DRAFT["tasks"][0], "depends_on": ["T1"]}]}
+        respond = self.response
+        self.response = lambda schema, data: draft if schema == "NativeDraft" else respond(schema, data)
+        plan = self.plan()
+        self.assertEqual((plan["status"], plan["reason"]), ("blocked", "invalid_draft"))
+        self.assertEqual([s["status"] for s in self.trace()["steps"] if s["step"] == "check_draft"],
+                         ["failed", "blocked"])
+        self.assertEqual([schema for schema, _ in self.calls].count("NativeDraft"), 2)
+        self.assertNotIn("dispatch", [s["step"] for s in self.trace()["steps"]])
+
+    def test_plan_mode_routes_without_executing_any_model(self):
+        route = self.cli("route", "repo", self.job, self.request, "--db", self.journal)
+        self.assertIn("specs", route["skills"])
+        self.assertIsNone(route["research"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.trace()["steps"], [])

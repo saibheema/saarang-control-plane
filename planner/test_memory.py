@@ -1,21 +1,22 @@
 """PostgreSQL integration checks. All changes roll back after each test."""
 import os
+import tempfile
+from pathlib import Path
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
-import psycopg
-from psycopg.rows import dict_row
 
-from . import policy, versions
+from . import policy, router, versions
 from .memory import Memory
 from .trace import Trace
+from .workflow_fixture import isolated_database
 
 
 @unittest.skipUnless(os.getenv("SAARANG_PLANNER_DB"), "Requires a local planner database")
 class SharedMemory(unittest.TestCase):
     def setUp(self):
-        self.db = psycopg.connect(os.environ["SAARANG_PLANNER_DB"], row_factory=dict_row, autocommit=True)
-        self.addCleanup(self.db.close)
+        self.db = isolated_database(self, Path(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(self.db.transaction(force_rollback=True))
         policy.setup(self.db)
         self.prefix = uuid4().hex
@@ -107,3 +108,17 @@ class SharedMemory(unittest.TestCase):
         self.db.execute("UPDATE agent_grants SET enabled=false WHERE scope=%s AND agent='developer'", (org,))
         with self.assertRaises(PermissionError):
             resolve()
+
+
+
+class RoleSkills(unittest.TestCase):
+    def test_roles_require_granted_skills_and_ignore_unrelated_stages(self):
+        for role in ("reviewer", "tester"):
+            grants = {"skills": [{"stage": "security", "capability": "custom"}],
+                      "grants": {name: {"version": 1} for name in router.ROLE_SKILLS[role]}}
+            context = {"api": False, "security": False}
+            with patch("planner.policy.require", side_effect=lambda grants, name, kind: name):
+                _, versions = router.instructions(grants, "bug", context, role=role)
+            self.assertEqual(set(versions), set(router.ROLE_SKILLS[role]))
+            with self.assertRaises(PermissionError):
+                router.instructions({"skills": [], "grants": {}}, "bug", context, role=role)

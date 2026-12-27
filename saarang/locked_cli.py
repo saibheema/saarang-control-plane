@@ -10,7 +10,9 @@ def main():
     if timeout <= 0:
         return 124
     try:
-        result = subprocess.run(sys.argv[3:], timeout=timeout, pass_fds=(descriptor,))
+        # On Windows the supervisor owns the inherited handle until it exits.
+        options = {"pass_fds": (descriptor,)} if sys.platform != "win32" else {}
+        result = subprocess.run(sys.argv[3:], timeout=timeout, **options)
     except subprocess.TimeoutExpired:
         return 124
     return result.returncode

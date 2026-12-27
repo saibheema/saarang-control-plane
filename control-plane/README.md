@@ -1,5 +1,7 @@
 # Linear inbox
 
+The [local quickstart](../QUICKSTART.md) runs the synthetic demo and initializes the planner database. The Linear inbox is an optional, separate service with its own schema.
+
 Run one receiver and one control service for a single Linear team, GitHub repository and factory. Both use the same PostgreSQL database. The receiver authenticates signed Issue events and stores the delivery ID, body digest and issue ID. The factory reads issue details directly from Linear with its own read-only key.
 
 ## Local verification

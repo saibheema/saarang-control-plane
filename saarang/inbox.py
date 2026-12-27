@@ -36,6 +36,8 @@ def exchange(item):
     path = os.environ.get("SAARANG_INTAKE_TOKEN_FILE")
     if path:
         token = Path(path).read_text().strip()
+    elif sys.platform != "darwin":
+        raise OSError("Configure the credential file for this host")
     else:
         token = subprocess.check_output(
             ["/usr/bin/security", "find-generic-password", "-s", "Saarang Intake", "-a", "device", "-w"],

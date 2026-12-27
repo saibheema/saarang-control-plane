@@ -100,3 +100,8 @@ pre { overflow: auto; padding: 14px; border-radius: 8px; background: var(--bg); 
   #search { width: 120px; }
   header { gap: 6px; }
 }
+
+.execution { display: grid; gap: 12px; }
+.execution-job { display: grid; gap: 6px; text-align: left; }
+.execution-job strong { overflow-wrap: anywhere; }
+.warn { color: var(--warn); }

@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    # The database is reachable only through a private shared Unix socket.
+    network_mode: none
+    environment:
+      POSTGRES_USER: saarang
+      POSTGRES_DB: saarang
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ["postgres", "-c", "listen_addresses="]
+    volumes:
+      - database:/var/lib/postgresql/data
+      - socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saarang -d saarang && test -s /var/lib/postgresql/data/postmaster.pid"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrate:
+    image: postgres:16-alpine
+    network_mode: none
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - socket:/var/run/postgresql:ro
+      - ./planner/schema.sql:/schema.sql:ro
+    entrypoint: ["psql", "-U", "saarang", "-d", "saarang", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-f", "/schema.sql"]
+  app:
+    build:
+      context: .
+      dockerfile: quickstart/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      SAARANG_CODING_PROVIDER: codex
+      SAARANG_PORT: "${SAARANG_PORT:-8765}"
+    ports:
+      - "127.0.0.1:${SAARANG_PORT:-8765}:8080"
+    volumes:
+      - journal:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "saarang.quickstart", "health"]
+      interval: 2s
+      timeout: 4s
+      retries: 30
+    stop_grace_period: 50s
+volumes:
+  database:
+  socket:
+  journal:
