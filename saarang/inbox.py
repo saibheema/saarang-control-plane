@@ -62,11 +62,35 @@ def request(active, item=None):
         return project.read_json(result.stdout)
 
 
+def acknowledge(store, active, guard, origin, team, repository):
+    """Retry saved receipts before the next preview, including after a Mac restart."""
+    with store.transaction() as db:
+        store.check_sync(db, guard)
+        items = db.execute("""SELECT issue,receipt FROM inbox_acknowledgements
+                              WHERE origin=? AND team=? AND repository=? ORDER BY rowid""",
+                           (origin, team, repository)).fetchall()
+    failed = set()
+    for item in items:
+        project.require_active(active)
+        try:
+            request(active, dict(item))
+        except (linear.IntakeError, project.PlanningError):
+            failed.add(item["receipt"])
+            continue
+        with store.transaction() as db:
+            store.check_sync(db, guard)
+            db.execute("""DELETE FROM inbox_acknowledgements
+                          WHERE origin=? AND team=? AND repository=? AND issue=? AND receipt=?""",
+                       (origin, team, repository, item["issue"], item["receipt"]))
+    return failed
+
+
 def sync(store, active, guard):
-    endpoint()
+    origin = endpoint()
     team, repository = linear.configured_team(), linear.configured_repository()
     if not team or not repository:
         raise ValueError("Select the Linear team and repository before syncing")
+    acknowledge(store, active, guard, origin, team, repository)
     receipts = {}
     cursor = None
     for _ in range(20):
@@ -88,37 +112,30 @@ def sync(store, active, guard):
     # Snapshot known work first, so a concurrent new import is never held based on an older preview.
     previous = store.linear_queue(team, repository)
     tickets = {ticket.id: ticket for ticket in linear.run_preview(team, active=active)}
-    synced = skipped = unconfirmed = 0
-    acknowledged = []
+    synced = skipped = 0
     incomplete = False
     for issue in dict.fromkeys([*tickets, *receipts, *previous]):
-        # Leave enough time to acknowledge committed work before the request deadline.
-        if acknowledged and guard[1] - time.monotonic() < 15:
+        if guard[1] - time.monotonic() < 15:
             incomplete = True
             break
         project.require_active(active)
         ticket = tickets.get(issue)
+        receipt = (origin, receipts[issue]["receipt"]) if issue in receipts else None
         try:
             if not ticket:
                 ticket = linear.read_current(issue, active)
             if ticket:
-                store.import_linear(ticket, repository, sync_guard=guard)
+                store.import_linear(ticket, repository, sync_guard=guard, receipt=receipt)
                 synced += 1
             else:
-                store.hold_ineligible(team, repository, issue, sync_guard=guard)
+                store.hold_ineligible(team, repository, issue, sync_guard=guard, receipt=receipt,
+                                      expected_revision=previous.get(issue, 0))
         except (Conflict, ValueError, linear.IntakeError):
             skipped += 1
             continue
-        if issue in receipts:
-            acknowledged.append(receipts[issue])
-    # Finish local reconciliation before waiting for any acknowledgements.
-    for item in acknowledged:
-        try:
-            request(active, item)
-        except (linear.IntakeError, project.PlanningError):
-            unconfirmed += 1
-    if unconfirmed:
-        raise Conflict(f"{unconfirmed} inbox acknowledgements need a retry.")
+    failed = acknowledge(store, active, guard, origin, team, repository)
+    if failed:
+        raise linear.IntakeError(f"{len(failed)} inbox acknowledgements need a retry.")
     if incomplete:
         raise Conflict("The inbox was partially synced. Retry to process the remaining issues.")
     if skipped:

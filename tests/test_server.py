@@ -455,17 +455,40 @@ class Desktop(unittest.TestCase):
             self.assertEqual((current["revision"], current["state"]), (2, "queued"))
             self.assertTrue(store.claim(generation, "repository"))
 
+    def test_inbox_retries_committed_acknowledgement_before_next_preview_after_restart(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        item = {"issue": "22222222-2222-4222-8222-222222222222", "receipt": team}
+        batch = {"team": team, "repository": "owner/project", "items": [item]}
+        store = self.server.runner.store
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_INTAKE_URL="https://control.example.org"), \
+                patch.object(inbox, "request", side_effect=[batch, linear.IntakeError("Lost response")]), \
+                patch.object(linear, "run_preview", return_value=[]), \
+                patch.object(linear, "read_current", return_value=None):
+            with self.assertRaises(linear.IntakeError):
+                inbox.sync(store, lambda: True, (store.sync_epoch, time.monotonic() + 50, False))
+            reopened = type(store)(store.path)
+            with patch.object(inbox, "request", side_effect=[None, {**batch, "items": []}]) as exchange:
+                inbox.sync(reopened, lambda: True, (reopened.sync_epoch, time.monotonic() + 50, False))
+                self.assertEqual(exchange.call_args_list[0].args[1], item)
+            with reopened.transaction() as db:
+                self.assertFalse(db.execute("SELECT * FROM inbox_acknowledgements").fetchall())
+
     def test_inbox_reserves_time_for_receipts_after_slow_lookup(self):
         team = "11111111-1111-4111-8111-111111111111"
         items = [{"issue": f"22222222-2222-4222-8222-22222222222{i}", "receipt": team} for i in (1, 2)]
         batch = {"team": team, "repository": "owner/project", "items": items}
         store = self.server.runner.store
+        clock = [0]
+        def slow_lookup(*args):
+            clock[0] = 36
+            return None
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
                         SAARANG_INTAKE_URL="https://control.example.org"), \
                 patch.object(inbox, "request", return_value=batch) as exchange, \
                 patch.object(linear, "run_preview", return_value=[]), \
-                patch.object(linear, "read_current", return_value=None), \
-                patch.object(inbox.time, "monotonic", side_effect=[0, 36]):
+                patch.object(linear, "read_current", side_effect=slow_lookup), \
+                patch.object(inbox.time, "monotonic", side_effect=lambda: clock[0]):
             with self.assertRaisesRegex(ValueError, "partially synced"):
                 inbox.sync(store, lambda: True, (store.sync_epoch, 50, False))
             self.assertEqual(exchange.call_count, 2)

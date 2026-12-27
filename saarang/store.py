@@ -73,6 +73,10 @@ CREATE TABLE IF NOT EXISTS linear_creation_scope (
 CREATE TABLE IF NOT EXISTS linear_retries (
     id TEXT PRIMARY KEY REFERENCES linear_creations(id) ON DELETE CASCADE, token TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS inbox_acknowledgements (
+    origin TEXT NOT NULL, team TEXT NOT NULL, repository TEXT NOT NULL, issue TEXT NOT NULL, receipt TEXT NOT NULL,
+    PRIMARY KEY(origin, team, repository, issue, receipt)
+);
 CREATE TABLE IF NOT EXISTS dispatches (
     request TEXT PRIMARY KEY, job INTEGER NOT NULL REFERENCES jobs(id),
     head TEXT NOT NULL, run INTEGER UNIQUE, conclusion TEXT
@@ -410,7 +414,7 @@ class Store:
             raise Conflict("Creation is unconfirmed. Check the issue in Linear.")
         return self.import_linear(ticket, repository, creation=issue_id)
 
-    def import_linear(self, ticket, repository, creation=None, sync_guard=None):
+    def import_linear(self, ticket, repository, creation=None, sync_guard=None, receipt=None):
         """Bind a provider revision and queue transition in the same transaction."""
         if ticket.team != linear.configured_team() or repository != linear.configured_repository() or not repository:
             raise Conflict("Check the Linear team and repository mapping")
@@ -431,6 +435,9 @@ class Store:
             refreshed = self.refresh_pr(prior_job["id"], refreshed)
         with self.dispatch_lock, self.transaction() as db:
             self.check_sync(db, sync_guard)
+            if receipt:
+                db.execute("INSERT OR IGNORE INTO inbox_acknowledgements VALUES (?,?,?,?,?)",
+                           (receipt[0], ticket.team, repository, ticket.id, receipt[1]))
             pending = db.execute("SELECT 1 FROM linear_creations WHERE id=? AND job IS NULL",
                                  (ticket.id,)).fetchone()
             if pending:
@@ -493,18 +500,24 @@ class Store:
 
     def linear_queue(self, team, repository):
         with self.transaction() as db:
-            rows = db.execute("""SELECT jobs.ticket FROM jobs JOIN linear_inputs
+            rows = db.execute("""SELECT jobs.ticket,jobs.revision FROM jobs JOIN linear_inputs
                                  ON jobs.id=linear_inputs.job AND jobs.revision=linear_inputs.revision
                                  WHERE linear_inputs.repository=? AND jobs.ticket LIKE ?
                                  AND jobs.state IN ('queued','planning','approved','building','design','review','blocked')""",
                               (repository, f"linear:{team}:%"))
-            return [row["ticket"].split(":", 2)[2] for row in rows]
+            return {row["ticket"].split(":", 2)[2]: row["revision"] for row in rows}
 
-    def hold_ineligible(self, team, repository, issue, sync_guard=None, worker=None):
+    def hold_ineligible(self, team, repository, issue, sync_guard=None, worker=None, receipt=None,
+                        expected_revision=None):
         """Revoke active work when an issue leaves the eligible Linear queue."""
         with self.dispatch_lock, self.transaction() as db:
             self.check_sync(db, sync_guard)
+            if receipt:
+                db.execute("INSERT OR IGNORE INTO inbox_acknowledgements VALUES (?,?,?,?,?)",
+                           (receipt[0], team, repository, issue, receipt[1]))
             row = db.execute("SELECT * FROM jobs WHERE ticket=?", (f"linear:{team}:{issue}",)).fetchone()
+            if row and expected_revision is not None and row["revision"] != expected_revision:
+                raise Conflict("The issue changed during the Linear lookup")
             if not row or row["state"] not in ("queued", "planning", "approved", "building", "design", "review", "blocked"):
                 return
             if worker and (row["claim"], row["revision"], row["state"]) != worker:
