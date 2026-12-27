@@ -63,6 +63,22 @@ mutation SaarangCreate($input: IssueCreateInput!) {
   issueCreate(input: $input) { success issue { """ + FIELDS + """ } }
 }
 """
+COMMENT_QUERY = """
+mutation SaarangVerification($input: CommentCreateInput!) {
+  commentCreate(input: $input) { success comment { id body issue { id team { id } } } }
+}
+"""
+COMMENT_LOOKUP = """
+query SaarangVerificationLookup($issue: String!, $id: ID!) {
+  issue(id: $issue) {
+    id team { id }
+    comments(first: 2, filter: {id: {eq: $id}}) {
+      nodes { id body issue { id team { id } } }
+      pageInfo { hasNextPage }
+    }
+  }
+}
+"""
 
 
 class IntakeError(RuntimeError):
@@ -137,6 +153,61 @@ def graphql(query, variables, key, timeout):
         return read_json(data)
     except (OSError, ValueError, http.client.HTTPException) as error:
         raise IntakeError("Linear request failed. Check connectivity, key and team access.") from error
+
+
+def comments_enabled():
+    return os.environ.get("SAARANG_LINEAR_COMMENTS") == "1" and bool(configured_team())
+
+
+def comment_lookup(team, issue, identifier):
+    """Run the read-only lookup under the same host lifetime guard as issue reads."""
+    reader, writer = os.pipe()
+    try:
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), "--comment-lookup"]
+        result = subprocess.run(command, input=json.dumps([issue, identifier]).encode(), pass_fds=(reader,),
+                                capture_output=True, timeout=10, check=True)
+        return read_json(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise IntakeError("Linear comment lookup failed. Check the issue before taking another action.") from error
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
+def verification_comment(ticket, identifier, body, *, reconcile, authorize=None, allow_absent=False):
+    """Check a reserved ID or request a single authorized write."""
+    if ticket.team != configured_team():
+        raise IntakeError("Check the original Linear team")
+    if reconcile:
+        result = comment_lookup(ticket.team, ticket.id, identifier)
+    else:
+        if not comments_enabled():
+            raise IntakeError("Enable Linear verification comments")
+        fields = {"id": identifier, "issueId": ticket.id, "body": body}
+        result = run_writer(ticket.team, "--comment", fields, authorize)
+    try:
+        if reconcile:
+            issue = result["data"]["issue"]
+            comments = issue["comments"]
+            if ("errors" in result or issue["id"] != ticket.id or issue["team"]["id"] != ticket.team
+                    or comments["pageInfo"]["hasNextPage"] is not False or not isinstance(comments["nodes"], list)):
+                raise IntakeError("Comment unconfirmed. Check the issue in Linear.")
+            if not comments["nodes"] and allow_absent:
+                return False
+            if len(comments["nodes"]) != 1:
+                raise IntakeError("Comment unconfirmed. Check the issue in Linear.")
+            comment = comments["nodes"][0]
+        else:
+            created = result["data"]["commentCreate"]
+            if created["success"] is not True:
+                raise IntakeError("Comment creation unconfirmed")
+            comment = created["comment"]
+        if ("errors" in result or comment["id"] != identifier or comment["body"] != body
+                or comment["issue"]["id"] != ticket.id or comment["issue"]["team"]["id"] != ticket.team):
+            raise IntakeError("The Linear comment does not match the approved summary")
+        return True
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise IntakeError("Comment unconfirmed. Check the issue in Linear.") from error
 
 
 def parse_ticket(node, team):
@@ -360,14 +431,22 @@ def create_issue(team, authorize):
 
 
 def write_issue(team, issue_id, title, description, authorize):
-    """Use the same isolated process and host lifetime pipe as issue reads."""
+    payload = run_writer(team, "--create", [issue_id, title, description], authorize)
+    try:
+        return Ticket(**payload["ticket"]) if payload is not None else None
+    except (KeyError, TypeError) as error:
+        raise IntakeError("Creation unconfirmed. Check the issue before retrying.") from error
+
+
+def run_writer(team, operation, fields, authorize):
+    """The child waits for a durable grant after credential and provider preflight."""
     granting = granted = False
     try:
         reader, writer = os.pipe()
     except OSError as error:
         raise PreflightError("Unable to start the Linear writer") from error
     try:
-        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), "--create"]
+        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), operation]
         try:
             process = subprocess.Popen(command, pass_fds=(reader,), stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -377,7 +456,7 @@ def write_issue(team, issue_id, title, description, authorize):
             try:
                 # The child can only mutate after mapping validation and a durable grant.
                 if not select.select([process.stdout], [], [], 12)[0]:
-                    raise PreflightError("Linear preflight timed out before creating the issue")
+                    raise PreflightError("Linear writer preflight timed out")
                 marker = os.read(process.stdout.fileno(), 1)
                 if marker != b"!":
                     output, _ = process.communicate(timeout=2)
@@ -391,24 +470,28 @@ def write_issue(team, issue_id, title, description, authorize):
                     raise PreflightError("The Linear writer authorization expired")
                 granted = True
                 output, _ = process.communicate(
-                    json.dumps([issue_id, title, description], ensure_ascii=False).encode(), timeout=10)
+                    json.dumps(fields, ensure_ascii=False).encode(), timeout=10)
             finally:
                 if process.poll() is None:
                     process.kill()
         if process.returncode:
-            raise IntakeError("Creation unconfirmed. Check the issue before retrying.")
+            raise IntakeError("Linear write unconfirmed. Check the issue before retrying.")
         payload = read_json(output)
         if "preflight" in payload:
             raise PreflightError(payload["preflight"])
         if "error" in payload:
             raise IntakeError(payload["error"])
-        return Ticket(**payload["ticket"])
+        if operation == "--comment":
+            if not isinstance(payload, dict) or set(payload) != {"result"}:
+                raise IntakeError("Linear comment delivery unconfirmed")
+            return payload["result"]
+        return payload
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
         if not granting:
-            raise PreflightError("Linear preflight failed before creating the issue") from error
+            raise PreflightError("Linear writer preflight failed") from error
         if not granted:
             raise
-        raise IntakeError("Creation unconfirmed. Check the issue before retrying.") from error
+        raise IntakeError("Linear write unconfirmed. Check the issue before retrying.") from error
     finally:
         os.close(reader)
         os.close(writer)
@@ -453,7 +536,16 @@ def request_permission():
 if __name__ == "__main__":
     threading.Thread(target=watch_host, args=(int(sys.argv[2]),), daemon=True).start()
     try:
-        if sys.argv[3:] == ["--create"]:
+        if sys.argv[3:] == ["--comment"]:
+            if not comments_enabled() or sys.argv[1] != configured_team():
+                raise PreflightError("Enable Linear verification comments for the original team")
+            key = api_key(writer=True)
+            fields = request_permission()
+            print(json.dumps({"result": graphql(COMMENT_QUERY, {"input": fields}, key, 8)}))
+        elif sys.argv[3:] == ["--comment-lookup"]:
+            issue, identifier = read_json(sys.stdin.buffer.read())
+            print(json.dumps(graphql(COMMENT_LOOKUP, {"issue": issue, "id": identifier}, api_key(), 8)))
+        elif sys.argv[3:] == ["--create"]:
             print(json.dumps({"ticket": vars(create_issue(sys.argv[1], request_permission))}))
         elif len(sys.argv) == 5 and sys.argv[4] == "--absence":
             print(json.dumps({"absent": check_absence(sys.argv[1], sys.argv[3])}))

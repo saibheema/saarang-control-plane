@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS deliveries (
 CREATE TABLE IF NOT EXISTS publications (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), digest TEXT NOT NULL, pr TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS linear_comments (
+    job INTEGER NOT NULL REFERENCES jobs(id), revision INTEGER NOT NULL,
+    id TEXT NOT NULL UNIQUE, body TEXT NOT NULL, binding TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','confirmed','absent')),
+    PRIMARY KEY(job, revision)
+);
 CREATE TABLE IF NOT EXISTS draft_intents (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), revision INTEGER NOT NULL,
     digest TEXT NOT NULL, branch TEXT NOT NULL, head TEXT, pr_sent INTEGER NOT NULL DEFAULT 0,
@@ -555,6 +561,8 @@ class Store:
                 if previous == ticket:
                     link_creation(current["id"])
                     return current["id"]
+                if db.execute("SELECT 1 FROM linear_comments WHERE job=? AND status='pending'", (current["id"],)).fetchone():
+                    raise Conflict("Check the pending Linear comment before importing another revision")
                 timestamp = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if timestamp(ticket.updated_at) <= timestamp(previous.updated_at):
                     raise Conflict("Stale or conflicting Linear issue. Refresh the preview.")
@@ -1107,6 +1115,128 @@ class Store:
         receipt = db.execute("SELECT detail FROM events WHERE job=? AND kind='draft' "
                              "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
         return event_fields(receipt["detail"]) if receipt else {}
+
+    def verification_summary(self, db, row, source):
+        """Only fixed labels, verified identifiers and counts enter the tracker."""
+        receipt = self.publication_receipt(db, row)
+        plan, evidence = json.loads(row["plan"]), json.loads(row["evidence"])
+        if (receipt.get("pr_status") != "draft" or receipt.get("base_changed") is not False
+                or receipt.get("digest") != digest([plan, evidence]) or receipt.get("pr") != row["pr"]
+                or not re.fullmatch(r"[a-f0-9]{40}", receipt.get("head", ""))
+                or not re.fullmatch(r"https://github.com/" + re.escape(source["repository"]) + r"/pull/[1-9][0-9]*",
+                                    row["pr"] or "")):
+            raise Conflict("Refresh the verified draft before sharing the summary")
+        publish.validate(plan, evidence, source["repository"])
+        before = evidence["before"]["checks"]
+        after = evidence["after"]["checks"]
+        return (f"**Saarang verification**\n\nDraft PR {row['pr']}\n\n"
+                f"Base `{plan['commit']}` · Head `{receipt['head']}`\n\n"
+                f"Baseline passed {sum(before.values())} of {len(before)} checks. "
+                f"Candidate passed {sum(after.values())} of {len(after)} checks. "
+                "Independent review passed.")
+
+    def comment_approval(self, row, generation, source, body, identifier=None):
+        return digest(["post verification", approval(row, generation), source["ticket"].fingerprint(),
+                       source["repository"], row["pr"], body, identifier])
+
+    def linear_comment(self, job_id, expected, reconcile=False, acknowledge=False):
+        with self.transaction() as db:
+            machine = self._machine(db)
+            row = find(db, job_id)
+            source = self.linear_input(db, row)
+            if (not source or row["state"] != "draft"
+                    or source["repository"] != linear.configured_repository()
+                    or source["ticket"].team != linear.configured_team()):
+                raise Conflict("Refresh the original Linear issue and draft")
+            ticket = source["ticket"]
+            key = (job_id, row["revision"])
+            if reconcile and approval(row, machine["generation"]) != expected:
+                raise Conflict("Refresh the pending comment")
+            record = db.execute("SELECT * FROM linear_comments WHERE job=? AND revision=?", key).fetchone()
+            if record:
+                if record["status"] == "confirmed":
+                    return
+                if reconcile and record["status"] != "pending":
+                    raise Conflict("Only pending comments can be checked")
+                if not reconcile and record["status"] != "absent":
+                    raise Conflict("Check the pending comment before taking another action")
+                identifier, body = record["id"], record["body"]
+                if record["binding"] != digest([ticket.fingerprint(), source["repository"], identifier, body]):
+                    raise Conflict("The reserved comment changed")
+            elif reconcile:
+                raise Conflict("No pending Linear comment")
+            if not reconcile:
+                if not linear.comments_enabled() or machine["mode"] != "on":
+                    raise Conflict("Enable verification comments and turn On before posting")
+                body = self.verification_summary(db, row, source)
+                if record and record["body"] != body:
+                    raise Conflict("The summary differs from the original reserved comment")
+                if expected != self.comment_approval(row, machine["generation"], source, body,
+                                                      record["id"] if record else None):
+                    raise Conflict("The verification summary changed. Review it again.")
+                expected = approval(row, machine["generation"])
+                identifier = record["id"] if record else str(uuid.uuid4())
+        confirmed = True
+        if reconcile:
+            confirmed = linear.verification_comment(ticket, identifier, body, reconcile=True, allow_absent=acknowledge)
+        else:
+            expected = self.refresh_pr(job_id, expected)
+            if linear.read_current(ticket.id) != ticket:
+                raise Conflict("The Linear issue changed before posting")
+            if record and linear.verification_comment(ticket, identifier, body, reconcile=True, allow_absent=True):
+                raise Conflict("The original comment exists. Check it before proceeding.")
+            with self.transaction() as db:
+                if self.verification_summary(db, find(db, job_id), source) != body:
+                    raise Conflict("Review the refreshed draft before posting")
+
+            def authorize():
+                with self.transaction() as db:
+                    machine = self._machine(db)
+                    row = find(db, job_id)
+                    if (self.stop_requested.is_set() or machine["mode"] != "on"
+                            or approval(row, machine["generation"]) != expected
+                            or source != self.linear_input(db, row)
+                            or body != self.verification_summary(db, row, source)):
+                        raise Conflict("The approved summary changed or posting stopped")
+                    binding = digest([ticket.fingerprint(), source["repository"], identifier, body])
+                    if record:
+                        reserved = db.execute("UPDATE linear_comments SET status='pending' WHERE job=? AND revision=? "
+                                              "AND id=? AND status='absent'", (*key, identifier))
+                    else:
+                        reserved = db.execute("INSERT OR IGNORE INTO linear_comments VALUES (?,?,?,?,?,'pending')",
+                                              (*key, identifier, body, binding))
+                    if not reserved.rowcount:
+                        raise Conflict("A comment is already reserved")
+                    db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, job_id))
+                    event(db, job_id, "Linear comment reserved", {"id": identifier, "revision": key[1]})
+                if self.stop_requested.is_set():
+                    raise linear.PreflightError("Posting stopped before dispatch")
+
+            with self.dispatch_lock:
+                if self.stop_requested.is_set():
+                    raise Conflict("Posting stopped before dispatch")
+                try:
+                    linear.verification_comment(ticket, identifier, body, reconcile=False, authorize=authorize)
+                except linear.PreflightError:
+                    # The child received no payload. Only this unsent ID may be released.
+                    with self.transaction() as db:
+                        if record:
+                            cancelled = db.execute("UPDATE linear_comments SET status='absent' WHERE job=? AND revision=? "
+                                                   "AND id=? AND status='pending'", (*key, identifier))
+                        else:
+                            cancelled = db.execute("DELETE FROM linear_comments WHERE job=? AND revision=? "
+                                                   "AND id=? AND status='pending'", (*key, identifier))
+                        if cancelled.rowcount:
+                            event(db, job_id, "Linear comment cancelled", {"id": identifier})
+                    raise
+        with self.transaction() as db:
+            status = "confirmed" if confirmed else "absent"
+            if reconcile and approval(find(db, job_id), self._machine(db)["generation"]) != expected:
+                raise Conflict("The pending comment changed during lookup. Refresh before checking again.")
+            if db.execute("UPDATE linear_comments SET status=? WHERE job=? AND revision=? "
+                          "AND id=? AND status<>'confirmed'", (status, *key, identifier)).rowcount:
+                db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, job_id))
+                event(db, job_id, "Linear comment " + status, {"id": identifier, "revision": key[1]})
 
     def refresh_pr(self, job_id, expected):
         """Recheck a linked PR without authorizing repository writes or reopening a job."""
@@ -1669,6 +1799,21 @@ class Store:
                     job["linear"] = vars(imported["ticket"])
                 if row["state"] == "draft" and imported:
                     receipt = self.publication_receipt(db, row)
+                    comment = db.execute("SELECT id,body,status FROM linear_comments WHERE job=? AND revision=?",
+                                         (row["id"], row["revision"])).fetchone()
+                    if comment:
+                        job["comment"] = {**dict(comment), "confirmed": comment["status"] == "confirmed"}
+                    if (not comment or comment["status"] == "absent") and receipt.get("pr_status") == "draft" and receipt.get("base_changed") is False:
+                        try:
+                            body = self.verification_summary(db, row, imported)
+                            if comment and comment["body"] != body:
+                                raise Conflict("The summary has changed")
+                            job.setdefault("comment", {"body": body})
+                            if machine["mode"] == "on":
+                                job["comment"]["approval"] = self.comment_approval(
+                                    row, machine["generation"], imported, body, comment["id"] if comment else None)
+                        except (Conflict, publish.PublicationError, TypeError, ValueError, KeyError):
+                            job["publication_error"] = "Check the draft and verification evidence before posting."
                     job["pr_status"] = receipt.get("pr_status", "draft")
                     if receipt.get("error"):
                         job["publication_error"] = receipt["error"]

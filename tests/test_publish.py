@@ -211,6 +211,192 @@ class Draft(unittest.TestCase):
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
 
+    def test_linear_comment_requires_explicit_approval(self):
+        job = self.run_draft()
+        summary = job["comment"]["body"]
+        self.assertIn(job["pr"], summary)
+        self.assertIn(self.base, summary)
+        self.assertIn(self.head, summary)
+        self.assertIn("Candidate passed 1 of 1 checks", summary)
+        self.assertNotIn(self.ticket.description, summary)
+        self.assertNotIn(self.plan["test_command"], summary)
+        with patch.object(linear, "verification_comment") as comment:
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"):
+                with self.assertRaises(Conflict):
+                    self.store.linear_comment(self.job, "stale")
+                self.store.power("off")
+                self.assertNotIn("approval", self.store.snapshot()["jobs"][0]["comment"])
+                with self.assertRaises(Conflict):
+                    self.store.linear_comment(self.job, job["comment"]["approval"])
+            comment.assert_not_called()
+
+    def test_comment_preflight_does_not_reserve_when_writer_is_missing_or_stopped(self):
+        job = self.run_draft()
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer") as send:
+            with patch.object(linear, "run_writer", side_effect=linear.PreflightError("Missing writer key")):
+                with self.assertRaises(linear.IntakeError):
+                    self.store.linear_comment(self.job, job["comment"]["approval"])
+            self.assertNotIn("id", self.store.snapshot()["jobs"][0]["comment"])
+            job = self.store.snapshot()["jobs"][0]
+            with patch.object(linear, "read_current", side_effect=lambda issue: self.store.power("off") or self.ticket):
+                with self.assertRaises(Conflict):
+                    self.store.linear_comment(self.job, job["comment"]["approval"])
+            self.assertEqual(self.store.snapshot()["mode"], "off")
+            send.assert_not_called()
+            self.assertNotIn("id", self.store.snapshot()["jobs"][0]["comment"])
+
+    def test_comment_binds_displayed_head_and_rechecks_draft(self):
+        job = self.run_draft()
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer") as send:
+            with self.store.transaction() as db:
+                receipt = self.store.publication_receipt(db, db.execute("SELECT * FROM jobs WHERE id=?", (self.job,)).fetchone())
+                db.execute("UPDATE events SET detail=? WHERE job=? AND kind='draft'",
+                           (json.dumps({**receipt, "head": "9"*40}), self.job))
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            with self.store.transaction() as db:
+                db.execute("UPDATE events SET detail=? WHERE job=? AND kind='draft'", (json.dumps(receipt), self.job))
+            self.pull["draft"] = False
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            send.assert_not_called()
+
+    def test_comment_grant_is_fenced_by_off_and_unsent_reservation_released(self):
+        job = self.run_draft()
+        def before_grant(team, operation, fields, authorize):
+            self.store.power("off")
+            authorize()
+            self.fail("Comment authorization survived Off")
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer", side_effect=before_grant):
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+        self.assertNotIn("id", self.store.snapshot()["jobs"][0]["comment"])
+        self.store.power("on")
+        job = self.store.snapshot()["jobs"][0]
+        def unsent(team, operation, fields, authorize):
+            authorize()
+            raise linear.PreflightError("Writer terminated before receiving the grant")
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer", side_effect=unsent):
+            with self.assertRaises(linear.PreflightError):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+        self.assertNotIn("id", self.store.snapshot()["jobs"][0]["comment"])
+
+    def test_lost_linear_comment_response_recovers_by_id_without_another_write(self):
+        job = self.run_draft()
+        sent = []
+
+        issue = {"id": self.ticket.id, "team": {"id": self.ticket.team}}
+
+        def write(team, operation, fields, authorize):
+            self.assertEqual(operation, "--comment")
+            self.assertEqual(fields["issueId"], self.ticket.id)
+            authorize()
+            sent.append({"id": fields["id"], "body": fields["body"], "issue": issue})
+            raise linear.IntakeError("Lost response")
+
+        def lookup(team, issue_id, identifier):
+            self.assertEqual((issue_id, identifier), (self.ticket.id, sent[0]["id"]))
+            return {"data": {"issue": {**issue, "comments": {"nodes": sent, "pageInfo": {"hasNextPage": False}}}}}
+
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer", side_effect=write), \
+                patch.object(linear, "comment_lookup", side_effect=lookup):
+            with self.assertRaises(linear.IntakeError):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            self.store.power("off")
+            self.store = Store(self.path)
+            job = self.store.snapshot()["jobs"][0]
+            self.assertEqual(job["comment"]["id"], sent[0]["id"])
+            self.assertFalse(job["comment"]["confirmed"])
+            revised = replace(self.ticket, updated_at="2026-12-02T12:00:00Z")
+            with self.assertRaisesRegex(Conflict, "pending Linear comment"):
+                self.store.import_linear(revised, self.repository)
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, job["approval"])
+            self.store.linear_comment(self.job, job["approval"], reconcile=True)
+            self.assertTrue(self.store.snapshot()["jobs"][0]["comment"]["confirmed"])
+            self.store.linear_comment(self.job, job["approval"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.writes), 4)
+
+    def test_absent_comment_requires_reapproval_and_reuses_id(self):
+        job = self.run_draft()
+        sent = []
+        issue = {"id": self.ticket.id, "team": {"id": self.ticket.team}}
+        def write(team, operation, fields, authorize):
+            authorize()
+            sent.append(fields["id"])
+            if len(sent) == 1:
+                raise linear.IntakeError("Lost response")
+            return {"data": {"commentCreate": {"success": True, "comment": {
+                "id": fields["id"], "body": fields["body"], "issue": issue}}}}
+        lookup = {"data": {"issue": {**issue, "comments": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer", side_effect=write), \
+                patch.object(linear, "comment_lookup", return_value=lookup):
+            with self.assertRaises(linear.IntakeError):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            self.store.power("off")
+            self.store = Store(self.path)
+            pending = self.store.snapshot()["jobs"][0]
+            with self.assertRaises(linear.IntakeError):
+                self.store.linear_comment(self.job, pending["approval"], reconcile=True)
+            self.store.linear_comment(self.job, pending["approval"], reconcile=True, acknowledge=True)
+            self.assertEqual(self.store.snapshot()["jobs"][0]["comment"]["status"], "absent")
+            self.assertEqual(len(sent), 1)
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, self.store.snapshot()["jobs"][0]["approval"],
+                                          reconcile=True, acknowledge=True)
+            self.store.power("on")
+            with self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            retry = self.store.snapshot()["jobs"][0]["comment"]
+            self.store.linear_comment(self.job, retry["approval"])
+        self.assertEqual(sent, [retry["id"], retry["id"]])
+        self.assertTrue(self.store.snapshot()["jobs"][0]["comment"]["confirmed"])
+
+    def test_comment_rejects_mismatched_provider_receipt(self):
+        job = self.run_draft()
+        def response(team, operation, fields, authorize):
+            authorize()
+            return {"data": {"commentCreate": {"success": True, "comment": {
+                "id": fields["id"], "body": fields["body"], "issue": {"id": "other", "team": {"id": self.ticket.team}}
+            }}}}
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer", side_effect=response):
+            with self.assertRaises(linear.IntakeError):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+        self.assertFalse(self.store.snapshot()["jobs"][0]["comment"]["confirmed"])
+
+    def test_stale_absence_lookup_cannot_release_a_new_attempt(self):
+        job = self.run_draft()
+        def lose_response(team, operation, fields, authorize):
+            authorize()
+            raise linear.IntakeError("Lost response")
+        issue = {"id": self.ticket.id, "team": {"id": self.ticket.team}}
+        empty = {"data": {"issue": {**issue, "comments": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}
+        with patch.dict("os.environ", SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(linear, "run_writer", side_effect=lose_response):
+            with self.assertRaises(linear.IntakeError):
+                self.store.linear_comment(self.job, job["comment"]["approval"])
+            pending = self.store.snapshot()["jobs"][0]
+            def delayed_lookup(*args):
+                with patch.object(linear, "comment_lookup", return_value=empty):
+                    self.store.linear_comment(self.job, pending["approval"], reconcile=True, acknowledge=True)
+                    retry = self.store.snapshot()["jobs"][0]["comment"]["approval"]
+                    with self.assertRaises(linear.IntakeError):
+                        self.store.linear_comment(self.job, retry)
+                return empty
+            with patch.object(linear, "comment_lookup", side_effect=delayed_lookup), self.assertRaises(Conflict):
+                self.store.linear_comment(self.job, pending["approval"], reconcile=True, acknowledge=True)
+            self.assertEqual(self.store.snapshot()["jobs"][0]["comment"]["status"], "pending")
+
     def test_corrupt_publication_event_cannot_hide_other_jobs(self):
         self.run_draft()
         other = self.store.file("Unrelated task")

@@ -319,6 +319,26 @@ function detail() {
       act("Replan", "replan");
     }
     if (job.publication_error) plan.append(element("p", job.publication_error));
+    if (job.comment) {
+      const summary = element("details");
+      summary.dataset.summary = String(job.id);
+      summary.open = prior?.dataset.summary === String(job.id) || Boolean(job.comment.id && !job.comment.confirmed);
+      summary.append(element("summary", "Linear verification summary"), element("pre", job.comment.body));
+      if (job.comment.confirmed) {
+        summary.append(element("p", "Posted to " + job.linear.identifier, "good"));
+      } else if (job.comment.id && job.comment.status !== "absent") {
+        summary.append(element("p", "Awaiting confirmation · " + job.comment.id),
+          button("Check comment", () => request("/linear/comment/check", {id: job.id, approval: job.approval})));
+        summary.append(element("p", "Verify the comment is absent in Linear before allowing a retry."),
+          button("Confirm comment absent", () => request("/linear/comment/absent", {id: job.id, approval: job.approval})));
+      } else if (data.linear_comments && data.publishing_enabled) {
+        const post = button((job.comment.id ? "Retry post to " : "Post to ") + job.linear.identifier, () =>
+          request("/linear/comment", {id: job.id, approval: job.comment.approval}));
+        post.disabled = data.mode !== "on" || stopping || !job.comment.approval;
+        summary.append(post);
+      }
+      plan.append(summary);
+    }
   }
   if (job.story) {
     plan.append(element("p", job.repository, "muted"));
@@ -783,7 +803,7 @@ async function send(route, payload, epoch) {
   try {
     const response = await fetch(route, {
       method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(payload?.mode === "off" ? 60000 : 15000)
+      signal: AbortSignal.timeout(payload?.mode === "off" || route === "/linear/comment" ? 60000 : 15000)
     });
     if (epoch !== stopEpoch) return;
     if (authRejected(response)) return;

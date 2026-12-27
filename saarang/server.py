@@ -386,6 +386,7 @@ class Runner:
         data["linear_configured"] = bool(linear.configured_team())
         data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
         data["linear_writer"] = bool(linear.writer_mapping())
+        data["linear_comments"] = linear.comments_enabled()
         data["repository"] = linear.configured_repository()
         data["publishing_enabled"] = publish.enabled()
         data["runner"] = self.thread.is_alive()
@@ -506,6 +507,19 @@ class Handler(BaseHTTPRequestHandler):
                 tickets = linear.preview(team)
                 return self.reply({"tickets": [{**vars(ticket), "fingerprint": ticket.fingerprint()}
                                                for ticket in tickets]})
+            if self.path in ("/linear/comment", "/linear/comment/check", "/linear/comment/absent"):
+                runner = self.server.runner
+                if not runner.linear_lock.acquire(blocking=False):
+                    raise Conflict("Wait for the current Linear request to finish")
+                try:
+                    if runner.closed.is_set() or runner.restart_required:
+                        raise Conflict("Reopen Saarang before checking the comment")
+                    runner.store.linear_comment(payload["id"], payload["approval"],
+                                                reconcile=self.path != "/linear/comment",
+                                                acknowledge=self.path == "/linear/comment/absent")
+                finally:
+                    runner.linear_lock.release()
+                return self.reply(runner.snapshot())
             if self.path == "/repository/check":
                 runner = self.server.runner
                 return self.reply(workspace.check_repository(payload["repository"], lambda: not runner.closed.is_set()))

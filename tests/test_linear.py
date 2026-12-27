@@ -122,6 +122,30 @@ print(json.dumps({"preflight": "Expired"}))
             with self.assertRaisesRegex(linear.PreflightError, "Expired"):
                 linear.write_issue("team", "id", "title", "😀" * 3000, lambda: None)
 
+    def test_comment_writer_requires_an_authorized_grant(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        identifier = "22222222-2222-4222-8222-222222222222"
+        ticket = linear.parse_ticket(issue(team={"id": team}), team)
+        comment = {"id": identifier, "body": "Verified", "issue": {"id": ticket.id, "team": {"id": team}}}
+        payload = {"data": {"commentCreate": {"success": True, "comment": comment}}, "preflight": "provider data"}
+        source = """import io, json, runpy, sys
+from unittest.mock import patch
+sys.argv = sys.argv[1:]
+with patch("subprocess.check_output", return_value="test-key"), patch("urllib.request.build_opener") as opener:
+    opener.return_value.open.return_value = io.BytesIO(json.dumps(RESPONSE).encode())
+    runpy.run_path(sys.argv[0], run_name="__main__")
+""".replace("RESPONSE", repr(payload))
+        launch = subprocess.Popen
+        def worker(args, **kwargs):
+            return launch([sys.executable, "-c", source, *args[2:]], **kwargs)
+        with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_LINEAR_COMMENTS="1"), \
+                patch.object(subprocess, "Popen", side_effect=worker):
+            with self.assertRaisesRegex(ValueError, "revoked"):
+                def revoke():
+                    raise ValueError("revoked")
+                linear.verification_comment(ticket, identifier, "Verified", reconcile=False, authorize=revoke)
+            linear.verification_comment(ticket, identifier, "Verified", reconcile=False, authorize=lambda: None)
+
     def test_absence_requires_complete_exact_lookup_including_archived_issues(self):
         with patch.object(linear, "graphql", return_value=page([])) as call:
             self.assertTrue(linear.check_absence("team", "alpha"))

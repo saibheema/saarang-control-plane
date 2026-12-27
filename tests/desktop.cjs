@@ -45,6 +45,16 @@ async function testReconnect(browser, url) {
       if (path === "/story/patch") {
         return Response.json({patch: "--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-a\n+b\n"});
       }
+      if (path === "/linear/comment" || path === "/linear/comment/check") {
+        window.writes.push(path);
+        const comment = window.review.jobs[0].comment;
+        if (path === "/linear/comment") {
+          comment.id = "reserved-id";
+          return Response.json({error: "Lost response"}, {status: 502});
+        }
+        comment.confirmed = true;
+        return Response.json({...window.review, factory: true});
+      }
       window.writes.push(path);
       return Response.json({}, {status: 400});
     };
@@ -122,6 +132,22 @@ async function testReconnect(browser, url) {
   await click("Download patch");
   await page.waitForFunction(() => window.saved);
   assert.equal(await page.evaluate(() => window.saved.patch), "--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-a\n+b\n");
+  await page.evaluate(() => {
+    const job = window.review.jobs[0];
+    job.story = false;
+    job.state = "draft";
+    job.linear = {identifier: "TEST-1", url: "https://linear.app/test/issue/TEST-1"};
+    job.comment = {body: "Candidate passed 1 of 1 checks.", approval: "preview"};
+    Object.assign(window.review, {mode: "on", publishing_enabled: true, linear_comments: true});
+  });
+  await page.getByText("Linear verification summary").click();
+  await page.getByText("Candidate passed 1 of 1 checks.").waitFor();
+  await click("Post to TEST-1");
+  await page.getByText("Awaiting confirmation · reserved-id").waitFor();
+  assert.equal(await page.getByRole("button", {name: "Post to TEST-1"}).count(), 0);
+  await click("Check comment");
+  await page.getByText("Posted to TEST-1").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.writes), ["/linear/comment", "/linear/comment/check"]);
   assert.deepEqual(errors, []);
   await page.close();
 }
