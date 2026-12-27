@@ -12,6 +12,7 @@ let tab = "Timeline";
 let layout = "Board";
 let pending = Promise.resolve();
 let polling = false;
+const refreshingPR = new Set();
 let lastFullSnapshot = 0;
 let stopEpoch = 0;
 let stopping = false;
@@ -30,7 +31,8 @@ const lanes = {
   "Needs you": ["design", "review", "blocked", "failed", "interrupted", "held", "publication_pending"],
   Delivered: ["draft", "complete"], Rejected: ["rejected"]
 };
-const inbox = job => lanes["Needs you"].includes(job.state);
+const needsCI = job => ["failed", "missing", "unconfirmed"].includes(job.ci?.status);
+const inbox = job => lanes["Needs you"].includes(job.state) || needsCI(job);
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -65,6 +67,7 @@ function openJob(id) {
 
 function eventLabel(event, interrupted = false) {
   const detail = event.detail;
+  if (event.kind.startsWith("CI ") && typeof detail?.head === "string") return event.kind + " · " + detail.head.slice(0, 12);
   if (event.kind === "model call" && detail?.role) {
     const role = detail.role[0].toUpperCase() + detail.role.slice(1);
     const stage = detail.phase === "planning" ? "Plan" : "Candidate";
@@ -85,7 +88,9 @@ function card(job) {
   const node = button("", () => openJob(job.id), "card");
   node.append(element("small", job.linear?.identifier || "Job " + job.id),
               element("strong", job.task),
-              group("row", element("span", recent ? eventLabel(recent) : job.pr_status ? job.pr_status + " PR" : states[job.state]),
+              group("row", element("span", recent ? eventLabel(recent) : refreshingPR.has(job.id) ? "Checking CI…" :
+                    job.ci ? "CI " + job.ci.status :
+                    job.pr_status ? job.pr_status + " PR" : states[job.state]),
                     element("small", "Rev " + job.revision, "push")));
   return node;
 }
@@ -198,7 +203,7 @@ function jobs() {
   const body = group(board ? "board" : "list");
   if (board) {
     for (const [label, stages] of Object.entries(lanes)) {
-      const items = list.filter(job => stages.includes(job.state));
+      const items = list.filter(job => stages.includes(needsCI(job) ? "failed" : job.state));
       body.append(group("column", element("h2", label + " " + items.length), ...items.map(card)));
     }
   } else if (list.length) {
@@ -246,6 +251,7 @@ function detail() {
       control.disabled = true;
       control.title = "Turn on the runner to create the draft";
     }
+    if (action === "refresh_ci" || action === "refresh_pr") control.disabled = refreshingPR.has(job.id);
     actions.append(control);
   };
   if ((job.state === "design" && (!job.story || job.plan?.image)) ||
@@ -290,6 +296,8 @@ function detail() {
     act("Reconcile PR", "reconcile");
   }
   if (job.pr && job.linear && data.publishing_enabled) act("Refresh PR", "refresh_pr");
+  if (job.pr && job.linear && job.ci_available && data.publishing_enabled && data.ci_enabled &&
+      ["open", "draft"].includes(job.pr_status) && !job.base_changed) act("Check GitHub CI", "refresh_ci");
   if (job.state === "publication_pending" && job.can_continue && data.mode === "on") {
     act("Continue draft", "continue_draft");
   }
@@ -388,6 +396,25 @@ function detail() {
   }
   if (job.evidence?.error) plan.append(element("p", job.evidence.error));
   if (job.pr) plan.append(element("p", job.pr, "good"));
+  if (job.pr && data.ci_error) plan.append(element("p", data.ci_error));
+  if (job.pr && job.linear && data.ci_enabled && !job.ci_available) {
+    plan.append(element("p", "GitHub CI requires the original publishing App ID."));
+  }
+  if (job.ci || refreshingPR.has(job.id)) {
+    plan.append(element("p", "GitHub CI · " + (refreshingPR.has(job.id) ? "Checking…" : job.ci.status)));
+    if (!refreshingPR.has(job.id) && job.ci.checked_at) {
+      plan.append(element("small", job.ci.head + " · " + new Date(job.ci.checked_at * 1000).toLocaleString()));
+      for (const item of job.ci.results) {
+        const source = item.app ? "App " + item.app : "Status";
+        plan.append(element("p", source + " · " + item.name + " · " + item.result));
+      }
+      const additional = job.ci.additional;
+      if (additional && Object.values(additional).some(Boolean)) {
+        plan.append(element("p", "Other checks · " + additional.passed + " passed · " +
+                            additional.pending + " pending · " + additional.failed + " failed"));
+      }
+    }
+  }
   if (job.pr_status === "closed") plan.append(element("p", "Import a newer issue revision to start a follow-up."));
   if (job.base_changed) plan.append(element("p", "The base branch moved. Review the draft against the current base before merging."));
   if (job.executor === "cloud") {
@@ -810,17 +837,28 @@ function request(route, payload, refresh = false) {
     if (stopping) return;
     stopEpoch++;
     polling = false;
+    refreshingPR.clear();
     stopping = true;
     render();
     return send(route, payload, stopEpoch);
   }
   if (stopping) return;
   const epoch = stopEpoch;
+  const prRefresh = payload?.action === "refresh_ci" || payload?.action === "refresh_pr";
+  if (prRefresh) {
+    if (refreshingPR.has(payload.id)) return;
+    refreshingPR.add(payload.id);
+    render();
+  }
   if (!payload && polling && !refresh) return;
   if (payload?.mode && payload.mode !== "off") payload.generation = data.generation;
   if (!payload && !refresh) polling = true;
   pending = pending.then(() => epoch === stopEpoch && !stopping ? send(route, payload, epoch) : null).finally(() => {
     if (epoch === stopEpoch && !payload && !refresh) polling = false;
+    if (epoch === stopEpoch && prRefresh) {
+      refreshingPR.delete(payload.id);
+      render();
+    }
   });
   return pending;
 }
@@ -834,6 +872,7 @@ function authRejected(response) {
   lastFullSnapshot = 0;
   pending = Promise.resolve();
   polling = false;
+  refreshingPR.clear();
   page = "Home";
   selected = null;
   tab = "Timeline";
@@ -856,6 +895,11 @@ function authRejected(response) {
 }
 
 async function send(route, payload, epoch) {
+  const prRefresh = payload?.action === "refresh_ci" || payload?.action === "refresh_pr";
+  if (prRefresh) {
+    const job = data.jobs.find(item => item.id === payload.id);
+    if (job?.ci) job.ci = {status: "unconfirmed"};
+  }
   const headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"};
   if (route === "/snapshot" && loaded && connected && data.event_cursor &&
       performance.now() - lastFullSnapshot < 30000) {
@@ -864,7 +908,8 @@ async function send(route, payload, epoch) {
   try {
     const response = await fetch(route, {
       method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(payload?.mode === "off" || route === "/linear/comment" ? 60000 : 15000)
+      signal: AbortSignal.timeout(prRefresh ? 100000 :
+                                  payload?.mode === "off" || route === "/linear/comment" ? 60000 : 15000)
     });
     if (epoch !== stopEpoch) return;
     if (authRejected(response)) return;
@@ -912,6 +957,7 @@ async function send(route, payload, epoch) {
     error.hidden = false;
     if (!payload || payload.mode) connected = false;
     render();
+    if (prRefresh) await send("/snapshot", undefined, epoch);
   }
 }
 

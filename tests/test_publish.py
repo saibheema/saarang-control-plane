@@ -211,6 +211,152 @@ class Draft(unittest.TestCase):
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
 
+    def test_ci_verifies_exact_head_and_required_sources_without_writes(self):
+        job = self.run_draft()
+        self.store.power("off")
+        run = {"head_sha": self.head, "id": 41, "name": "build", "app": {"id": 7},
+               "status": "completed", "conclusion": "success", "output": {"text": "private output"}}
+        checks = {"total_count": 1, "check_runs": [run]}
+        status = {"id": 42, "context": "deploy", "state": "success", "description": "private description"}
+        statuses = {"sha": self.head, "total_count": 1, "statuses": [status], "state": "success"}
+        policy = '{"checks":{"build":7},"statuses":["deploy"]}'
+
+        def provider(token, path, body=None):
+            if path.endswith("/access_tokens") and "checks" in body["permissions"]:
+                self.assertEqual(body["permissions"], {"checks": "read", "statuses": "read",
+                                                        "contents": "read", "pull_requests": "read"})
+            if path == f"repos/{self.repository}/commits/{self.head}/check-runs?filter=latest&per_page=100":
+                return checks
+            if path == f"repos/{self.repository}/commits/{self.head}/status?per_page=100":
+                return statuses
+            return self.provider(token, path, body)
+
+        def refresh():
+            approval = self.store.snapshot()["jobs"][0]["approval"]
+            self.store.act(self.job, "refresh_ci", approval)
+            return self.store.snapshot()["jobs"][0]["ci"]
+
+        with patch.dict("os.environ", SAARANG_REQUIRED_CI=policy), patch.object(publish, "api", provider):
+            with self.assertRaises(Conflict):
+                self.store.act(self.job, "refresh_ci", job["approval"])
+            self.assertEqual(refresh()["status"], "passed")
+            with self.store.transaction() as db:
+                row = db.execute("SELECT id,detail FROM events WHERE kind='CI passed' ORDER BY id DESC LIMIT 1").fetchone()
+                proof = json.loads(row["detail"])
+                proof["head"] = self.base
+                db.execute("UPDATE events SET detail=? WHERE id=?", (json.dumps(proof), row["id"]))
+            self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "unconfirmed")
+            self.assertEqual(refresh()["status"], "passed")
+            with self.store.transaction() as db:
+                row = db.execute("SELECT id,detail FROM events WHERE kind='draft' ORDER BY id DESC LIMIT 1").fetchone()
+                damaged = json.loads(row["detail"])
+                damaged["ci"]["results"] = []
+                db.execute("UPDATE events SET detail=? WHERE id=?", (json.dumps(damaged), row["id"]))
+            self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "unconfirmed")
+            self.assertEqual(refresh()["status"], "passed")
+            self.assertNotIn("private", json.dumps(self.store.snapshot()))
+            self.assertEqual(Store(self.path).snapshot()["jobs"][0]["ci"]["head"], self.head)
+            with patch.dict("os.environ", SAARANG_REQUIRED_CI='{"checks":{"build":9},"statuses":[]}'):
+                self.assertNotIn("ci", self.store.snapshot()["jobs"][0])
+            status["state"] = "pending"
+            statuses["state"] = "pending"
+            self.assertEqual(refresh()["status"], "pending")
+            status["state"] = "failure"
+            statuses["state"] = "failure"
+            self.assertEqual(refresh()["status"], "failed")
+            statuses.update(total_count=0, statuses=[], state="pending")
+            self.assertEqual(refresh()["status"], "missing")
+            with patch.dict("os.environ", SAARANG_REQUIRED_CI='{"checks":{"build":7},"statuses":[]}'):
+                self.assertEqual(refresh()["status"], "passed")
+            checks.update(total_count=0, check_runs=[])
+            self.assertEqual(refresh()["status"], "missing")
+            checks.update(total_count=1, check_runs=[run])
+            run.update(status="in_progress", conclusion=None)
+            statuses.update(total_count=1, statuses=[dict(status, state="success")], state="success")
+            self.assertEqual(refresh()["status"], "pending")
+            run.update(status="completed", conclusion="skipped")
+            self.assertEqual(refresh()["status"], "failed")
+            run.update(conclusion="success")
+            self.assertEqual(refresh()["status"], "passed")
+            checks.update(total_count=2, check_runs=[run, dict(run, name="private-name", id=42)])
+            self.assertEqual(refresh()["additional"]["passed"], 1)
+            self.assertNotIn("private-name", json.dumps(self.store.snapshot()))
+            checks["check_runs"][1]["id"] = run["id"]
+            with self.assertRaises(publish.PublicationError):
+                refresh()
+            checks.update(total_count=1, check_runs=[run])
+            with patch.dict(statuses, total_count=2, statuses=[statuses["statuses"][0], dict(status, context="other")]):
+                with self.assertRaises(publish.PublicationError):
+                    refresh()
+            for entry, key, value in [(run, "app", {"id": 99}), (run, "head_sha", self.base),
+                                      (statuses, "state", "failure"),
+                                      (statuses, "sha", self.base), (checks, "total_count", 2),
+                                      (checks, "check_runs", [run, run]), (run, "conclusion", None)]:
+                with self.subTest(key=key), patch.dict(entry, {key: value}):
+                    with self.assertRaises(publish.PublicationError):
+                        refresh()
+                    self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "unconfirmed")
+            self.assertEqual(refresh()["status"], "passed")
+            with patch.dict("os.environ", SAARANG_PUBLISH="0"):
+                with self.assertRaises(Conflict):
+                    refresh()
+                self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "unconfirmed")
+            self.assertEqual(refresh()["status"], "passed")
+            self.ref["object"]["sha"] = self.base
+            with self.assertRaises(publish.PublicationError):
+                self.store.act(self.job, "refresh_pr", self.store.snapshot()["jobs"][0]["approval"])
+            self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "unconfirmed")
+            self.assertEqual(len(self.writes), 4)
+
+    def test_legacy_refresh_does_not_invent_an_original_app(self):
+        job = self.run_draft()
+        with self.store.transaction() as db:
+            row = db.execute("SELECT id,detail FROM events WHERE kind='draft' ORDER BY id DESC LIMIT 1").fetchone()
+            receipt = json.loads(row["detail"])
+            del receipt["app_id"]
+            db.execute("UPDATE events SET detail=? WHERE id=?", (json.dumps(receipt), row["id"]))
+        self.store.act(self.job, "refresh_pr", job["approval"])
+        self.assertFalse(self.store.snapshot()["jobs"][0]["ci_available"])
+        with patch.dict("os.environ", SAARANG_REQUIRED_CI='{"checks":{"build":7},"statuses":[]}'):
+            with self.assertRaises(publish.PublicationError):
+                self.store.act(self.job, "refresh_ci", self.store.snapshot()["jobs"][0]["approval"])
+            self.assertNotIn("ci", self.store.snapshot()["jobs"][0])
+
+    def test_ci_rechecks_head_after_observing_checks(self):
+        job = self.run_draft()
+        change = {"merged": True}
+        def provider(token, path, body=None):
+            if "/check-runs?" in path:
+                return {"total_count": 0, "check_runs": []}
+            if "/status?" in path:
+                self.pull.update(change)
+                return {"sha": self.head, "total_count": 1, "state": "success",
+                        "statuses": [{"id": 9, "context": "ci", "state": "success"}]}
+            return self.provider(token, path, body)
+        with patch.dict("os.environ", SAARANG_REQUIRED_CI='{"checks":{},"statuses":["ci"]}'), \
+                patch.object(publish, "api", provider):
+            with self.assertRaises(publish.PublicationError):
+                self.store.act(self.job, "refresh_ci", job["approval"])
+            self.pull.pop("merged")
+            change = {"updated_at": "2026-12-02T12:00:00Z"}
+            self.store.act(self.job, "refresh_ci", self.store.snapshot()["jobs"][0]["approval"])
+            self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "passed")
+            change = {"head": {**self.pull["head"], "sha": self.base}}
+            with self.assertRaises(publish.PublicationError):
+                self.store.act(self.job, "refresh_ci", self.store.snapshot()["jobs"][0]["approval"])
+            self.assertEqual(self.store.snapshot()["jobs"][0]["ci"]["status"], "unconfirmed")
+            self.assertEqual(len(self.writes), 4)
+
+    def test_ci_policy_fails_closed_without_breaking_the_board(self):
+        self.run_draft()
+        for raw in ('{}', '{"checks":{},"statuses":[]}', '{"checks":{"test":true},"statuses":[]}',
+                    '{"checks":{"test":1,"test":2},"statuses":[]}', '{"checks":{},"statuses":["ci","ci"]}'):
+            with self.subTest(raw=raw), patch.dict("os.environ", SAARANG_REQUIRED_CI=raw):
+                self.assertTrue(self.store.snapshot()["ci_error"])
+                with self.assertRaises(publish.PublicationError):
+                    self.store.act(self.job, "refresh_ci", self.store.snapshot()["jobs"][0]["approval"])
+        self.assertEqual(len(self.writes), 4)
+
     def test_linear_comment_requires_explicit_approval(self):
         job = self.run_draft()
         summary = job["comment"]["body"]

@@ -564,7 +564,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Validation can read a slow cases file. Power controls must remain independent.
                 data = self.server.runner.request(self.path, payload)
             elif self.path == "/act" and payload.get("action") in (
-                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr",
+                    "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr", "refresh_ci",
                     "takeover", "interrupt", "accept_story"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload)

@@ -1255,12 +1255,27 @@ class Store:
                 db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, job_id))
                 event(db, job_id, "Linear comment " + status, {"id": identifier, "revision": key[1]})
 
-    def refresh_pr(self, job_id, expected):
+    def refresh_pr(self, job_id, expected, check_ci=False):
         """Recheck a linked PR without authorizing repository writes or reopening a job."""
         with self.transaction() as db:
             row = find(db, job_id)
             if row["state"] != "draft" or approval(row, self._machine(db)["generation"]) != expected:
                 raise Conflict("Refresh the job before checking the PR")
+            previous = self.publication_receipt(db, row)
+            if check_ci and not previous.get("app_id"):
+                raise publish.PublicationError("GitHub CI requires the original publishing App ID")
+            if check_ci or previous.get("ci"):
+                # Commit invalidation before configuration checks and remote reads.
+                db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, job_id))
+                event(db, job_id, "CI requested", {"head": previous.get("head")})
+                expected = approval(find(db, job_id), self._machine(db)["generation"])
+        policy = publish.ci_policy() if check_ci else None
+        if check_ci and not policy:
+            raise Conflict("Configure required GitHub checks first")
+        with self.transaction() as db:
+            row = find(db, job_id)
+            if approval(row, self._machine(db)["generation"]) != expected:
+                raise Conflict("The job changed during the PR check")
             source = self.linear_input(db, row)
             if not source or source["repository"] != linear.configured_repository() or not publish.enabled():
                 raise Conflict("Restore the original publication configuration")
@@ -1268,7 +1283,6 @@ class Store:
             if ticket.team != linear.configured_team():
                 raise Conflict("Restore the original Linear team")
             plan, evidence = json.loads(row["plan"]), json.loads(row["evidence"])
-            previous = self.publication_receipt(db, row)
             approved = digest([plan, evidence])
             branch = "saarang/" + digest([row["ticket"], row["revision"], approved])[:24]
             if (previous.get("digest") != approved or previous.get("pr") != row["pr"]
@@ -1290,7 +1304,7 @@ class Store:
 
         prior = {"head": head, "pr_sent": 1, "app_id": previous.get("app_id"), "pr": previous["pr"]}
         receipt = publish.draft(ticket, plan, evidence, branch, active, None, prior,
-                                self.dispatch_lock, reconcile=True, linked=True)
+                                self.dispatch_lock, reconcile=True, linked=True, policy=policy)
         if previous.get("pr_status") == "merged" and receipt["pr_status"] != "merged":
             raise Conflict("A merged PR cannot return to an earlier state")
         if receipt["pr"] != previous["pr"]:
@@ -1299,8 +1313,16 @@ class Store:
             machine = self._machine(db)
             if approval(find(db, job_id), machine["generation"]) != expected:
                 raise Conflict("The job changed during the PR check")
+            if check_ci and policy != publish.ci_policy():
+                raise Conflict("The required GitHub checks changed")
             db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, job_id))
-            event(db, job_id, "draft", {**receipt, "digest": approved})
+            receipt["digest"] = approved
+            if "ci" in receipt:
+                receipt["ci"]["checked_at"] = time.time()
+            event(db, job_id, "draft", receipt)
+            if "ci" in receipt:
+                event(db, job_id, "CI " + receipt["ci"]["status"],
+                      {"head": head, "receipt": digest([job_id, row["revision"], receipt])})
             return approval(find(db, job_id), machine["generation"])
 
     def draft_intent(self, db, row, plan, evidence):
@@ -1508,8 +1530,8 @@ class Store:
             return True
 
     def act(self, job_id, action, expected, task=None):
-        if action == "refresh_pr":
-            return self.refresh_pr(job_id, expected)
+        if action in ("refresh_pr", "refresh_ci"):
+            return self.refresh_pr(job_id, expected, check_ci=action == "refresh_ci")
         if action in ("confirm_missing", "retire_branch"):
             return self.confirm_missing(job_id, expected, retire=action == "retire_branch")
         generation = None
@@ -1790,6 +1812,12 @@ class Store:
     def snapshot(self, cursor=None):
         with self.transaction() as db:
             machine = self._machine(db)
+            try:
+                policy = publish.ci_policy()
+                ci_error = None
+            except publish.PublicationError as error:
+                policy = None
+                ci_error = str(error)
             pending_creations = [row["id"] for row in db.execute(
                 "SELECT id FROM linear_creations WHERE job IS NULL AND sent=1")]
             retries = dict(db.execute("SELECT id,token FROM linear_retries"))
@@ -1818,6 +1846,25 @@ class Store:
                     job["linear"] = vars(imported["ticket"])
                 if row["state"] == "draft" and imported:
                     receipt = self.publication_receipt(db, row)
+                    ci = receipt.get("ci")
+                    job["ci_available"] = type(receipt.get("app_id")) is int and receipt["app_id"] > 0
+                    if policy and receipt.get("pr_status") in ("open", "draft") and receipt.get("base_changed") is False:
+                        last = db.execute("SELECT kind,created,detail FROM events WHERE job=? AND "
+                                          "(kind='draft' OR kind LIKE 'CI %') ORDER BY id DESC LIMIT 1",
+                                          (row["id"],)).fetchone()
+                        if last["kind"] == "CI requested" or ci is not None:
+                            job["ci"] = {"status": "unconfirmed"}
+                        if isinstance(ci, dict) and ci.get("policy") != policy:
+                            job.pop("ci", None)
+                        elif isinstance(ci, dict) and last["kind"] == "CI " + str(ci.get("status")):
+                            plan, evidence = json.loads(row["plan"]), json.loads(row["evidence"])
+                            approved = digest([plan, evidence])
+                            proof = event_fields(last["detail"])
+                            if (receipt.get("digest") == approved and receipt.get("pr") == row["pr"]
+                                    and proof.get("head") == receipt.get("head") and job["ci_available"]
+                                    and receipt.get("base_sha") == plan["commit"] and ci.get("head") == receipt.get("head")
+                                    and proof.get("receipt") == digest([row["id"], row["revision"], receipt])):
+                                job["ci"] = ci
                     comment = db.execute("SELECT id,body,status FROM linear_comments WHERE job=? AND revision=?",
                                          (row["id"], row["revision"])).fetchone()
                     if comment:
@@ -1872,6 +1919,6 @@ class Store:
                 item["detail"] = event_detail(item["detail"])
             return {"mode": machine["mode"], "generation": machine["generation"],
                     "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events,
-                    "event_cursor": latest, "events_since": matched,
+                    "event_cursor": latest, "events_since": matched, "ci_enabled": bool(policy), "ci_error": ci_error,
                     "pending_creations": pending_creations, "linear_retries": retries,
                     "linear_retry_ids": retry_ids, "linear_team": linear.configured_team()}

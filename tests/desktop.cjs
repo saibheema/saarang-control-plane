@@ -25,6 +25,10 @@ async function testReconnect(browser, url) {
     };
     window.fetch = async (path, options) => {
       if (path === "/snapshot") {
+        if (window.holdCIRecovery) {
+          window.holdCIRecovery = false;
+          await new Promise(resolve => window.resumeCI = resolve);
+        }
         if (window.failRefresh) {
           window.failRefresh = false;
           return Response.json({error: "Unavailable"}, {status: 503});
@@ -56,6 +60,20 @@ async function testReconnect(browser, url) {
       }
       if (path === "/power") {
         return Response.json({...data, factory: true, mode: "on"});
+      }
+      if (path === "/act" && JSON.parse(options.body).action === "refresh_ci") {
+        if (window.delayCI) {
+          await new Promise(resolve => window.releaseCI = resolve);
+          window.review.jobs[0].ci = {status: "unconfirmed"};
+          window.review.jobs[0].approval = "rotated";
+          window.holdCIRecovery = true;
+          return Response.json({error: "CI unavailable"}, {status: 409});
+        }
+        if (JSON.parse(options.body).approval !== "rotated") return Response.json({error: "Stale"}, {status: 409});
+        const job = window.review.jobs[0];
+        job.ci = {head: "b".repeat(40), status: "failed", checked_at: 1234567890,
+          results: [{name: "build", app: 7, result: "failed"}]};
+        return Response.json({...window.review, factory: true});
       }
       if (path === "/linear/comment" || path === "/linear/comment/check") {
         window.writes.push(path);
@@ -170,8 +188,31 @@ async function testReconnect(browser, url) {
   await page.getByText("Posted to TEST-1").waitFor();
   assert.deepEqual(await page.evaluate(() => window.writes), ["/linear/comment", "/linear/comment/check"]);
   await page.evaluate(() => {
+    window.review.ci_enabled = true;
+    window.delayCI = true;
+    Object.assign(window.review.jobs[0], {pr: "https://github.com/owner/project/pull/1", pr_status: "draft", ci_available: true,
+      ci: {status: "passed", head: "b".repeat(40), checked_at: 1234567890, results: []}});
+  });
+  await page.getByText("GitHub CI · passed").waitFor();
+  await click("Check GitHub CI");
+  await page.waitForFunction(() => window.releaseCI);
+  await page.getByText("GitHub CI · Checking…").waitFor();
+  assert.equal(await page.getByRole("button", {name: "Check GitHub CI"}).isDisabled(), true);
+  await page.evaluate(() => { window.delayCI = false; window.releaseCI(); });
+  await page.waitForFunction(() => window.resumeCI);
+  assert.equal(await page.getByRole("button", {name: "Check GitHub CI"}).isDisabled(), true);
+  await page.evaluate(() => window.resumeCI());
+  await page.getByText("GitHub CI · unconfirmed").waitFor();
+  await click("Check GitHub CI");
+  await page.getByText("GitHub CI · failed").waitFor();
+  await page.getByText("App 7 · build · failed").waitFor();
+  await click("Jobs");
+  await page.getByText("Needs you 1").waitFor();
+  await page.getByText("CI failed", {exact: true}).waitFor();
+  await page.evaluate(() => {
     const job = window.review.jobs[0];
     job.state = "building";
+    delete job.ci;
     window.review.pending_creations = ["recoverable"];
     const check = build => ({job: 1, kind: "verification check", detail: {
       phase: "baseline", case: "labels", passed: null, build

@@ -63,7 +63,7 @@ def app_identity(jwt, exchange):
     return app
 
 
-def installation_token(repository, writable, exchange, app_id):
+def installation_token(repository, writable, exchange, app_id, ci=False):
     """Mint the scoped token from the same JWT whose identity GitHub has verified."""
     jwt = app_jwt()
     app = app_identity(jwt, exchange)
@@ -80,6 +80,8 @@ def installation_token(repository, writable, exchange, app_id):
         raise PublicationError("Check the GitHub App installation for this repository")
     level = "write" if writable else "read"
     permissions = {"contents": level, "pull_requests": level}
+    if ci:
+        permissions.update(checks="read", statuses="read")
     result = exchange(jwt, f"app/installations/{installation['id']}/access_tokens",
                       {"repositories": [name], "permissions": permissions})
     token = result.get("token")
@@ -90,6 +92,102 @@ def installation_token(repository, writable, exchange, app_id):
             or [item["full_name"].lower() for item in result["repositories"]] != [repository]):
         raise PublicationError("GitHub returned unexpected repository access or permissions")
     return token, app["id"]
+
+
+def ci_policy():
+    """Pin required check names to their GitHub App IDs and list required status contexts."""
+    raw = os.environ.get("SAARANG_REQUIRED_CI", "").strip()
+    if not raw:
+        return None
+    try:
+        policy = read_json(raw)
+        if not isinstance(policy, dict) or set(policy) != {"checks", "statuses"}:
+            raise ValueError
+        checks, statuses = policy["checks"], policy["statuses"]
+        if (not isinstance(checks, dict) or not isinstance(statuses, list)
+                or not 1 <= len(checks) + len(statuses) <= 20
+                or any(type(app) is not int or not 0 < app < 2**63 for app in checks.values())
+                or any(not isinstance(name, str) or not re.fullmatch(r"[ -~]{1,128}", name)
+                       or name != name.strip() for name in [*checks, *statuses])
+                or len(set(statuses)) != len(statuses)):
+            raise ValueError
+    except (ValueError, RuntimeError, RecursionError) as error:
+        raise PublicationError("Check SAARANG_REQUIRED_CI before reading GitHub checks") from error
+    return policy
+
+
+def ci_results(request, base, head, policy):
+    """Only summarize verdicts and identifiers. Keep provider logs and URLs out of the journal."""
+    url = f"{base}/commits/{head}"
+    checks = request(url + "/check-runs?filter=latest&per_page=100")
+    statuses = request(url + "/status?per_page=100")
+    runs, contexts = checks["check_runs"], statuses["statuses"]
+    for response, entries in [(checks, runs), (statuses, contexts)]:
+        if (not isinstance(entries, list) or type(response["total_count"]) is not int
+                or response["total_count"] != len(entries) or len(entries) > 100):
+            raise PublicationError("GitHub returned incomplete CI results")
+    if statuses["sha"] != head:
+        raise PublicationError("The commit statuses belong to a different head")
+    results = []
+    extra = {"passed": 0, "pending": 0, "failed": 0}
+    ids = set()
+    seen = set()
+    for run in runs:
+        name, app, identifier = run["name"], run["app"]["id"], run["id"]
+        if (run["head_sha"] != head or not isinstance(name, str) or not name
+                or type(app) is not int or app < 1 or type(identifier) is not int or identifier < 1
+                or name in seen or identifier in ids):
+            raise PublicationError("GitHub returned ambiguous check runs")
+        ids.add(identifier)
+        seen.add(name)
+        expected = policy["checks"].get(name)
+        if expected is not None and app != expected:
+            raise PublicationError("A required check came from a different GitHub App")
+        conclusion = run["conclusion"]
+        if run["status"] == "completed" and isinstance(conclusion, str):
+            result = "passed" if conclusion == "success" else "failed"
+        elif run["status"] in ("queued", "in_progress", "waiting", "pending", "requested") and conclusion is None:
+            result = "pending"
+        else:
+            raise PublicationError("GitHub returned an invalid check result")
+        if expected is not None:
+            results.append({"name": name, "app": app, "id": identifier, "result": result})
+        else:
+            extra[result] += 1
+    for name, app in policy["checks"].items():
+        if name not in seen:
+            results.append({"name": name, "app": app, "result": "missing"})
+    seen.clear()
+    ids.clear()
+    states = set()
+    for status in contexts:
+        name, state = status["context"], status["state"]
+        identifier = status.get("id")
+        if (not isinstance(name, str) or not name or name in seen or state not in ("success", "pending", "failure", "error")
+                or type(identifier) is not int or identifier < 1 or identifier in ids):
+            raise PublicationError("GitHub returned ambiguous commit statuses")
+        ids.add(identifier)
+        seen.add(name)
+        states.add(state)
+        result = {"success": "passed", "pending": "pending"}.get(state, "failed")
+        if name in policy["statuses"]:
+            results.append({"name": name, "result": result})
+        else:
+            extra[result] += 1
+    if states & {"failure", "error"}:
+        aggregate = "failure"
+    elif not states or "pending" in states:
+        aggregate = "pending"
+    else:
+        aggregate = "success"
+    if statuses.get("state") != aggregate:
+        raise PublicationError("GitHub returned contradictory commit statuses")
+    for name in policy["statuses"]:
+        if name not in seen:
+            results.append({"name": name, "result": "missing"})
+    verdicts = {item["result"] for item in results} | {key for key, count in extra.items() if count}
+    overall = next(value for value in ("failed", "missing", "pending", "passed") if value in verdicts)
+    return {"head": head, "policy": policy, "results": results, "additional": extra, "status": overall}
 
 
 def lookup(request, repository, branch, linked_url=None):
@@ -196,7 +294,8 @@ def verify_commit(request, base, head, parent, changes):
         raise PublicationError("The commit does not contain the approved change")
 
 
-def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False, linked=False):
+def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False, linked=False,
+          policy=None):
     """A durable checkpoint precedes each externally visible write.
 
     A timed-out branch or PR request may be reconciled by lookup, never repeated blindly.
@@ -219,8 +318,10 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             raise PublicationError("Publication stopped")
         return api(credential, path, data)
 
-    token, app_id = installation_token(repository, writable=not reconcile, exchange=exchange,
-                                       app_id=prior.get("app_id"))
+    if policy and not (reconcile and linked and prior.get("app_id")):
+        raise PublicationError("GitHub checks require a linked PR and the original GitHub App")
+    token, _ = installation_token(repository, writable=not reconcile, exchange=exchange,
+                                  app_id=prior.get("app_id"), ci=bool(policy))
 
     def request(path, data=None):
         return exchange(token, path, data)
@@ -282,21 +383,25 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
                                          "base": plan["branch"], "body": description})
         if pull.get("state") != "open" or pull.get("draft") is not True:
             raise PublicationError("The new pull request did not return an open draft. Reconcile it.")
-    if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
-            or pull["user"]["login"].lower() != bot_login()
-            or (not linked and (pull["title"] != title or pull["body"] != description))
-            or pull["head"]["repo"]["full_name"].lower() != repository
-            or not re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"])
-            or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
-            or pull["state"] not in ("open", "closed") or type(pull["draft"]) is not bool
-            or (pull["state"] == "closed" and ("merged_at" not in pull or not pull.get("closed_at")))
-            or (pull["state"] == "open" and pull.get("closed_at") is not None)
-            or (pull.get("merged_at") is not None and (pull["state"] == "open" or pull["draft"]))
-            or ("merged" in pull and (type(pull["merged"]) is not bool
-                                        or pull["merged"] != (pull.get("merged_at") is not None)))
-            or type(pull.get("number")) is not int or pull["number"] < 1
-            or pull["html_url"].lower() != f"https://github.com/{repository}/pull/{pull['number']}"):
-        raise PublicationError("GitHub returned an unexpected draft or branch head")
+
+    def validate_pull(pull):
+        if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
+                or pull["user"]["login"].lower() != bot_login()
+                or (not linked and (pull["title"] != title or pull["body"] != description))
+                or pull["head"]["repo"]["full_name"].lower() != repository
+                or not re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"])
+                or pull["base"]["ref"] != plan["branch"] or pull["base"]["repo"]["full_name"].lower() != repository
+                or pull["state"] not in ("open", "closed") or type(pull["draft"]) is not bool
+                or (pull["state"] == "closed" and ("merged_at" not in pull or not pull.get("closed_at")))
+                or (pull["state"] == "open" and pull.get("closed_at") is not None)
+                or (pull.get("merged_at") is not None and (pull["state"] == "open" or pull["draft"]))
+                or ("merged" in pull and (type(pull["merged"]) is not bool
+                                            or pull["merged"] != (pull.get("merged_at") is not None)))
+                or type(pull.get("number")) is not int or pull["number"] < 1
+                or pull["html_url"].lower() != f"https://github.com/{repository}/pull/{pull['number']}"):
+            raise PublicationError("GitHub returned an unexpected draft or branch head")
+
+    validate_pull(pull)
     # The draft's head and parent establish the approved patch even if the base has advanced.
     status = "draft" if pull["draft"] else "open"
     if pull["state"] == "closed":
@@ -313,6 +418,19 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             except (AttributeError, ValueError, TypeError) as error:
                 raise PublicationError("GitHub returned invalid merge metadata") from error
         status = "merged" if merged is not None else "closed"
-    return {"pr": pull["html_url"], "pr_status": status, "base_sha": pull["base"]["sha"],
-            "head": head, "branch": branch, "bot": bot_login(), "app_id": app_id,
-            "base_changed": pull["base"]["sha"] != plan["commit"]}
+    receipt = {"pr": pull["html_url"], "pr_status": status, "base_sha": pull["base"]["sha"],
+               "head": head, "branch": branch, "bot": bot_login(), "app_id": prior.get("app_id"),
+               "base_changed": pull["base"]["sha"] != plan["commit"]}
+    if policy and status in ("open", "draft") and not receipt["base_changed"]:
+        receipt["ci"] = ci_results(request, base, head, policy)
+        current, current_head = lookup(request, repository, branch, prior["pr"])
+        if not current:
+            raise PublicationError("The PR disappeared while checking GitHub CI")
+        validate_pull(current)
+        if (current_head != head
+                or current["base"]["sha"] != plan["commit"] or current["state"] != "open"
+                or current["draft"] is not pull["draft"] or current["html_url"] != receipt["pr"]
+                or current["number"] != pull["number"]
+                or request(f"{base}/commits/{quote(plan['branch'], safe='')}")["sha"] != plan["commit"]):
+            raise PublicationError("The PR or base changed while checking GitHub CI")
+    return receipt
