@@ -430,6 +430,10 @@ class Desktop(unittest.TestCase):
             result = self.request("/linear/sync", {})
             self.assertEqual(result["snapshot"]["jobs"][0]["state"], "held")
             self.assertEqual(result["synced"], 0)
+            item["receipt"] = "44444444-4444-4444-8444-444444444444"
+            result = self.request("/linear/sync", {})
+            self.assertEqual(result["snapshot"]["jobs"][0]["state"], "held")
+            exchange.assert_called_with(ANY, item)
             exchange.return_value = {**batch, "repository": "owner/other"}
             exchange.reset_mock()
             with self.assertRaises(HTTPError):

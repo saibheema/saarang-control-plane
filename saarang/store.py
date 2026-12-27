@@ -516,10 +516,10 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO inbox_acknowledgements VALUES (?,?,?,?,?)",
                            (receipt[0], team, repository, issue, receipt[1]))
             row = db.execute("SELECT * FROM jobs WHERE ticket=?", (f"linear:{team}:{issue}",)).fetchone()
-            if row and expected_revision is not None and row["revision"] != expected_revision:
-                raise Conflict("The issue changed during the Linear lookup")
             if not row or row["state"] not in ("queued", "planning", "approved", "building", "design", "review", "blocked"):
                 return
+            if expected_revision is not None and row["revision"] != expected_revision:
+                raise Conflict("The issue changed during the Linear lookup")
             if worker and (row["claim"], row["revision"], row["state"]) != worker:
                 if row["claim"] == worker[0] and row["revision"] != worker[1]:
                     db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
