@@ -41,6 +41,9 @@ CREATE INDEX IF NOT EXISTS events_job_kind ON events(job,kind);
 CREATE TABLE IF NOT EXISTS stories (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), repository TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS story_exports (
+    job INTEGER PRIMARY KEY REFERENCES stories(job), patch TEXT, digest TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS deliveries (
     source TEXT NOT NULL, delivery TEXT NOT NULL, job INTEGER REFERENCES jobs(id),
     fingerprint TEXT NOT NULL,
@@ -160,6 +163,48 @@ def event(db, job, kind, detail=None):
                (job, time.time(), kind, encode(detail)))
 
 
+def event_detail(text):
+    try:
+        return project.read_json(text)
+    except (ValueError, RecursionError, project.PlanningError):
+        return {"error": "Unreadable journal event"}
+
+
+def event_fields(text):
+    data = event_detail(text)
+    return data if isinstance(data, dict) else {"error": "Unreadable journal event"}
+
+
+def check_story_review(db, row):
+    """Check the latest build, allowing only explicit handbacks and resumes after review."""
+    for item in db.execute("SELECT kind,detail FROM events WHERE job=? AND kind IN ('review','building') "
+                           "ORDER BY id DESC", (row["id"],)):
+        if item["kind"] == "building":
+            break
+        detail = event_detail(item["detail"])
+        if (isinstance(detail, dict) and detail.get("action") in ("handback", "resume")
+                and set(detail) == {"action", "approval"}):
+            continue
+        if item["detail"] == row["evidence"]:
+            return
+        break
+    raise Conflict("The candidate differs from its recorded review")
+
+
+def story_export_digest(db, row, patch):
+    """Bind the exact patch, completed job and acceptance event without the live power generation."""
+    check_story_review(db, row)
+    receipt = db.execute("SELECT detail FROM events WHERE job=? AND kind='complete' ORDER BY id DESC",
+                         (row["id"],)).fetchone()
+    detail = event_detail(receipt["detail"]) if receipt else {}
+    if (not isinstance(detail, dict) or set(detail) != {"action", "approval"}
+            or detail["action"] != "accept_story" or not isinstance(detail["approval"], str)
+            or not re.fullmatch(r"[a-f0-9]{64}", detail["approval"])):
+        raise Conflict("Missing story acceptance")
+    repository = db.execute("SELECT repository FROM stories WHERE job=?", (row["id"],)).fetchone()
+    return digest([approval(row), repository["repository"], detail, patch])
+
+
 def find(db, job_id):
     if type(job_id) is not int or not 1 <= job_id < 2**63:
         raise Conflict("Invalid job identifier")
@@ -226,6 +271,18 @@ class Store:
                 if "app_id" not in {col[1] for col in db.execute("PRAGMA table_info(draft_intents)")}:
                     db.execute("ALTER TABLE draft_intents ADD COLUMN app_id INTEGER")
                 db.execute("PRAGMA user_version=7")
+            if db.execute("PRAGMA user_version").fetchone()[0] < 8:
+                # Only pre-upgrade completed stories may use pinned-source reconstruction.
+                db.row_factory = sqlite3.Row
+                for row in db.execute("SELECT jobs.* FROM jobs JOIN stories ON stories.job=jobs.id "
+                                      "WHERE jobs.state='complete'"):
+                    try:
+                        receipt = story_export_digest(db, row, None)
+                    except ValueError:
+                        # Leave unverifiable stories in history without authorizing their export.
+                        continue
+                    db.execute("INSERT OR IGNORE INTO story_exports VALUES (?,NULL,?)", (row["id"], receipt))
+                db.execute("PRAGMA user_version=8")
             db.commit()
 
     @contextmanager
@@ -1049,7 +1106,7 @@ class Store:
     def publication_receipt(self, db, row):
         receipt = db.execute("SELECT detail FROM events WHERE job=? AND kind='draft' "
                              "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
-        return json.loads(receipt["detail"]) if receipt else {}
+        return event_fields(receipt["detail"]) if receipt else {}
 
     def refresh_pr(self, job_id, expected):
         """Recheck a linked PR without authorizing repository writes or reopening a job."""
@@ -1075,7 +1132,7 @@ class Store:
             if not head:
                 sent = db.execute("SELECT detail FROM events WHERE job=? AND kind='draft requested' "
                                   "ORDER BY id DESC LIMIT 1", (job_id,)).fetchone()
-                head = json.loads(sent["detail"])["head"] if sent else None
+                head = event_fields(sent["detail"]).get("head") if sent else None
             if not head:
                 raise Conflict("The original draft head is missing")
             publish.validate(plan, evidence, source["repository"])
@@ -1123,7 +1180,7 @@ class Store:
             action = row["previous"]
             queued = db.execute("SELECT detail FROM events WHERE job=? AND kind='publish_pending' "
                                 "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
-            if (not queued or json.loads(queued["detail"]).get("action") != action
+            if (not queued or event_fields(queued["detail"]).get("action") != action
                     or action not in ("publish", "continue_draft", "reconcile")
                     or (action == "reconcile" and intent["pr_sent"] not in (1, 2, 3))
                     or (action == "publish" and (intent["head"] or intent["pr_sent"]))
@@ -1308,6 +1365,7 @@ class Store:
             return self.confirm_missing(job_id, expected, retire=action == "retire_branch")
         generation = None
         app_id = None
+        patch = None
         if action in ("approve", "publish", "continue_draft", "accept_story"):
             if action in ("publish", "continue_draft") and not publish.enabled():
                 raise Conflict("Enable GitHub App publication before requesting a draft")
@@ -1319,6 +1377,8 @@ class Store:
                 if row["ticket"].startswith("story:") and (action, row["state"]) not in (
                         ("approve", "design"), ("accept_story", "review")):
                     raise Conflict("Check the story state before approving")
+                if action == "accept_story":
+                    check_story_review(db, row)
                 imported = self.repository_input(db, row)
             if imported:
                 if action == "approve" and row["state"] != "design":
@@ -1346,7 +1406,7 @@ class Store:
                 paths = plan["scope"] if action in ("publish", "continue_draft", "accept_story") else []
                 branch, sha, sources = project.context(imported["repository"], paths, active)
                 if action in ("publish", "continue_draft", "accept_story"):
-                    publish.validate(plan, json.loads(row["evidence"]), imported["repository"], sources)
+                    patch = publish.validate(plan, json.loads(row["evidence"]), imported["repository"], sources)
                     if action == "publish":
                         app_id = publish.app_identity(publish.app_jwt(), publish.api)["id"]
                 if branch != plan["branch"] or sha != plan["commit"]:
@@ -1355,7 +1415,34 @@ class Store:
                 if not active():
                     raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
-            return self._act(job_id, action, expected, task, generation, app_id)
+            return self._act(job_id, action, expected, task, generation, app_id, patch)
+
+    def story_patch(self, job_id, expected):
+        with self.transaction() as db:
+            row = find(db, job_id)
+            machine = self._machine(db)
+            if (row["state"] != "complete" or not row["ticket"].startswith("story:")
+                    or approval(row, machine["generation"]) != expected):
+                raise Conflict("Refresh the accepted story before downloading the patch")
+            receipt = db.execute("SELECT patch,digest FROM story_exports WHERE job=?", (job_id,)).fetchone()
+            if not receipt or receipt["digest"] != story_export_digest(db, row, receipt["patch"]):
+                raise Conflict("The accepted story or patch has changed")
+            repository = self.repository_input(db, row)["repository"]
+            plan, evidence = json.loads(row["plan"]), json.loads(row["evidence"])
+            publish.validate(plan, evidence, repository)
+            if receipt["patch"] is not None:
+                return receipt["patch"]
+        # A migrated story predates stored patches. Reconstruct against its original commit.
+        deadline = time.monotonic() + 12
+        sources = project.pinned_sources(repository, plan["commit"], plan["scope"], lambda: time.monotonic() < deadline)
+        patch = publish.validate(plan, evidence, repository, sources)
+        with self.transaction() as db:
+            current = find(db, job_id)
+            saved = db.execute("SELECT patch,digest FROM story_exports WHERE job=?", (job_id,)).fetchone()
+            if (approval(current, self._machine(db)["generation"]) != expected
+                    or saved != receipt or receipt["digest"] != story_export_digest(db, current, None)):
+                raise Conflict("The accepted story has changed")
+        return patch
 
     def confirm_missing(self, job_id, expected, retire=False):
         """Record a read-only recovery decision. Any new write needs another approval."""
@@ -1415,7 +1502,7 @@ class Store:
                   {"branch": intent["branch"],
                   "expected_head": intent["head"], "remote_head": head, "draft_requested": bool(intent["pr_sent"])})
 
-    def _act(self, job_id, action, expected, task, generation=None, app_id=None):
+    def _act(self, job_id, action, expected, task, generation=None, app_id=None, patch=None):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)
@@ -1470,6 +1557,8 @@ class Store:
                     raise Conflict("A draft was never requested. Review the approved branch.")
                 target = "publish_pending"
             elif action == "accept_story" and state == "review" and row["ticket"].startswith("story:"):
+                if self.repository_input(db, row)["repository"] != json.loads(row["plan"])["repository"]:
+                    raise Conflict("The story repository mapping changed")
                 target = "complete"
             elif action == "approve" and state == "design":
                 target = "approved"
@@ -1543,6 +1632,11 @@ class Store:
             db.execute("UPDATE jobs SET state=?,previous=?,nonce=? WHERE id=?",
                        (target, previous, uuid.uuid4().hex, job_id))
             event(db, job_id, target, {"action": action, "approval": expected})
+            if action == "accept_story":
+                if not patch:
+                    raise Conflict("Missing verified patch")
+                db.execute("INSERT INTO story_exports VALUES (?,?,?)",
+                           (job_id, patch, story_export_digest(db, find(db, job_id), patch)))
 
     def snapshot(self):
         with self.transaction() as db:
@@ -1576,6 +1670,8 @@ class Store:
                 if row["state"] == "draft" and imported:
                     receipt = self.publication_receipt(db, row)
                     job["pr_status"] = receipt.get("pr_status", "draft")
+                    if receipt.get("error"):
+                        job["publication_error"] = receipt["error"]
                     job["base_changed"] = bool(receipt.get("base_changed"))
                 if row["state"] == "publication_pending":
                     intent = db.execute("SELECT branch,head,pr_sent,app_id FROM draft_intents WHERE job=?",
@@ -1589,7 +1685,7 @@ class Store:
                     job["can_retire"] = bool(intent and intent["head"] and not intent["pr_sent"])
                     last = db.execute("SELECT detail FROM events WHERE job=? AND kind='publication_pending' "
                                       "ORDER BY id DESC", (row["id"],)).fetchone()
-                    job["publication_error"] = json.loads(last["detail"]).get("error") if last else None
+                    job["publication_error"] = event_fields(last["detail"]).get("error") if last else None
                     if not intent:
                         job["publication_error"] = "Missing publication intent. Inspect the journal before recovery."
                 dispatch = db.execute("SELECT run,conclusion FROM dispatches WHERE job=? ORDER BY rowid DESC",
@@ -1601,7 +1697,7 @@ class Store:
                 jobs.append(job)
             events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC")]
             for item in events:
-                item["detail"] = json.loads(item["detail"])
+                item["detail"] = event_detail(item["detail"])
             return {"mode": machine["mode"], "generation": machine["generation"],
                     "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events,
                     "pending_creations": pending_creations, "linear_retries": retries,

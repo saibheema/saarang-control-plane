@@ -4,13 +4,12 @@ import json
 import os
 import re
 import subprocess
-import difflib
 import sys
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode, quote
 
-from .project import read_json, suite_digest
+from .project import read_json, suite_digest, unified_patch
 
 
 class PublicationError(RuntimeError):
@@ -163,11 +162,11 @@ def validate(plan, evidence, repository, sources=None):
                 or all(checks.values()) != (key == "after")):
             raise PublicationError("The verified checks are incomplete")
     if sources is not None:
-        diff = "".join("".join(difflib.unified_diff(
-            sources[path].splitlines(True), changes[path].splitlines(True), "a/" + path, "b/" + path))
-            for path in sorted(changes))
-        if evidence["diff"] != diff or evidence["suite"] != suite_digest(plan, sources):
+        diff = unified_patch(sources, changes)
+        if evidence["diff"] not in (diff, unified_patch(sources, changes, legacy=True)) or \
+                evidence["suite"] != suite_digest(plan, sources):
             raise PublicationError("The candidate or suite differs from the pinned source")
+        return diff
 
 
 def verify_commit(request, base, head, parent, changes):

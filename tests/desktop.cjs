@@ -42,6 +42,9 @@ async function testReconnect(browser, url) {
         await new Promise(resolve => window.resume = resolve);
         return new Response(null, {status: 403});
       }
+      if (path === "/story/patch") {
+        return Response.json({patch: "--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-a\n+b\n"});
+      }
       window.writes.push(path);
       return Response.json({}, {status: 400});
     };
@@ -104,6 +107,21 @@ async function testReconnect(browser, url) {
   assert.equal(await page.getByRole("button", {name: "Approve plan"}).count(), 0);
   await click("Spend");
   await page.getByText("Job 1 · 100 input tokens · 10 output tokens · Unpriced").waitFor();
+  await page.evaluate(() => {
+    const job = window.review.jobs[0];
+    job.state = "complete";
+    job.plan = {...job.plan, commit: "a".repeat(40), files: ["one.py"], scope: ["one.py"],
+                expected_checks: ["sample"], branch: "main", test_command: "python3 one.py"};
+  });
+  await click("Jobs");
+  await page.locator(".card").click();
+  const download = page.waitForEvent("download");
+  await click("Download patch");
+  assert.equal((await download).suggestedFilename(), "saarang-1-aaaaaaaaaaaa.patch");
+  await page.evaluate(() => window.webkit = {messageHandlers: {savePatch: {postMessage: data => window.saved = data}}});
+  await click("Download patch");
+  await page.waitForFunction(() => window.saved);
+  assert.equal(await page.evaluate(() => window.saved.patch), "--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-a\n+b\n");
   assert.deepEqual(errors, []);
   await page.close();
 }

@@ -482,6 +482,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Duplicate request fields") from error
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if self.path == "/story/patch" and self.server.runner.factory:
+                patch = self.server.runner.store.story_patch(payload["id"], payload["approval"])
+                return self.reply({"patch": patch})
             if self.path.startswith("/linear/") and self.server.runner.restart_required:
                 raise Conflict("Reopen Saarang to activate the saved workspace")
             if self.path == "/linear/sync":
@@ -558,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": str(error)}, 409)
         except linear.IntakeError as error:
             return self.reply({"error": str(error)}, 502)
+        except (project.PlanningError, publish.PublicationError) as error:
+            return self.reply({"error": str(error)}, 409)
         except (OSError, sqlite3.Error, RuntimeError):
             return self.reply({"error": "Local storage unavailable"}, 503)
         except (KeyError, TypeError, ValueError, AttributeError) as error:

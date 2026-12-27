@@ -321,10 +321,90 @@ class RepositoryWorkflow(unittest.TestCase):
                 self.assertEqual(current()["model_calls"], 6)
                 self.assertEqual(current()["evidence"]["critic"], "No defects found")
                 self.assertEqual(current()["evidence"]["review"], "Verified")
+                with self.assertRaises(Conflict):
+                    self.store.story_patch(job, current()["approval"])
+                evidence = current()["evidence"]
+                with self.store.transaction() as db:
+                    db.execute("UPDATE jobs SET evidence=? WHERE id=?",
+                               (json.dumps({**evidence, "review": "Replaced"}), job))
+                with self.assertRaises(Conflict):
+                    self.store.act(job, "accept_story", current()["approval"])
+                with self.store.transaction() as db:
+                    db.execute("UPDATE jobs SET evidence=? WHERE id=?",
+                               (json.dumps(evidence, sort_keys=True, separators=(",", ":")), job))
+                self.store.act(job, "takeover", current()["approval"])
+                self.store.act(job, "handback", current()["approval"])
+                self.store.act(job, "interrupt", current()["approval"])
+                self.store.act(job, "resume", current()["approval"])
+                def changed_review(*args):
+                    with self.store.transaction() as db:
+                        db.execute("UPDATE events SET detail='{}' WHERE job=? AND kind='review' "
+                                   "AND json_type(detail,'$.candidate')='text'", (job,))
+                    return "main", self.sha, {"labels.py": self.source.decode()}
+                with patch.object(project, "context", side_effect=changed_review), self.assertRaises(Conflict):
+                    self.store.act(job, "accept_story", current()["approval"])
+                with self.store.transaction() as db:
+                    db.execute("UPDATE events SET detail=(SELECT evidence FROM jobs WHERE id=?) "
+                               "WHERE job=? AND kind='review' AND detail='{}'", (job, job))
+                def changed_repository(*args):
+                    with self.store.transaction() as db:
+                        db.execute("UPDATE stories SET repository='owner/other' WHERE job=?", (job,))
+                    return "main", self.sha, {"labels.py": self.source.decode()}
+                with patch.object(project, "context", side_effect=changed_repository), self.assertRaises(Conflict):
+                    self.store.act(job, "accept_story", current()["approval"])
+                with self.store.transaction() as db:
+                    db.execute("UPDATE stories SET repository=? WHERE job=?", (self.repository, job))
                 self.store.act(job, "accept_story", current()["approval"])
                 self.assertEqual(current()["state"], "complete")
                 self.assertIsNone(current()["pr"])
                 tracker.assert_not_called()
+            accepted = current()
+            self.store.power("off")
+            self.store = Store(self.store.path)
+            with self.assertRaises(Conflict):
+                self.store.story_patch(job, accepted["approval"])
+            with patch.object(project, "context") as provider:
+                self.assertEqual(self.store.story_patch(job, current()["approval"]), accepted["evidence"]["diff"])
+                provider.assert_not_called()
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET task='Unexpected change' WHERE id=?", (job,))
+            with self.assertRaises(Conflict):
+                self.store.story_patch(job, current()["approval"])
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET task=? WHERE id=?", (accepted["task"], job))
+            with self.store.transaction() as db:
+                db.execute("UPDATE story_exports SET patch='Substituted' WHERE job=?", (job,))
+            with self.assertRaises(Conflict):
+                self.store.story_patch(job, current()["approval"])
+            with self.store.transaction() as db:
+                db.execute("DELETE FROM story_exports WHERE job=?", (job,))
+            self.store = Store(self.store.path)
+            with self.assertRaises(Conflict):
+                self.store.story_patch(job, current()["approval"])
+            with self.store.transaction() as db:
+                db.execute("PRAGMA user_version=7")
+            self.store = Store(self.store.path)
+            with patch.object(project, "github", side_effect=self.responses[1:]) as api:
+                self.assertEqual(self.store.story_patch(job, current()["approval"]), accepted["evidence"]["diff"])
+                self.assertEqual(api.call_args_list[0].args[0], f"repos/{self.repository}/commits/{self.sha}")
+            with self.store.transaction() as db:
+                db.execute("DELETE FROM story_exports WHERE job=?", (job,))
+                db.execute("UPDATE events SET detail='{' WHERE job=? AND kind='complete'", (job,))
+                db.execute("PRAGMA user_version=7")
+            self.store = Store(self.store.path)
+            with self.assertRaises(Conflict):
+                self.store.story_patch(job, current()["approval"])
+
+    def test_patch_round_trips_missing_newlines_and_crlf(self):
+        sources = {"one.py": "a\nb", "two.py": "first\r\nlast\r\n", "empty.py": ""}
+        changes = {"one.py": "a\nc\n", "two.py": "first\r\nnew", "empty.py": "one\u2028two"}
+        with tempfile.TemporaryDirectory() as root:
+            for path, text in sources.items():
+                (Path(root) / path).write_bytes(text.encode())
+            patch_text = project.unified_patch(sources, changes)
+            subprocess.run(["git", "apply", "-"], cwd=root, input=patch_text.encode(), check=True)
+            for path, text in changes.items():
+                self.assertEqual((Path(root) / path).read_bytes(), text.encode())
 
     def test_build_requires_red_baseline_green_candidate_and_independent_approval(self):
         image = "sha256:" + "f"*64

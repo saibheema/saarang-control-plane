@@ -240,6 +240,23 @@ function detail() {
     act("Reject", "reject");
     act("Replan", "replan");
   }
+  if (job.story && job.state === "complete") {
+    actions.append(button("Download patch", async () => {
+      const result = await request("/story/patch", {id: job.id, approval: job.approval});
+      if (!result) return;
+      const name = "saarang-" + job.id + "-" + job.plan.commit.slice(0, 12) + ".patch";
+      const save = window.webkit?.messageHandlers?.savePatch;
+      if (save) {
+        save.postMessage({name, patch: result.patch});
+        return;
+      }
+      const link = element("a");
+      link.download = name;
+      link.href = URL.createObjectURL(new Blob([result.patch], {type: "text/plain;charset=utf-8"}));
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    }));
+  }
   if (job.state === "publication_pending" && job.draft_sent && data.publishing_enabled) {
     act("Reconcile PR", "reconcile");
   }
@@ -774,7 +791,7 @@ async function send(route, payload, epoch) {
     if (epoch !== stopEpoch) return;
     if (!response.ok) throw new Error(result.error);
     if (route === "/snapshot") sessionStorage.setItem("session", secret);
-    if (route === "/repository/check") {
+    if (route === "/repository/check" || route === "/story/patch") {
       error.hidden = true;
       return result;
     }

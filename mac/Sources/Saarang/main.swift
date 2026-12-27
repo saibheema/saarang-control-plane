@@ -20,6 +20,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
         window.contentView = web
         web.navigationDelegate = self
         web.configuration.userContentController.add(self, name: "status")
+        web.configuration.userContentController.add(self, name: "savePatch")
         status.button?.title = "Saarang"
         let main = NSMenu()
         let application = NSMenuItem()
@@ -133,8 +134,28 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKSc
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame, isFactory(message.frameInfo.request.url),
-              let mode = message.body as? String,
+        guard message.frameInfo.isMainFrame, isFactory(message.frameInfo.request.url) else { return }
+        if message.name == "savePatch" {
+            guard let payload = message.body as? [String: String],
+                  let name = payload["name"], let patch = payload["patch"],
+                  name.range(of: #"^saarang-[0-9]+-[0-9a-f]{12}\.patch$"#, options: .regularExpression) != nil,
+                  patch.hasPrefix("--- a/"), patch.utf8.count <= 1024 * 1024 else {
+                showError("The factory returned an invalid patch. Refresh the story and try again.")
+                return
+            }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = name
+            panel.beginSheetModal(for: window) { [weak self] response in
+                guard response == .OK, let url = panel.url else { return }
+                do {
+                    try Data(patch.utf8).write(to: url, options: .atomic)
+                } catch {
+                    self?.showError("The patch could not be saved. Choose a writable folder.")
+                }
+            }
+            return
+        }
+        guard message.name == "status", let mode = message.body as? String,
               ["on", "off", "pause", "disconnected", "stopping"].contains(mode) else { return }
         status.button?.title = "Saarang · " + mode
     }

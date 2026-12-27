@@ -211,6 +211,29 @@ class Draft(unittest.TestCase):
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
 
+    def test_corrupt_publication_event_cannot_hide_other_jobs(self):
+        self.run_draft()
+        other = self.store.file("Unrelated task")
+        with self.store.transaction() as db:
+            db.execute("UPDATE events SET detail='{' WHERE job=? AND kind='draft'", (self.job,))
+        snapshot = self.store.snapshot()
+        self.assertEqual(snapshot["jobs"][0]["id"], other)
+        self.assertIn("Unreadable", snapshot["jobs"][1]["publication_error"])
+        with self.assertRaises(Conflict):
+            self.store.refresh_pr(self.job, snapshot["jobs"][1]["approval"])
+
+    def test_unreadable_pending_receipt_keeps_other_jobs_visible(self):
+        self.response_lost = True
+        self.assertEqual(self.run_draft()["state"], "publication_pending")
+        other = self.store.file("Unrelated task")
+        for invalid in ("[]", '{"error":NaN}', "{"):
+            with self.store.transaction() as db:
+                db.execute("UPDATE events SET detail=? WHERE job=? AND kind='publication_pending'", (invalid, self.job))
+            snapshot = self.store.snapshot()
+            self.assertEqual(snapshot["jobs"][0]["id"], other)
+            self.assertIn("Unreadable", snapshot["jobs"][1]["publication_error"])
+            json.dumps(snapshot, allow_nan=False)
+
     def test_confirm_missing_is_read_only_and_requires_renewed_approval(self):
         for boundary in ("branch", "draft"):
             with self.subTest(boundary=boundary):

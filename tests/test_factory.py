@@ -56,6 +56,16 @@ class Factory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 factory.create_factory({**self.env, "SAARANG_ORIGIN": url})
 
+    def test_patch_requires_authorization_and_a_completed_story(self):
+        payload = {"id": 1, "approval": "stale"}
+        with self.assertRaises(HTTPError) as denied:
+            self.request("/story/patch", payload, Authorization="")
+        self.assertEqual(denied.exception.code, 403)
+        self.request("/file", {"task": "Sample"})
+        with self.assertRaises(HTTPError) as invalid:
+            self.request("/story/patch", payload)
+        self.assertEqual(invalid.exception.code, 409)
+
     def test_job_does_not_mount_factory_credentials(self):
         job = kube.job("saarang-test", "saarang-worker:local", {"sample.py": "print(1)"}, "python3 sample.py", {})
         pod = job["spec"]["template"]["spec"]

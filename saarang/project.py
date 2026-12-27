@@ -232,6 +232,20 @@ def context(repository, files, active):
     sha = commit["sha"]
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise PlanningError("Invalid repository commit")
+    return branch, sha, commit_sources(repository, commit, files, active)
+
+
+def pinned_sources(repository, sha, files, active):
+    if not re.fullmatch("[0-9a-f]{40}", sha):
+        raise PlanningError("Invalid repository commit")
+    commit = github(f"repos/{repository}/commits/{sha}", active)
+    if commit["sha"] != sha:
+        raise PlanningError("The pinned commit changed")
+    return commit_sources(repository, commit, files, active)
+
+
+def commit_sources(repository, commit, files, active):
+    sha = commit["sha"]
     sources = {}
     if files:
         tree = github(f"repos/{repository}/git/trees/{commit['commit']['tree']['sha']}?recursive=1", active)
@@ -253,7 +267,7 @@ def context(repository, files, active):
         if hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest() != entry["sha"]:
             raise PlanningError("The GitHub contents do not match the pinned blob")
         sources[path] = data.decode()
-    return branch, sha, sources
+    return sources
 
 
 def model(prompt, active, lock_fd):
@@ -637,6 +651,23 @@ def check_settings(plan):
     return config
 
 
+def unified_patch(sources, changes, legacy=False):
+    """Use LF as Git's line separator and mark missing final newlines explicitly."""
+    def lines(text):
+        if legacy:
+            return text.splitlines(True)
+        parts = text.split("\n")
+        return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+    result = []
+    for path in sorted(changes):
+        for line in difflib.unified_diff(lines(sources[path]), lines(changes[path]), "a/" + path, "b/" + path):
+            result.append(line)
+            if not legacy and not line.endswith("\n"):
+                result.append("\n\\ No newline at end of file\n")
+    return "".join(result)
+
+
 def build(ticket, plan, active, lock_fd, track=None, reserve=None):
     """Generate edits only for approved paths. No model output becomes a shell command."""
     config = check_settings(plan)
@@ -661,9 +692,7 @@ def build(ticket, plan, active, lock_fd, track=None, reserve=None):
     if any(not isinstance(text, str) or not text.strip() or len(text.encode()) > 32000 or "\0" in text
            for text in changes.values()):
         raise PlanningError("Invalid candidate text")
-    diff = "".join("".join(difflib.unified_diff(
-        sources[path].splitlines(True), changes[path].splitlines(True), "a/" + path, "b/" + path))
-        for path in sorted(changes))
+    diff = unified_patch(sources, changes)
     if not diff:
         raise PlanningError("The candidate has no changes")
     after = verify({**sources, **changes}, plan, active, lock_fd, track)
