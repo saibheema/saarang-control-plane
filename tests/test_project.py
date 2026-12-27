@@ -60,6 +60,8 @@ class RepositoryWorkflow(unittest.TestCase):
                            "size": len(self.source), "content": base64.b64encode(self.source).decode()}]
         self.plan = {"change": "Trim and case-fold labels", "checks": ["Mixed case", "Leading spaces"],
                      "files": ["labels.py"]}
+        self.reviews = [({"findings": "No defects found"}, {"output_tokens": 3}),
+                        ({"passed": True, "reason": "Verified"}, {"output_tokens": 4})]
 
     def claim(self):
         return self.store.claim(self.store.power("on"), "repository")
@@ -69,7 +71,7 @@ class RepositoryWorkflow(unittest.TestCase):
         self.assertIsNone(self.store.claim(generation))
         with patch.object(linear, "read_current", return_value=self.ticket), \
                 patch.object(project, "github", side_effect=self.responses) as api, \
-                patch.object(project, "model", return_value=(self.plan, {"output_tokens": 10})), \
+                patch.object(project, "model", side_effect=[(self.plan, {"output_tokens": 10}), *self.reviews]), \
                 patch.object(fixture, "plan") as demo:
             token = self.store.claim(generation, "repository")
             self.assertTrue(self.store.run_claim(token))
@@ -79,6 +81,7 @@ class RepositoryWorkflow(unittest.TestCase):
         self.assertEqual(job["state"], "design")
         self.assertEqual(job["plan"]["commit"], self.sha)
         self.assertEqual(job["plan"]["usage"], {"output_tokens": 10})
+        self.assertEqual(job["plan"]["assessment"]["usage"], [{"output_tokens": 3}, {"output_tokens": 4}])
         with patch.object(linear, "read_current", return_value=replace(self.ticket, description="Changed")):
             with self.assertRaises(Conflict):
                 self.store.act(self.job, "approve", job["approval"])
@@ -144,6 +147,51 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaises(project.PlanningError):
                 project.plan(self.ticket, self.repository, lambda: True, 0)
 
+    def test_plan_rejected_by_judge_stays_blocked(self):
+        reviews = [({"findings": "Missing edge case"}, {}), ({"passed": False, "reason": "Cover empty input"}, {})]
+        with patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "github", side_effect=self.responses), \
+                patch.object(project, "model", side_effect=[(self.plan, {}), *reviews]) as model:
+            self.store.run_claim(self.claim())
+        job = self.store.snapshot()["jobs"][0]
+        self.assertEqual(job["state"], "blocked")
+        self.assertEqual(job["plan"]["question"], "Cover empty input")
+        self.assertEqual(job["plan"]["change"], self.plan["change"])
+        self.assertEqual(job["plan"]["commit"], self.sha)
+        with self.assertRaises(project.PlanningError):
+            project.check_settings(job["plan"])
+        self.assertIn("Missing edge case", model.call_args.args[0])
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "approve", job["approval"])
+        self.store.act(self.job, "retry", job["approval"])
+        history = Store(self.store.path).snapshot()
+        blocked = next(event for event in history["events"] if event["kind"] == "blocked")
+        self.assertEqual(blocked["detail"]["assessment"], job["plan"]["assessment"])
+
+    def test_invalid_review_fails_closed(self):
+        for responses in ([({}, {})], [self.reviews[0], ({"passed": "true", "reason": "Yes"}, {})]):
+            with patch.object(project, "model", side_effect=responses):
+                assessment = project.assess("proposed plan", {}, lambda: True, 0)
+            self.assertFalse(assessment["passed"])
+            self.assertIn("error", assessment)
+
+    def test_malformed_judge_events_preserve_critique_and_known_usage(self):
+        usage = {"input_tokens": 20, "output_tokens": 3}
+        def response(text, completion):
+            message = {"item": {"type": "agent_message", "text": text}}
+            return subprocess.CompletedProcess([], 0, json.dumps(message) + "\n" + json.dumps(
+                {"type": "turn.completed", **completion}))
+        critic = response('{"findings":"Check input"}', {"usage": usage})
+        for completion in ({}, {"usage": usage}):
+            judge = response("malformed" if completion else '{"passed":true,"reason":"OK"}', completion)
+            with patch.object(project.shutil, "which", return_value="/test/codex"), \
+                    patch.object(project, "run", side_effect=[critic, judge]):
+                result = project.assess("tested candidate", {}, lambda: True, 0)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["critic"], "Check input")
+            self.assertEqual(result["usage"], [usage, usage] if completion else [usage])
+            self.assertIn("error", result)
+
     def test_direct_story_uses_repository_pipeline_and_requires_verified_approval(self):
         story_id = "11111111-1111-4111-8111-111111111111"
         self.store = Store(self.store.path.with_name("story.sqlite"))
@@ -159,7 +207,7 @@ class RepositoryWorkflow(unittest.TestCase):
                 self.assertTrue(self.store.run_claim(self.store.claim(generation, "repository")))
             observations = [{"exit": code, "checks": {"labels": code == 0}, "case_digest": self.case_digest}
                             for code in (1, 0)]
-            models = [(self.plan, {}), ({"labels.py": fixture.AFTER}, {}), ({"passed": True, "reason": "Verified"}, {})]
+            models = [(self.plan, {}), *self.reviews, ({"labels.py": fixture.AFTER}, {}), *self.reviews]
             with patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
                     patch.object(project, "model", side_effect=models), \
                     patch.object(project, "verify", side_effect=observations), \
@@ -169,6 +217,8 @@ class RepositoryWorkflow(unittest.TestCase):
                 self.store.act(job, "approve", current()["approval"])
                 advance()
                 self.assertEqual(current()["state"], "review")
+                self.assertEqual(current()["evidence"]["critic"], "No defects found")
+                self.assertEqual(current()["evidence"]["review"], "Verified")
                 self.store.act(job, "accept_story", current()["approval"])
                 self.assertEqual(current()["state"], "complete")
                 self.assertIsNone(current()["pr"])
@@ -180,20 +230,54 @@ class RepositoryWorkflow(unittest.TestCase):
                 "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image,
                 "protected": [], "expected_checks": ["labels"], "case_digest": self.case_digest}
         changes = {"labels.py": "def normalize(label):\n    return label.strip().casefold()\n"}
-        for after, approved in ((1, True), (0, False), (0, True)):
-            calls = [(changes, {}), ({"passed": approved, "reason": "Reviewed"}, {})]
+        for after, approved in ((1, True), (0, False), (0, True), (0, "invalid")):
+            calls = [(changes, {}), self.reviews[0], ({"passed": approved, "reason": "Reviewed"}, {})]
             with patch.dict("os.environ", SAARANG_TEST_IMAGE=image), \
                     patch.object(project, "github", side_effect=self.responses), \
                     patch.object(project, "model", side_effect=calls) as model, \
                     patch.object(project, "verify", side_effect=[{"exit": 1}, {"exit": after}]) as verify:
                 result = project.build(self.ticket, plan, lambda: True, 0)
-                self.assertEqual(result["passed"], after == 0 and approved)
+                self.assertEqual(result["passed"], after == 0 and approved is True)
                 self.assertEqual(verify.call_args_list[0].args[0]["labels.py"], self.source.decode())
                 self.assertEqual(verify.call_args_list[1].args[0], changes)
-                self.assertEqual(model.call_count, 1 if after else 2)
+                self.assertEqual(model.call_count, 1 if after else 3)
                 self.assertIn("return label.strip().casefold()", result["diff"])
                 if not after:
                     self.assertNotIn('"passed": false', model.call_args.args[0])
+                    for call in model.call_args_list[1:]:
+                        self.assertIn(result["candidate"], call.args[0])
+                        self.assertIn('"before": {"exit": 1}', call.args[0])
+                        self.assertIn('"after": {"exit": 0}', call.args[0])
+                    self.assertEqual(result["usage"], [{}, {"output_tokens": 3}, {}])
+                    self.assertEqual(result["critic"], "No defects found")
+                    if approved == "invalid":
+                        self.assertIn("judge", result["error"])
+
+    def test_changed_cases_during_review_keep_evidence_but_prevent_approval(self):
+        image = "sha256:" + "f"*64
+        plan = {**self.plan, "repository": self.repository, "commit": self.sha, "branch": "main",
+                "test_command": "python3 -m unittest", "scope": ["labels.py"], "image": image,
+                "protected": [], "expected_checks": ["labels"], "case_digest": self.case_digest}
+        calls = iter([({"labels.py": fixture.AFTER}, {}), self.reviews[0]])
+        def model(*args):
+            response = next(calls, None)
+            if response:
+                return response
+            self.case_file.write_text('{"labels":{"input":"change","expected":"change"}}')
+            return self.reviews[1]
+        with patch.dict("os.environ", SAARANG_TEST_IMAGE=image), \
+                patch.object(project, "github", side_effect=self.responses), \
+                patch.object(project, "model", side_effect=model), \
+                patch.object(project, "verify", side_effect=[{"exit": 1}, {"exit": 0}]):
+            result = project.build(self.ticket, plan, lambda: True, 0)
+        self.assertFalse(result["passed"])
+        self.assertIn("changed during review", result["error"])
+        self.assertEqual(result["review"], "Verified")
+        self.assertEqual(result["critic"], "No defects found")
+        self.assertEqual(result["before"]["exit"], 1)
+        self.assertEqual(result["after"]["exit"], 0)
+        self.assertIn("labels.py", result["diff"])
+        self.assertEqual(result["usage"], [{}, {"output_tokens": 3}, {"output_tokens": 4}])
 
     def test_green_baseline_and_stale_commit_prevent_generation(self):
         image = "sha256:" + "f"*64

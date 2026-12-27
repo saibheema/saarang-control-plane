@@ -35,6 +35,7 @@ async function testReconnect(browser, url) {
           return new Response(null, {status: 403});
         }
         const snapshot = await (await fetchOriginal(path, options)).json();
+        if (window.review) Object.assign(snapshot, window.review);
         return Response.json({...snapshot, factory: true, desktop: false});
       }
       if (path === "/linear/preview") {
@@ -83,6 +84,26 @@ async function testReconnect(browser, url) {
     assert.equal(await page.locator("#status").textContent(), "Factory · off");
     assert.deepEqual(await page.evaluate(() => window.writes), []);
   }
+  await page.evaluate(() => {
+    const plan = {
+      change: "Validate run identity", checks: ["Check mismatch"], question: "Add a malformed response case",
+      usage: {input_tokens: 10, output_tokens: 1},
+      assessment: {passed: false, critic: "Missing case", judge: "Add a malformed response case",
+                   usage: [{input_tokens: 20, output_tokens: 2}, {input_tokens: 30, output_tokens: 3}]}
+    };
+    window.review = {
+      jobs: [{id: 1, task: "Validate evidence", state: "blocked", story: true, repository: "owner/project", plan}],
+      events: [{job: 1, kind: "blocked", detail: plan}, {job: 1, kind: "failed", detail: {usage: [
+        {input_tokens: 40, output_tokens: 4}]}}]
+    };
+  });
+  await click("Jobs");
+  await page.locator(".card").click();
+  await page.getByText("Critic · Missing case").waitFor();
+  await page.getByText("Judge · Blocked · Add a malformed response case").waitFor();
+  assert.equal(await page.getByRole("button", {name: "Approve plan"}).count(), 0);
+  await click("Spend");
+  await page.getByText("Job 1 · 100 input tokens · 10 output tokens · Unpriced").waitFor();
   assert.deepEqual(errors, []);
   await page.close();
 }

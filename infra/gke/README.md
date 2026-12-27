@@ -44,4 +44,6 @@ Mount additional keys in the `saarang-factory` Secret and configure their file p
 
 With a repository configured, Home accepts a story title and acceptance criteria directly. Review the plan, approve the build and inspect the diff and checks. **Accept change** records the approved candidate in the journal. Use the Linear workflow for a tracker-linked draft PR. Both workflows use the same planner, developer, isolated verification and independent reviewer.
 
+The planner and developer each have a separate critic and judge. The critic identifies specific gaps. The judge checks the findings against the story, selected files and available evidence. A blocked plan retains the proposal and findings for revision. A candidate must pass all configured cases before independent review. The journal retains completed checks even if the review fails. **Spend** totals reported model tokens across attempts. Human approval is required for both the plan and the final change.
+
 The pilot has one shared factory token, one journal and one active job at a time. The Kubernetes service account can launch Jobs and read pod logs in its namespace. Keep the namespace dedicated. The full [architecture plan](../../BUILD-PLAN.md) includes device pairing, PostgreSQL run storage, independent test evidence storage and additional providers.

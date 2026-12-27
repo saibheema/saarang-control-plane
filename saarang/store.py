@@ -1250,6 +1250,8 @@ class Store:
             detail = encode(result)
         except Exception as error:
             result = {"error": str(error)}
+            if isinstance(error, project.InvalidModelOutput):
+                result["usage"] = error.usage
             state = "publication_pending" if row["state"] == "publishing" else "failed"
             detail = encode(result)
         with self.transaction() as db:
@@ -1295,6 +1297,8 @@ class Store:
                     raise Conflict("Check the story state before approving")
                 imported = self.repository_input(db, row)
             if imported:
+                if action == "approve" and row["state"] != "design":
+                    raise Conflict("Check the repository plan before approving")
                 if machine["mode"] != "on" or self.stop_requested.is_set():
                     raise Conflict("Turn On before approving a repository job")
                 generation = machine["generation"]

@@ -284,6 +284,13 @@ function detail() {
                   element("pre", job.plan.test_command));
     }
     for (const check of job.plan.checks || []) plan.append(element("p", check, "muted"));
+    if (job.plan.assessment) {
+      const review = job.plan.assessment;
+      plan.append(element("h3", "Plan review"));
+      if (review.critic) plan.append(element("p", "Critic · " + review.critic));
+      if (review.judge) plan.append(element("p", "Judge · " + (review.passed ? "Passed" : "Blocked") + " · " + review.judge));
+      if (review.error) plan.append(element("p", review.error));
+    }
   }
   if (job.linear) {
     if (job.state === "design" || job.state === "review") act("Replan", "replan");
@@ -293,7 +300,6 @@ function detail() {
       plan.append(element("p", "To build, configure SAARANG_TEST_IMAGE and replan this issue."));
       act("Replan", "replan");
     }
-    if (job.evidence?.review) plan.append(element("p", job.evidence.review));
     if (job.publication_error) plan.append(element("p", job.publication_error));
   }
   if (job.story) {
@@ -305,8 +311,15 @@ function detail() {
       plan.append(element("p", "Configure a verification image and replan this story."));
       act("Reject", "reject");
     }
-    if (job.evidence?.review) plan.append(element("p", job.evidence.review));
   }
+  if (job.evidence?.critic) {
+    plan.append(element("h3", "Candidate review"), element("p", "Critic · " + job.evidence.critic));
+    if (job.evidence.review) plan.append(element("p", "Judge · " + (job.evidence.passed ? "Passed" : "Rejected") +
+                                             " · " + job.evidence.review));
+  } else if (job.evidence?.review) {
+    plan.append(element("p", job.evidence.review));
+  }
+  if (job.evidence?.error) plan.append(element("p", job.evidence.error));
   if (job.pr) plan.append(element("p", job.pr, "good"));
   if (job.pr_status === "closed") plan.append(element("p", "Import a newer issue revision to start a follow-up."));
   if (job.base_changed) plan.append(element("p", "The base branch moved. Review the draft against the current base before merging."));
@@ -673,9 +686,16 @@ function render() {
   const report = {
     Activity: () => timeline(null),
     Spend: () => {
-      const calls = data.jobs.filter(job => job.plan?.usage);
+      const usageByJob = new Map();
+      for (const event of data.events) {
+        const detail = event.detail;
+        if (!detail?.usage) continue;
+        const calls = Array.isArray(detail.usage) ? detail.usage : [detail.usage, ...(detail.assessment?.usage || [])];
+        usageByJob.set(event.job, [...(usageByJob.get(event.job) || []), ...calls]);
+      }
+      const calls = data.jobs.filter(job => usageByJob.has(job.id));
       return calls.length ? group("timeline", ...calls.map(job => {
-        const usage = [job.plan.usage, ...(job.evidence?.usage || [])];
+        const usage = usageByJob.get(job.id);
         const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
         return element("p", (job.linear?.identifier || "Job " + job.id) + " · " + total("input_tokens") +
                        " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
