@@ -141,6 +141,78 @@ class Draft(unittest.TestCase):
         self.assertEqual(self.run_draft("reconcile")["state"], "draft")
         self.assertEqual(len(self.writes), 4)
 
+    def test_unsafe_continuation_stops_before_provider_reads(self):
+        self.response_lost = True
+        self.run_draft()
+        for app_id, head, sent in [(1, self.head, 1), (1, None, 0), (None, self.head, 0),
+                                   (0, self.head, 0), (1, "", 0), (1, "invalid", 0)]:
+            with self.subTest(app_id=app_id, head=head, sent=sent):
+                with self.store.transaction() as db:
+                    db.execute("UPDATE draft_intents SET app_id=?,head=?,pr_sent=?", (app_id, head, sent))
+                job = self.store.snapshot()["jobs"][0]
+                self.assertFalse(job["can_continue"])
+                with patch.object(linear, "read_current") as read, patch.object(project, "context") as context, \
+                        patch.object(publish, "api") as api:
+                    with self.assertRaisesRegex(Conflict, "recorded branch"):
+                        self.store.act(self.job, "continue_draft", job["approval"])
+                    read.assert_not_called()
+                    context.assert_not_called()
+                    api.assert_not_called()
+                self.assertEqual(self.store.snapshot()["jobs"][0], job)
+
+    def test_continuation_requires_original_intent_and_linear_metadata(self):
+        self.response_lost = True
+        self.run_draft()
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET pr_sent=0,branch='saarang/other'")
+        job = self.store.snapshot()["jobs"][0]
+        self.assertFalse(job["can_continue"])
+        with patch.object(linear, "read_current") as read:
+            with self.assertRaisesRegex(Conflict, "branch differs"):
+                self.store.act(self.job, "continue_draft", job["approval"])
+            self.store.power("off")
+            with self.store.transaction() as db:
+                db.execute("DELETE FROM linear_inputs")
+            job = self.store.snapshot()["jobs"][0]
+            with self.assertRaisesRegex(Conflict, "Missing Linear"):
+                self.store.act(self.job, "continue_draft", job["approval"])
+            read.assert_not_called()
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
+
+    def test_continuation_rechecks_changed_intent_after_preflight(self):
+        self.response_lost = True
+        self.run_draft()
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET pr_sent=0")
+        job = self.store.snapshot()["jobs"][0]
+        self.assertTrue(job["can_continue"])
+
+        def change_head(*args):
+            with self.store.transaction() as db:
+                db.execute("UPDATE draft_intents SET head=?", ("c"*40,))
+            return "main", self.base, self.sources
+
+        with patch.object(project, "context", side_effect=change_head):
+            with self.assertRaisesRegex(Conflict, "Draft intent changed"):
+                self.store.act(self.job, "continue_draft", job["approval"])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
+        self.assertEqual(len(self.writes), 4)
+
+    def test_worker_rechecks_continuation_before_provider_reads(self):
+        self.response_lost = True
+        self.run_draft()
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET pr_sent=0")
+        job = self.store.snapshot()["jobs"][0]
+        self.store.act(self.job, "continue_draft", job["approval"])
+        with self.store.transaction() as db:
+            db.execute("UPDATE draft_intents SET pr_sent=1")
+        with patch.object(linear, "read_current") as read, patch.object(publish, "api") as api:
+            self.store.run_claim(self.store.claim(self.generation, "repository"))
+            read.assert_not_called()
+            api.assert_not_called()
+        self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "publication_pending")
+
     def test_missing_head_cannot_erase_a_possible_pr(self):
         self.response_lost = True
         self.run_draft()

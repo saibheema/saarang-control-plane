@@ -147,6 +147,31 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaises(project.PlanningError):
                 project.plan(self.ticket, self.repository, lambda: True, 0)
 
+    def test_unready_jobs_cannot_start_publication_preflight(self):
+        ticket = replace(self.ticket, description="", updated_at="2026-12-02T12:00:00Z")
+        self.store.import_linear(ticket, self.repository)
+        self.store.power("on")
+        with patch.dict("os.environ", SAARANG_PUBLISH="1", SAARANG_GITHUB_BOT="saarang[bot]"), \
+                patch.object(linear, "read_current", return_value=ticket) as read, \
+                patch.object(project, "context") as context:
+            job = self.store.snapshot()["jobs"][0]
+            with self.assertRaisesRegex(Conflict, "verified Linear candidate"):
+                self.store.act(self.job, "publish", job["approval"])
+            read.assert_not_called()
+            context.assert_not_called()
+            self.store.run_claim(self.claim())
+            read.reset_mock()
+            context.reset_mock()
+            job = self.store.snapshot()["jobs"][0]
+            self.assertEqual(job["state"], "blocked")
+            with self.assertRaisesRegex(Conflict, "verified Linear candidate"):
+                self.store.act(self.job, "publish", job["approval"])
+            with self.assertRaisesRegex(Conflict, "pending draft"):
+                self.store.act(self.job, "continue_draft", job["approval"])
+            read.assert_not_called()
+            context.assert_not_called()
+            self.assertEqual(self.store.snapshot()["jobs"][0], job)
+
     def test_plan_rejected_by_judge_stays_blocked(self):
         reviews = [({"findings": "Missing edge case"}, {}), ({"passed": False, "reason": "Cover empty input"}, {})]
         with patch.object(linear, "read_current", return_value=self.ticket), \

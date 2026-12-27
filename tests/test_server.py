@@ -746,6 +746,27 @@ class Desktop(unittest.TestCase):
         self.assertTrue(ready.wait(2))
         thread.join()
 
+    def test_unready_publication_returns_conflict(self):
+        team = "11111111-1111-4111-8111-111111111111"
+        ticket = linear.Ticket(team, "alpha", "TEST-1", "Fix labels", "",
+                               "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
+        with patch.dict("os.environ", SAARANG_PUBLISH="1", SAARANG_GITHUB_BOT="saarang[bot]",
+                        LINEAR_TEAM_ID=team, SAARANG_REPOSITORY="owner/project",
+                        SAARANG_PLAN_FILES="labels.py", SAARANG_TEST_COMMAND="python3 -m unittest"), \
+                patch.object(linear, "read_current", return_value=ticket) as read:
+            store = self.server.runner.store
+            store.import_linear(ticket, "owner/project")
+            store.run_claim(store.claim(store.power("on"), "repository"))
+            job = store.snapshot()["jobs"][0]
+            self.assertEqual(job["state"], "blocked")
+            read.reset_mock()
+            for action, message in [("publish", "verified Linear candidate"), ("continue_draft", "pending draft")]:
+                with self.assertRaises(HTTPError) as error:
+                    self.request("/act", {"action": action, "id": job["id"], "approval": job["approval"]})
+                self.assertEqual(error.exception.code, 409)
+                self.assertIn(message, error.exception.read().decode())
+            read.assert_not_called()
+
     def test_new_delivery_preserves_takeover(self):
         task = {"task": fixture.TASK, "ticket": "ABC-1"}
         job = self.request("/file", task)["jobs"][0]

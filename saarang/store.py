@@ -202,6 +202,12 @@ def check_story_review(db, row):
     raise Conflict("The candidate differs from its recorded review")
 
 
+def can_continue_draft(intent):
+    return bool(intent and type(intent["app_id"]) is int and intent["app_id"] > 0
+                and isinstance(intent["head"], str) and re.fullmatch("[0-9a-f]{40}", intent["head"])
+                and intent["pr_sent"] in (0, 2, 3))
+
+
 def story_export_digest(db, row, patch):
     """Bind the exact patch, completed job and acceptance event without the live power generation."""
     check_story_review(db, row)
@@ -1338,24 +1344,41 @@ class Store:
             raise Conflict("The publication branch differs from the approved intent")
         return intent
 
-    def _publish(self, row, ticket, repository, active):
+    def check_draft_continuation(self, db, row):
+        if row["state"] != "publication_pending":
+            raise Conflict("Check the pending draft before continuing.")
+        if not row["ticket"].startswith("linear:") or not self.linear_input(db, row):
+            raise Conflict("Missing Linear revision metadata")
+        intent = self.draft_intent(db, row, json.loads(row["plan"]), json.loads(row["evidence"]))
+        if not publish.enabled() or not can_continue_draft(intent):
+            raise Conflict("Check the recorded branch before continuing")
+        return intent
+
+    def queued_intent(self, db, row, plan, evidence):
         if not publish.enabled():
             raise Conflict("Enable GitHub App publication before reconciling")
+        intent = self.draft_intent(db, row, plan, evidence)
+        action = row["previous"]
+        queued = db.execute("SELECT detail FROM events WHERE job=? AND kind='publish_pending' "
+                            "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+        if (not queued or event_fields(queued["detail"]).get("action") != action
+                or action not in ("publish", "continue_draft", "reconcile")
+                or (action == "reconcile" and intent["pr_sent"] not in (1, 2, 3))
+                or (action == "publish" and (intent["head"] or intent["pr_sent"]))
+                or (action == "continue_draft" and not can_continue_draft(intent))):
+            raise Conflict("The draft intent differs from the approved action")
+        return intent
+
+    def _publish(self, row, ticket, repository, active, approved_intent):
         plan = json.loads(row["plan"])
         evidence = json.loads(row["evidence"])
         publish.validate(plan, evidence, repository)
         with self.transaction() as db:
-            intent = self.draft_intent(db, row, plan, evidence)
-            action = row["previous"]
-            queued = db.execute("SELECT detail FROM events WHERE job=? AND kind='publish_pending' "
-                                "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
-            if (not queued or event_fields(queued["detail"]).get("action") != action
-                    or action not in ("publish", "continue_draft", "reconcile")
-                    or (action == "reconcile" and intent["pr_sent"] not in (1, 2, 3))
-                    or (action == "publish" and (intent["head"] or intent["pr_sent"]))
-                    or (action == "continue_draft" and (not intent["head"] or intent["pr_sent"] not in (0, 2, 3)))):
-                raise Conflict("The draft intent differs from the approved action")
+            intent = self.queued_intent(db, row, plan, evidence)
+            if intent != approved_intent:
+                raise Conflict("Draft intent changed during publication")
 
+        action = row["previous"]
         if action != "reconcile":
             project.check_settings(plan)
 
@@ -1447,6 +1470,8 @@ class Store:
             if row["ticket"].startswith(("linear:", "story:")):
                 with self.transaction() as db:
                     imported = self.repository_input(db, row)
+                    if row["state"] == "publishing":
+                        intent = self.queued_intent(db, row, json.loads(row["plan"]), json.loads(row["evidence"]))
                 if not imported:
                     raise Conflict("Missing Linear revision metadata")
                 def active():
@@ -1470,7 +1495,7 @@ class Store:
                     if current != ticket:
                         raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
                 if row["state"] == "publishing":
-                    result = self._publish(row, ticket, imported["repository"], active)
+                    result = self._publish(row, ticket, imported["repository"], active, intent)
                     state = "draft"
                 elif row["state"] == "planning":
                     result = project.plan(ticket, imported["repository"], active, lock_fd, reserve)
@@ -1537,6 +1562,7 @@ class Store:
         generation = None
         app_id = None
         patch = None
+        continuation = None
         if action in ("approve", "publish", "continue_draft", "accept_story"):
             if action in ("publish", "continue_draft") and not publish.enabled():
                 raise Conflict("Enable GitHub App publication before requesting a draft")
@@ -1548,6 +1574,10 @@ class Store:
                 if row["ticket"].startswith("story:") and (action, row["state"]) not in (
                         ("approve", "design"), ("accept_story", "review")):
                     raise Conflict("Check the story state before approving")
+                if action == "publish" and (row["state"] != "review" or not row["ticket"].startswith("linear:")):
+                    raise Conflict("Review a verified Linear candidate before publishing.")
+                if action == "continue_draft":
+                    continuation = self.check_draft_continuation(db, row)
                 if action == "accept_story":
                     check_story_review(db, row)
                 imported = self.repository_input(db, row)
@@ -1586,7 +1616,7 @@ class Store:
                 if not active():
                     raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
-            return self._act(job_id, action, expected, task, generation, app_id, patch)
+            return self._act(job_id, action, expected, task, generation, app_id, patch, continuation)
 
     def story_patch(self, job_id, expected):
         with self.transaction() as db:
@@ -1673,7 +1703,7 @@ class Store:
                   {"branch": intent["branch"],
                   "expected_head": intent["head"], "remote_head": head, "draft_requested": bool(intent["pr_sent"])})
 
-    def _act(self, job_id, action, expected, task, generation=None, app_id=None, patch=None):
+    def _act(self, job_id, action, expected, task, generation=None, app_id=None, patch=None, continuation=None):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)
@@ -1710,11 +1740,8 @@ class Store:
                            (job_id, row["revision"], approved, branch, publish.bot_login(), app_id))
                 target = "publish_pending"
             elif action == "continue_draft" and state == "publication_pending":
-                if not publish.enabled() or not db.execute(
-                        "SELECT 1 FROM draft_intents WHERE job=? AND app_id IS NOT NULL "
-                        "AND head IS NOT NULL AND pr_sent IN (0,2,3)",
-                        (job_id,)).fetchone():
-                    raise Conflict("Check the recorded branch before continuing")
+                if self.check_draft_continuation(db, row) != continuation:
+                    raise Conflict("Draft intent changed. Refresh before continuing.")
                 target = "publish_pending"
             elif action == "abandon" and state == "publication_pending":
                 if not db.execute("DELETE FROM draft_intents WHERE job=? AND head IS NULL AND pr_sent=0",
@@ -1891,8 +1918,11 @@ class Store:
                     job["draft_head"] = intent["head"] if intent else None
                     job["draft_sent"] = bool(intent and intent["pr_sent"])
                     job["branch_sent"] = bool(intent and intent["head"])
-                    job["can_continue"] = bool(intent and intent["app_id"] and intent["head"]
-                                               and intent["pr_sent"] in (0, 2, 3))
+                    try:
+                        self.check_draft_continuation(db, row)
+                        job["can_continue"] = True
+                    except (Conflict, TypeError, ValueError):
+                        job["can_continue"] = False
                     job["can_retire"] = bool(intent and intent["head"] and not intent["pr_sent"])
                     last = db.execute("SELECT detail FROM events WHERE job=? AND kind='publication_pending' "
                                       "ORDER BY id DESC", (row["id"],)).fetchone()
