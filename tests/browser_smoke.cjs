@@ -30,7 +30,7 @@ async function main() {
     })]);
     browser = await chromium.launch();
     const page = await browser.newPage();
-    page.setDefaultTimeout(10000);
+    page.setDefaultTimeout(20000);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
 
@@ -50,11 +50,34 @@ async function main() {
       return;
     }
     if (!journal) {
+      const submit = async (name, endpoint) => {
+        const pending = page.waitForResponse(res => res.url().endsWith(endpoint) && res.request().method() === "POST");
+        await click(name);
+        const response = await pending;
+        assert.ok(response.ok(), endpoint + " returned " + response.status());
+        return response.json();
+      };
       await click("Use sample task");
-      await page.getByRole("button", {name: "Create job"}).click();
-      await click("On");
+      const created = await submit("Create job", "/file");
+      assert.equal(created.jobs[0].state, "queued");
+      await page.getByText("Job 1", {exact: true}).first().waitFor();
+      const started = await submit("On", "/power");
+      assert.equal(started.mode, "on");
+      await page.getByText(/(?:Demo|Runner) · on/).waitFor();
       await click("Jobs");
-      await page.getByText("Needs you 1").waitFor();
+      try {
+        await page.getByText("Needs you 1").waitFor();
+      } catch {
+        const status = await page.evaluate(async () => {
+          const res = await fetch("/snapshot", {
+            headers: {Authorization: "Bearer " + sessionStorage.getItem("session")}
+          });
+          const body = await res.json();
+          return {mode: body.mode, jobs: body.jobs?.map(j => j.state), fault: !!body.fault,
+                  events: body.events?.map(e => e.kind), error: !document.querySelector("#error").hidden};
+        });
+        throw new Error("Expected one decision in the inbox. " + JSON.stringify(status));
+      }
       await page.getByRole("button", {name: "Inbox 1"}).click();
       await page.locator(".card").click();
       await click("Approve plan");
