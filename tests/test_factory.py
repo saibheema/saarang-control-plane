@@ -64,6 +64,12 @@ class Factory(unittest.TestCase):
         self.assertTrue(pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"])
         self.assertEqual(job["spec"]["backoffLimit"], 0)
 
+    def test_worker_requires_complete_output_frame(self):
+        self.assertEqual(kube.observation("SAARANG:6:MTIzNDU2:END\n"), "123456")
+        for log in ("SAARANG:6:MTIz:END\n", "SAARANG:6:MTIzNDU2", "SAARANG:6:MTIzNDU2:END"):
+            with self.assertRaises(kube.WorkerError):
+                kube.observation(log)
+
     def test_worker_cancelled_before_creation_is_not_dispatched(self):
         with patch.dict("os.environ", SAARANG_KUBE_IMAGE="saarang-worker:local"), \
                 patch.object(kube, "paths", return_value=("/jobs", "/pods")), \

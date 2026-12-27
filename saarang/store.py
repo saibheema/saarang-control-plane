@@ -1290,6 +1290,9 @@ class Store:
                 row = find(db, job_id)
                 if approval(row, machine["generation"]) != expected:
                     raise Conflict("Job changed. Refresh before acting.")
+                if row["ticket"].startswith("story:") and (action, row["state"]) not in (
+                        ("approve", "design"), ("accept_story", "review")):
+                    raise Conflict("Check the story state before approving")
                 imported = self.repository_input(db, row)
             if imported:
                 if machine["mode"] != "on" or self.stop_requested.is_set():

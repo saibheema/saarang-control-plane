@@ -1,6 +1,7 @@
 """Run one configured test command in a disposable, credential-free Kubernetes Job."""
 import base64
 import json
+import os
 import resource
 import subprocess
 import sys
@@ -29,10 +30,11 @@ def main():
                                 stdout=output, stderr=subprocess.DEVNULL,
                                 env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp",
                                      "PYTHONDONTWRITEBYTECODE": "1"}, timeout=30)
-        if result.returncode or output.tell() > limit:
+        if result.returncode or os.fstat(output.fileno()).st_size > limit:
             return 1
         output.seek(0)
-        print("SAARANG:" + base64.b64encode(output.read()).decode())
+        data = output.read(limit + 1)
+        print(f"SAARANG:{len(data)}:{base64.b64encode(data).decode()}:END")
         return 0
 
 

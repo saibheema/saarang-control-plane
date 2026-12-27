@@ -100,9 +100,9 @@ def cleanup(name, target, confirm_absent=False):
                 or metadata["uid"] != target.get("uid", metadata["uid"])):
             raise WorkerError("Worker identity changed")
         api(path, "DELETE", {"propagationPolicy": "Foreground", "preconditions": {"uid": metadata["uid"]}})
-    elif not target.get("uid") and not confirm_absent:
+    elif target.get("submitted") and not target.get("uid") and not confirm_absent:
         raise WorkerError("Kubernetes creation unconfirmed. Check the Job before acknowledging absence.")
-    if confirm_absent and not target.get("uid") and time.time() < target["submitted"] + 180:
+    if confirm_absent and not target.get("uid") and time.time() < target.get("submitted", 0) + 180:
         raise WorkerError("Wait for the Kubernetes Job deadline before confirming absence")
     deadline = time.monotonic() + docker_timeout(15)
     while time.monotonic() < deadline:
@@ -112,13 +112,25 @@ def cleanup(name, target, confirm_absent=False):
     raise WorkerError("Kubernetes worker termination unconfirmed")
 
 
+def observation(log):
+    if not log or not log.endswith(":END\n"):
+        raise WorkerError("Missing complete worker output")
+    prefix, length, payload, _ = log[:-1].split(":")
+    if prefix != "SAARANG" or not length.isdigit():
+        raise WorkerError("Unexpected worker output")
+    decoded = base64.b64decode(payload, validate=True)
+    if len(decoded) != int(length) or len(decoded) > 256 * 1024:
+        raise WorkerError("Worker output length mismatch")
+    return decoded.decode()
+
+
 def execute(files, command, value, active, track):
     image = os.environ["SAARANG_KUBE_IMAGE"]
     if not re.fullmatch(r"[a-z0-9./_-]+@sha256:[0-9a-f]{64}", image) and image != "saarang-worker:local":
         raise WorkerError("Use a pinned Kubernetes worker image")
     jobs, pods = paths()
     name = "saarang-" + uuid.uuid4().hex
-    target = {"kind": "kubernetes", "jobs": jobs, "owner": uuid.uuid4().hex, "submitted": time.time()}
+    target = {"kind": "kubernetes", "jobs": jobs, "owner": uuid.uuid4().hex}
     request = job(name, image, files, command, value, target["owner"])
     if not active():
         raise WorkerError("Worker cancelled")
@@ -129,6 +141,8 @@ def execute(files, command, value, active, track):
         with track.__self__.dispatch_lock:
             if not active():
                 raise WorkerError("Worker cancelled")
+            target["submitted"] = time.time()
+            track(name, True, target)
             attempted = True
             try:
                 created = api(jobs, "POST", request)
@@ -151,9 +165,7 @@ def execute(files, command, value, active, track):
                                                   for ref in matching[0]["metadata"]["ownerReferences"]):
                     raise WorkerError("Unexpected test pod")
                 log = api(pods + "/" + matching[0]["metadata"]["name"] + "/log?container=test")
-                if not log or not log.startswith("SAARANG:"):
-                    raise WorkerError("Missing complete worker output")
-                return base64.b64decode(log[8:].strip(), validate=True).decode()
+                return observation(log)
             time.sleep(0.3)
         raise WorkerError("Worker cancelled or timed out")
     finally:

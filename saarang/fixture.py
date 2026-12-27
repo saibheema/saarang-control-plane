@@ -34,9 +34,11 @@ def plan(task):
 
 def verify(source, lock_fd=None, active=None, track=None):
     if os.environ.get("SAARANG_KUBE_IMAGE"):
-        from . import kube
+        from . import kube, project
         files = {"labels.py": source, "acceptance.py": KUBE_TEST}
-        output = json.loads(kube.execute(files, "python3 acceptance.py", INPUTS, active, track))
+        output = project.observation(kube.execute(files, "python3 acceptance.py", INPUTS, active, track))
+        if not isinstance(output, list) or not all(isinstance(label, str) for label in output):
+            raise kube.WorkerError("Expected an array of normalized labels")
         checks = [actual == expected for actual, expected in zip(output, EXPECTED, strict=True)]
         return {"exit": int(not all(checks)), "checks": checks, "output": ""}
     with tempfile.TemporaryDirectory(prefix="saarang-") as directory:

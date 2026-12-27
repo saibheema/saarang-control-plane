@@ -15,6 +15,8 @@ let polling = false;
 let stopEpoch = 0;
 let stopping = false;
 let connected = false;
+let authenticating = false;
+let loaded = false;
 const states = {
   queued: "Queued", planning: "Planning", design: "Approve plan",
   approved: "Ready to build", building: "Building", review: "Review candidate",
@@ -71,7 +73,7 @@ function card(job) {
 
 function home() {
   if (data.factory && data.repository) {
-    if (view.querySelector(".composer")) return;
+    if (view.querySelector(".composer")?.dataset.repository === data.repository) return;
     const title = element("input");
     title.setAttribute("aria-label", "Story title");
     title.placeholder = "Task, story or feature";
@@ -81,6 +83,7 @@ function home() {
     description.placeholder = "Describe the change and acceptance criteria";
     const repository = data.repository;
     const panel = group("panel composer", element("h2", data.repository), title, description);
+    panel.dataset.repository = repository;
     const create = button("Create story", async () => {
       if (!title.value.trim() || !description.value.trim()) {
         (title.value.trim() ? description : title).focus();
@@ -88,14 +91,14 @@ function home() {
       }
       create.disabled = true;
       try {
-        const bytes = new TextEncoder().encode(JSON.stringify([repository, title.value, description.value]));
+        const fields = {title: title.value.trim(), description: description.value.trim()};
+        const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
         const key = "story:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
-        const delivery = sessionStorage.getItem(key) || crypto.randomUUID();
-        sessionStorage.setItem(key, delivery);
-        const result = await request("/story", {delivery, repository,
-          title: title.value, description: description.value});
+        const delivery = localStorage.getItem(key) || crypto.randomUUID();
+        localStorage.setItem(key, delivery);
+        const result = await request("/story", {delivery, repository, ...fields});
         if (result) {
-          sessionStorage.removeItem(key);
+          localStorage.removeItem(key);
           openJob(result.jobs.find(job => job.ticket === "story:" + delivery).id);
         }
       } finally {
@@ -113,7 +116,7 @@ function home() {
     view.replaceChildren(element("h1", "What should Saarang build?"), panel);
     return;
   }
-  if (view.querySelector(".composer")) return;
+  if (view.querySelector(".composer:not([data-repository])")) return;
   const task = element("textarea");
   const delivery = crypto.randomUUID();
   const execution = element("select");
@@ -289,9 +292,12 @@ function detail() {
   }
   if (job.story) {
     plan.append(element("p", job.repository, "muted"));
+    if (job.state === "design") {
+      act("Replan", "replan");
+    }
     if (job.state === "design" && !job.plan?.image) {
       plan.append(element("p", "Configure a verification image and replan this story."));
-      act("Replan", "replan");
+      act("Reject", "reject");
     }
     if (job.evidence?.review) plan.append(element("p", job.evidence.review));
   }
@@ -382,6 +388,7 @@ function linearPreview() {
       headers: {"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
       signal: AbortSignal.timeout(60000)
     });
+    if (authRejected(response)) throw new Error("Check the factory access token.");
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
     return result;
@@ -630,6 +637,10 @@ function repositories() {
 function render() {
   const status = stopping ? "stopping" : connected ? data.mode : "disconnected";
   window.webkit?.messageHandlers?.status?.postMessage(status);
+  if (!loaded) {
+    document.querySelector("#status").textContent = "Disconnected";
+    return;
+  }
   document.querySelector("#title").textContent = page === "Job" ? "Job " + selected : page;
   document.querySelector("#count").textContent = data.jobs.filter(inbox).length || "";
   document.querySelector("#status").textContent =
@@ -669,7 +680,7 @@ function render() {
 }
 
 function request(route, payload) {
-  if (!secret || (route !== "/snapshot" && !connected && payload?.mode !== "off")) {
+  if (!secret || (route !== "/snapshot" && (!loaded || (!connected && payload?.mode !== "off")))) {
     if (payload?.mode) {
       error.textContent = "Connect to the factory before sending power commands.";
       error.hidden = false;
@@ -694,6 +705,19 @@ function request(route, payload) {
   return pending;
 }
 
+function authRejected(response) {
+  if (response.status !== 401 && response.status !== 403) return false;
+  sessionStorage.removeItem("session");
+  secret = null;
+  loaded = false;
+  connected = false;
+  stopping = false;
+  error.textContent = "Check the factory access token.";
+  error.hidden = false;
+  connect();
+  return true;
+}
+
 async function send(route, payload, epoch) {
   const headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"};
   try {
@@ -701,18 +725,10 @@ async function send(route, payload, epoch) {
       method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
       signal: AbortSignal.timeout(payload?.mode === "off" ? 60000 : 15000)
     });
+    if (epoch !== stopEpoch) return;
+    if (authRejected(response)) return;
     const result = await response.json();
     if (epoch !== stopEpoch) return;
-    if (response.status === 401 || response.status === 403) {
-      sessionStorage.removeItem("session");
-      secret = null;
-      connected = false;
-      stopping = false;
-      error.textContent = "Check the factory access token.";
-      error.hidden = false;
-      connect();
-      return;
-    }
     if (!response.ok) throw new Error(result.error);
     if (route === "/snapshot") sessionStorage.setItem("session", secret);
     if (route === "/repository/check") {
@@ -728,6 +744,7 @@ async function send(route, payload, epoch) {
     }
     const changed = !connected || JSON.stringify(data) !== JSON.stringify(result);
     connected = true;
+    loaded = true;
     data = result;
     if (payload) error.hidden = true;
     if (changed || payload) render();
@@ -776,8 +793,10 @@ function connect() {
   form.onsubmit = async event => {
     event.preventDefault();
     submit.disabled = true;
+    authenticating = true;
     secret = field.value.trim();
     const result = await request("/snapshot");
+    authenticating = false;
     if (!result) {
       secret = null;
       connect();
@@ -793,4 +812,4 @@ function connect() {
 }
 if (secret) request("/snapshot");
 else connect();
-setInterval(() => { if (secret) request("/snapshot"); }, 750);
+setInterval(() => { if (secret && !authenticating) request("/snapshot"); }, 750);
