@@ -22,6 +22,10 @@ class Rejected(WorkerError):
     """The API rejected admission before creating a Job."""
 
 
+class PendingCreation(WorkerError):
+    """The Job may still be created after the client has lost its response."""
+
+
 def api(path, method="GET", body=None):
     from .project import docker_timeout
     token = (SERVICE / "token").read_text().strip()
@@ -85,7 +89,7 @@ def job(name, image, files, command, value, owner=None):
                      "template": {"metadata": {"labels": labels}, "spec": pod}}}
 
 
-def cleanup(name, target, confirm_absent=False):
+def cleanup(name, target, confirm_absent=False, track=None):
     from .project import docker_timeout
     jobs, pods = paths()
     if not re.fullmatch(r"saarang-[0-9a-f]{32}", name) or target["jobs"] != jobs:
@@ -99,9 +103,14 @@ def cleanup(name, target, confirm_absent=False):
         if (metadata["labels"].get("saarang-owner") != target["owner"]
                 or metadata["uid"] != target.get("uid", metadata["uid"])):
             raise WorkerError("Worker identity changed")
+        if not target.get("uid"):
+            if not track:
+                raise WorkerError("Cannot record the recovered Job identity")
+            target["uid"] = metadata["uid"]
+            track(name, True, target)
         api(path, "DELETE", {"propagationPolicy": "Foreground", "preconditions": {"uid": metadata["uid"]}})
     elif target.get("submitted") and not target.get("uid") and not confirm_absent:
-        raise WorkerError("Kubernetes creation unconfirmed. Check the Job before acknowledging absence.")
+        raise PendingCreation("Kubernetes creation unconfirmed. Check the Job before acknowledging absence.")
     if confirm_absent and not target.get("uid") and time.time() < target.get("submitted", 0) + 180:
         raise WorkerError("Wait for the Kubernetes Job deadline before confirming absence")
     deadline = time.monotonic() + docker_timeout(15)
@@ -115,13 +124,16 @@ def cleanup(name, target, confirm_absent=False):
 def observation(log):
     if not log or not log.endswith(":END\n"):
         raise WorkerError("Missing complete worker output")
-    prefix, length, payload, _ = log[:-1].split(":")
-    if prefix != "SAARANG" or not length.isdigit():
+    fields = log[:-1].split(":")
+    if len(fields) != 4 or fields[0] != "SAARANG" or not fields[1].isdigit() or len(fields[1]) > 6:
         raise WorkerError("Unexpected worker output")
-    decoded = base64.b64decode(payload, validate=True)
-    if len(decoded) != int(length) or len(decoded) > 256 * 1024:
-        raise WorkerError("Worker output length mismatch")
-    return decoded.decode()
+    try:
+        decoded = base64.b64decode(fields[2], validate=True)
+        if not decoded or len(decoded) != int(fields[1]) or len(decoded) > 256 * 1024:
+            raise WorkerError("Worker output length mismatch")
+        return decoded.decode()
+    except ValueError as error:
+        raise WorkerError("Invalid worker output") from error
 
 
 def execute(files, command, value, active, track):
@@ -170,5 +182,5 @@ def execute(files, command, value, active, track):
         raise WorkerError("Worker cancelled or timed out")
     finally:
         if attempted:
-            cleanup(name, target)
+            cleanup(name, target, track=track)
         track(name, False)

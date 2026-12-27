@@ -485,7 +485,7 @@ def owned_worker(docker, name, target):
 def cleanup(name, target, track=None, confirm_absent=False):
     if target and target.get("kind") == "kubernetes":
         from . import kube
-        kube.cleanup(name, target, confirm_absent)
+        kube.cleanup(name, target, confirm_absent, track)
         return
     docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
     if not docker or not target or not re.fullmatch(r"saarang-[0-9a-f]{32}", name):

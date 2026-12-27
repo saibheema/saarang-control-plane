@@ -71,6 +71,10 @@ function card(job) {
   return node;
 }
 
+function trim(text) {
+  return text.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "");
+}
+
 function home() {
   if (data.factory && data.repository) {
     if (view.querySelector(".composer")?.dataset.repository === data.repository) return;
@@ -85,13 +89,13 @@ function home() {
     const panel = group("panel composer", element("h2", data.repository), title, description);
     panel.dataset.repository = repository;
     const create = button("Create story", async () => {
-      if (!title.value.trim() || !description.value.trim()) {
-        (title.value.trim() ? description : title).focus();
+      if (!trim(title.value) || !trim(description.value)) {
+        (trim(title.value) ? description : title).focus();
         return;
       }
       create.disabled = true;
       try {
-        const fields = {title: title.value.trim(), description: description.value.trim()};
+        const fields = {title: trim(title.value), description: trim(description.value)};
         const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
         const key = "story:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
         const delivery = localStorage.getItem(key) || crypto.randomUUID();
@@ -321,7 +325,7 @@ function detail() {
     revision.setAttribute("aria-label", "Revised task");
     const submit = button("Submit revision", async () => {
       const result = await request("/act", {
-        id: job.id, action: "revise", approval: original, task: revision.value
+        id: job.id, action: "revise", approval: original, task: revision.value.replace(/\r\n/g, "\n")
       });
       if (result) {
         view.replaceChildren();
@@ -517,7 +521,6 @@ function linearPreview() {
     const status = element("p");
     const create = button("Create Linear issue", async () => {
       // Match Python str.strip() before validation, fingerprinting and submission.
-      const trim = text => text.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "");
       const fields = {title: trim(title.value), description: trim(description.value)};
       if (!fields.title || !fields.description) {
         status.textContent = "Enter a title and acceptance criteria.";
@@ -672,9 +675,16 @@ function render() {
                        " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
       })) : element("p", "No recorded model calls.");
     },
-    Health: () => element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
-      (data.factory ? " · Factory service" : " · Local SQLite · " +
-        (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture")))
+    Health: () => {
+      const health = group("timeline", element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+        (data.factory ? " · Factory service" : " · Local SQLite · " +
+          (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
+      for (const name of data.pending_workers || []) {
+        health.append(element("p", name + " · Check the Job and its pods in Kubernetes before confirming absence."));
+        health.append(button("Confirm Job absence", () => request("/worker/acknowledge", {name})));
+      }
+      return health;
+    }
   };
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }
@@ -707,6 +717,7 @@ function request(route, payload) {
 
 function authRejected(response) {
   if (response.status !== 401 && response.status !== 403) return false;
+  stopEpoch++;
   sessionStorage.removeItem("session");
   secret = null;
   loaded = false;

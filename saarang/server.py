@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import cloud, fixture, inbox, linear, project, publish, workspace
+from . import cloud, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -62,7 +62,11 @@ class Runner:
                     if target and target.get("container"):
                         project.cleanup(name, target, self.store.track_worker)
                 self.wait_worker()
-                self.cleanup_workers()
+                try:
+                    self.cleanup_workers()
+                except kube.PendingCreation:
+                    # Remain Off and admit recovery controls even when Job creation is ambiguous.
+                    pass
                 project.docker_timeout(1)
             except BlockingIOError:
                 self.owner.close()
@@ -312,6 +316,16 @@ class Runner:
             if payload["mode"] != "off" and type(payload.get("generation")) is not int:
                 raise ValueError("Missing power generation")
             self.power(payload["mode"], payload.get("generation"))
+        elif route == "/worker/acknowledge" and self.factory:
+            with self.lock, self.cleanup_lock:
+                name = payload["name"]
+                target = self.store.worker_target(name)
+                if (self.generation is not None or self.stop_in_progress or not self.idle.is_set()
+                        or not target or target.get("kind") != "kubernetes" or target.get("uid")):
+                    raise Conflict("Check the unresolved Job with the factory Off")
+                kube.cleanup(name, target, confirm_absent=True)
+                self.store.track_worker(name, False)
+                self.fault = None
         elif route == "/story" and self.factory:
             self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
         elif route == "/file":
@@ -367,6 +381,8 @@ class Runner:
         data["runner"] = self.thread.is_alive()
         data["desktop"] = self.desktop
         data["factory"] = self.factory
+        if self.factory:
+            data["pending_workers"] = self.store.pending_workers()
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
         if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):

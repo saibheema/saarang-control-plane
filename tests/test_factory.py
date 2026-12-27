@@ -64,6 +64,20 @@ class Factory(unittest.TestCase):
         self.assertTrue(pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"])
         self.assertEqual(job["spec"]["backoffLimit"], 0)
 
+    def test_ambiguous_job_absence_is_reconciled_without_deleting_a_job(self):
+        name = "saarang-" + "f"*32
+        target = {"kind": "kubernetes", "jobs": "/jobs", "owner": "a"*32, "submitted": 1}
+        self.service.runner.store.track_worker(name, True, target)
+        def api(path, method="GET", body=None):
+            self.assertEqual(method, "GET")
+            return {"items": []} if path.startswith("/pods?") else None
+        with patch.object(kube, "paths", return_value=("/jobs", "/pods")), patch.object(kube, "api", side_effect=api):
+            with self.assertRaises(kube.PendingCreation):
+                self.service.runner.cleanup_workers()
+            self.assertEqual(json.loads(self.request("/snapshot"))["pending_workers"], [name])
+            self.request("/worker/acknowledge", {"name": name})
+            self.assertFalse(self.service.runner.store.pending_workers())
+
     def test_worker_requires_complete_output_frame(self):
         self.assertEqual(kube.observation("SAARANG:6:MTIzNDU2:END\n"), "123456")
         for log in ("SAARANG:6:MTIz:END\n", "SAARANG:6:MTIzNDU2", "SAARANG:6:MTIzNDU2:END"):
