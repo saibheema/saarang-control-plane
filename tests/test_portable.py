@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -78,7 +79,7 @@ class Portable(unittest.TestCase):
 
     def test_legacy_events_survive_migration(self):
         path = self.path.with_name("legacy.sqlite")
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY,job INTEGER,created REAL,kind TEXT,detail TEXT)")
             db.execute("INSERT INTO events VALUES (1,NULL,100,'off','null')")
         store = Store(path)
