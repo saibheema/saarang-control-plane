@@ -65,23 +65,30 @@ async function main() {
       assert.equal(started.mode, "on");
       await page.getByText(/(?:Demo|Runner) · on/).waitFor();
       await click("Jobs");
-      try {
-        await page.getByText("Needs you 1").waitFor();
-      } catch {
-        const status = await page.evaluate(async () => {
-          const res = await fetch("/snapshot", {
-            headers: {Authorization: "Bearer " + sessionStorage.getItem("session")}
+      const waitFor = async (locator, stage) => {
+        try {
+          await locator.waitFor();
+        } catch {
+          const status = await page.evaluate(async () => {
+            const res = await fetch("/snapshot", {
+              headers: {Authorization: "Bearer " + sessionStorage.getItem("session")}
+            });
+            const body = await res.json();
+            return {mode: body.mode, jobs: body.jobs?.map(j => j.state), fault: body.fault,
+                    events: body.events?.map(e => e.kind),
+                    failure: body.events?.find(e => e.kind === "failed")?.detail?.error,
+                    error: document.querySelector("#error").hidden ? null : document.querySelector("#error").textContent};
           });
-          const body = await res.json();
-          return {mode: body.mode, jobs: body.jobs?.map(j => j.state), fault: !!body.fault,
-                  events: body.events?.map(e => e.kind), error: !document.querySelector("#error").hidden};
-        });
-        throw new Error("Expected one decision in the inbox. " + JSON.stringify(status));
-      }
+          throw new Error(stage + " · " + JSON.stringify(status));
+        }
+      };
+      await waitFor(page.getByText("Needs you 1"), "Plan decision");
       await page.getByRole("button", {name: "Inbox 1"}).click();
       await page.locator(".card").click();
-      await click("Approve plan");
-      await click("Create demo draft");
+      const approved = await submit("Approve plan", "/act");
+      assert.equal(approved.jobs[0].state, "approved");
+      await waitFor(page.getByRole("button", {name: "Create demo draft", exact: true}), "Candidate review");
+      await submit("Create demo draft", "/act");
       await page.getByText("demo-pr/1").waitFor();
       await click("Off");
       await page.getByText(/(?:Demo|Runner) · off/).waitFor();
