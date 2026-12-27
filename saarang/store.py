@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, job INTEGER REFERENCES jobs(id),
     created REAL NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS events_job_kind ON events(job,kind);
 CREATE TABLE IF NOT EXISTS stories (
     job INTEGER PRIMARY KEY REFERENCES jobs(id), repository TEXT NOT NULL
 );
@@ -178,6 +179,10 @@ def database_timeout():
 
 class Store:
     def __init__(self, path, cloud_enabled=False):
+        limit = os.environ.get("SAARANG_MAX_MODEL_CALLS", "12")
+        if not re.fullmatch(r"[1-9][0-9]{0,2}", limit):
+            raise ValueError("Set SAARANG_MAX_MODEL_CALLS to an integer from 1 to 999")
+        self.model_limit = int(limit)
         self.cloud_enabled = cloud_enabled
         self.stop_requested = threading.Event()
         self.sync_epoch = 0
@@ -792,6 +797,21 @@ class Store:
                 db.execute("UPDATE machine SET expires=?", (now+30,))
             return bool(count)
 
+    def reserve_model(self, token, role):
+        """Charge before dispatch, including calls interrupted before usage is reported."""
+        with self.dispatch_lock, self.transaction() as db:
+            machine = self._machine(db)
+            row = db.execute("SELECT * FROM jobs WHERE claim=?", (token,)).fetchone()
+            if (self.stop_requested.is_set() or not row or row["generation"] != machine["generation"]
+                    or row["state"] not in ("planning", "building") or not row["executing"]):
+                raise project.PlanningError("The job claim was revoked")
+            used = db.execute("SELECT count(*) FROM events WHERE job=? AND kind='model call'",
+                              (row["id"],)).fetchone()[0]
+            if used >= self.model_limit:
+                raise project.PlanningError("Model call limit reached. Ask the factory operator to increase the budget.")
+            event(db, row["id"], "model call", {"role": role, "phase": row["state"],
+                                                "attempt": row["attempt"], "revision": row["revision"]})
+
     def reserve_cloud(self, token, request, head):
         with self.transaction() as db:
             self._machine(db)
@@ -1196,6 +1216,7 @@ class Store:
                 db.execute("UPDATE jobs SET claim=NULL WHERE id=?", (row["id"],))
                 return False
             remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
+        usage = []
         try:
             if row["ticket"].startswith(("linear:", "story:")):
                 with self.transaction() as db:
@@ -1204,6 +1225,9 @@ class Store:
                     raise Conflict("Missing Linear revision metadata")
                 def active():
                     return self.renew_claim(token)
+                def reserve(role):
+                    self.reserve_model(token, role)
+                    return usage.append
                 ticket = imported["ticket"]
                 tracker = row["ticket"].startswith("linear:")
                 if (tracker and ticket.team != linear.configured_team()) or imported["repository"] != linear.configured_repository():
@@ -1221,13 +1245,13 @@ class Store:
                     result = self._publish(row, ticket, imported["repository"], active)
                     state = "draft"
                 elif row["state"] == "planning":
-                    result = project.plan(ticket, imported["repository"], active, lock_fd)
+                    result = project.plan(ticket, imported["repository"], active, lock_fd, reserve)
                     state = "blocked" if "question" in result else "design"
                 else:
                     plan = json.loads(row["plan"])
                     if plan["repository"] != imported["repository"]:
                         raise Conflict("The plan references a different repository")
-                    result = project.build(ticket, plan, active, lock_fd, self.track_worker)
+                    result = project.build(ticket, plan, active, lock_fd, self.track_worker, reserve)
                     state = "review" if result["passed"] else "failed"
             elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
@@ -1250,8 +1274,8 @@ class Store:
             detail = encode(result)
         except Exception as error:
             result = {"error": str(error)}
-            if isinstance(error, project.InvalidModelOutput):
-                result["usage"] = error.usage
+            if usage:
+                result["usage"] = usage
             state = "publication_pending" if row["state"] == "publishing" else "failed"
             detail = encode(result)
         with self.transaction() as db:
@@ -1542,6 +1566,10 @@ class Store:
                     job["story"] = True
                 if row["ticket"].startswith("linear:"):
                     job["executor"] = "repository"
+                if job["executor"] == "repository":
+                    job["model_limit"] = self.model_limit
+                    job["model_calls"] = db.execute("SELECT count(*) FROM events WHERE job=? AND kind='model call'",
+                                                    (row["id"],)).fetchone()[0]
                 if imported:
                     job["repository"] = imported["repository"]
                     job["linear"] = vars(imported["ticket"])

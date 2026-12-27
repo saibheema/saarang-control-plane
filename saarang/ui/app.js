@@ -273,6 +273,7 @@ function detail() {
   }
   const plan = group("panel", element("h2", job.pr_status ? job.pr_status + " PR" : states[job.state]),
     element("small", "Revision " + job.revision + " · Attempt " + job.attempt));
+  if (job.model_limit) plan.append(element("small", job.model_calls + " of " + job.model_limit + " model calls"));
   if (job.plan) {
     plan.append(element("p", job.plan.change || job.plan.question || job.plan.error));
     if (job.plan.commit) {
@@ -693,11 +694,12 @@ function render() {
         const calls = Array.isArray(detail.usage) ? detail.usage : [detail.usage, ...(detail.assessment?.usage || [])];
         usageByJob.set(event.job, [...(usageByJob.get(event.job) || []), ...calls]);
       }
-      const calls = data.jobs.filter(job => usageByJob.has(job.id));
+      const calls = data.jobs.filter(job => job.model_calls || usageByJob.has(job.id));
       return calls.length ? group("timeline", ...calls.map(job => {
-        const usage = usageByJob.get(job.id);
+        const usage = usageByJob.get(job.id) || [];
         const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
-        return element("p", (job.linear?.identifier || "Job " + job.id) + " · " + total("input_tokens") +
+        const budget = job.model_limit ? " · " + job.model_calls + " of " + job.model_limit + " model calls reserved · Lifetime" : "";
+        return element("p", (job.linear?.identifier || "Job " + job.id) + budget + " · " + total("input_tokens") +
                        " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
       })) : element("p", "No recorded model calls.");
     },

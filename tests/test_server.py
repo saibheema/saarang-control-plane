@@ -520,7 +520,7 @@ class Desktop(unittest.TestCase):
                                "Trim whitespace", "https://linear.app/test/issue/TEST-1", "2026-12-01T12:00:00Z")
         batch = {"team": team, "repository": "owner/project", "items": []}
         entered, release = threading.Event(), threading.Event()
-        def plan(ticket, repository, active, fd):
+        def plan(ticket, repository, active, fd, reserve):
             entered.set()
             release.wait(3)
             return {"question": "Waiting"}

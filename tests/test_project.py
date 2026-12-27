@@ -168,6 +168,107 @@ class RepositoryWorkflow(unittest.TestCase):
         blocked = next(event for event in history["events"] if event["kind"] == "blocked")
         self.assertEqual(blocked["detail"]["assessment"], job["plan"]["assessment"])
 
+    def test_model_limit_survives_retry_and_restart(self):
+        with patch.dict("os.environ", SAARANG_MAX_MODEL_CALLS="2"), \
+                patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                patch.object(project, "model", side_effect=[(self.plan, {}), *self.reviews]) as model:
+            self.store = Store(self.store.path)
+            self.store.run_claim(self.claim())
+            job = self.store.snapshot()["jobs"][0]
+            self.assertEqual(job["state"], "blocked")
+            self.assertIn("Model call limit reached", job["plan"]["question"])
+            self.assertEqual(job["model_calls"], 2)
+            self.store.act(self.job, "retry", job["approval"])
+            self.store.power("off")
+            self.store = Store(self.store.path)
+            self.store.run_claim(self.claim())
+            self.assertEqual(model.call_count, 2)
+            snapshot = self.store.snapshot()
+            self.assertEqual(snapshot["jobs"][0]["state"], "failed")
+            self.assertEqual(snapshot["jobs"][0]["model_calls"], 2)
+            self.assertEqual([event["detail"]["role"] for event in reversed(snapshot["events"])
+                              if event["kind"] == "model call"], ["planner", "critic"])
+
+    def test_model_budget_rejects_revoked_claim_and_invalid_limit(self):
+        token = self.claim()
+        self.store.power("off")
+        with self.assertRaises(project.PlanningError):
+            self.store.reserve_model(token, "planner")
+        self.assertEqual(self.store.snapshot()["jobs"][0]["model_calls"], 0)
+        for value in ("0", "-1", "1.5", "1000"):
+            with patch.dict("os.environ", SAARANG_MAX_MODEL_CALLS=value), self.assertRaises(ValueError):
+                Store(self.store.path)
+
+    def test_failed_model_validation_retains_usage(self):
+        usage = {"input_tokens": 90, "output_tokens": 7}
+        with patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                patch.object(project, "model", return_value=({**self.plan, "files": ["outside.py"]}, usage)):
+            self.store.run_claim(self.claim())
+        job = self.store.snapshot()["jobs"][0]
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["plan"]["usage"], [usage])
+        self.assertEqual(job["model_calls"], 1)
+
+    def test_missing_answer_still_records_known_usage(self):
+        usage = {"input_tokens": 100, "output_tokens": 2}
+        completion = json.dumps({"type": "turn.completed", "usage": usage})
+        with patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                patch.object(project.shutil, "which", return_value="/test/codex"), \
+                patch.object(project, "run", return_value=subprocess.CompletedProcess([], 0, completion)):
+            self.store.run_claim(self.claim())
+        job = self.store.snapshot()["jobs"][0]
+        self.assertEqual(job["state"], "failed")
+        self.assertEqual(job["plan"]["usage"], [usage])
+        self.assertEqual(job["model_calls"], 1)
+
+    def test_developer_usage_survives_invalid_candidate_and_failed_verification(self):
+        usage = {"input_tokens": 123, "output_tokens": 32}
+        for name in ("outside.py", "labels.py"):
+            with self.subTest(name=name), patch.dict("os.environ", SAARANG_TEST_IMAGE="sha256:" + "a"*64):
+                self.store = Store(self.store.path.with_name(f"failed-{name}.sqlite"))
+                job = self.store.import_linear(self.ticket, self.repository)
+                responses = [(self.plan, {}), *self.reviews, ({name: fixture.AFTER}, usage)]
+                with patch.object(linear, "read_current", return_value=self.ticket), \
+                        patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                        patch.object(project, "model", side_effect=responses), \
+                        patch.object(project, "verify", side_effect=[{"exit": 1}, project.PlanningError("Worker failed")]):
+                    self.store.run_claim(self.claim())
+                    self.store.act(job, "approve", self.store.snapshot()["jobs"][0]["approval"])
+                    self.store.run_claim(self.claim())
+                result = self.store.snapshot()["jobs"][0]
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual(result["evidence"]["usage"], [usage])
+                self.assertEqual(result["model_calls"], 4)
+
+    def test_build_budget_stops_developer_or_judge(self):
+        for limit in (3, 4, 5):
+            with self.subTest(limit=limit), patch.dict("os.environ", SAARANG_MAX_MODEL_CALLS=str(limit),
+                                                      SAARANG_TEST_IMAGE="sha256:" + "a"*64):
+                self.store = Store(self.store.path.with_name(f"limit-{limit}.sqlite"))
+                job = self.store.import_linear(self.ticket, self.repository)
+                responses = [(self.plan, {}), *self.reviews, ({"labels.py": fixture.AFTER}, {}), *self.reviews]
+                with patch.object(linear, "read_current", return_value=self.ticket), \
+                        patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                        patch.object(project, "model", side_effect=responses) as model, \
+                        patch.object(project, "verify", side_effect=[{"exit": 1}, {"exit": 0}]):
+                    self.store.run_claim(self.claim())
+                    self.store.act(job, "approve", self.store.snapshot()["jobs"][0]["approval"])
+                    self.store.run_claim(self.claim())
+                result = self.store.snapshot()["jobs"][0]
+                self.assertEqual(result["state"], "failed")
+                self.assertIn("Model call limit reached", result["evidence"]["error"])
+                self.assertEqual(model.call_count, limit)
+                self.assertEqual(result["model_calls"], limit)
+                if limit == 5:
+                    self.assertEqual(result["evidence"]["critic"], "No defects found")
+                    self.assertEqual(result["evidence"]["usage"], [{}, {"output_tokens": 3}])
+                    self.assertFalse(result["evidence"]["passed"])
+                if limit == 4:
+                    self.assertEqual(result["evidence"]["usage"], [{}])
+
     def test_invalid_review_fails_closed(self):
         for responses in ([({}, {})], [self.reviews[0], ({"passed": "true", "reason": "Yes"}, {})]):
             with patch.object(project, "model", side_effect=responses):
@@ -217,6 +318,7 @@ class RepositoryWorkflow(unittest.TestCase):
                 self.store.act(job, "approve", current()["approval"])
                 advance()
                 self.assertEqual(current()["state"], "review")
+                self.assertEqual(current()["model_calls"], 6)
                 self.assertEqual(current()["evidence"]["critic"], "No defects found")
                 self.assertEqual(current()["evidence"]["review"], "Verified")
                 self.store.act(job, "accept_story", current()["approval"])
