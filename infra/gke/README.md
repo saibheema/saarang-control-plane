@@ -31,6 +31,8 @@ Use the built-in sample to exercise plan approval, baseline testing, candidate t
 
 The deployment accepts an optional `saarang-workspace` ConfigMap of non-secret environment settings and an optional `saarang-cases` Secret containing the acceptance cases. Set `SAARANG_REPOSITORY`, `LINEAR_TEAM_ID`, `SAARANG_PLAN_FILES`, `SAARANG_TEST_COMMAND` and `SAARANG_CASES_FILE=/run/cases/cases.json` on the factory. For real issues, the agent calls use Codex and read pinned source through GitHub CLI. The factory checks raw test results against private expectations. The test pod receives only selected source files, the command and input for that case.
 
+Open a job's **Timeline** to follow each baseline and candidate check. The build number identifies the journal entry that started that build. The client polls the authenticated `/snapshot` endpoint with the last `event_cursor` in `X-Saarang-Cursor`. A matching `events_since` means the response includes only newer activity. A null value signals a full history refresh. Incremental polling assumes an append-only journal and validates the last event. The client reloads all history after reconnecting and every 30 seconds to pick up earlier changes after a restore.
+
 Mount additional keys in the `saarang-factory` Secret and configure their file paths on the deployment.
 
 | Setting | Purpose |

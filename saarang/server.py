@@ -375,9 +375,9 @@ class Runner:
         self.wake.set()
         return self.snapshot()
 
-    def snapshot(self):
+    def snapshot(self, cursor=None):
         with self.settings_lock:
-            data = self.store.snapshot()
+            data = self.store.snapshot(cursor)
             data["settings"] = self.saved_settings
             data["restart_required"] = self.restart_required
             data["overrides"] = self.overrides
@@ -460,7 +460,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(data, kind)
         if path == "/snapshot" and self.authorized():
             try:
-                return self.reply(self.server.runner.snapshot())
+                return self.reply(self.server.runner.snapshot(self.headers.get("X-Saarang-Cursor")))
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
         self.reply({"error": "Access denied"}, 403)

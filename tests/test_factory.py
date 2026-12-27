@@ -56,6 +56,27 @@ class Factory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 factory.create_factory({**self.env, "SAARANG_ORIGIN": url})
 
+    def test_snapshot_replays_only_new_events_and_resets_an_invalid_cursor(self):
+        self.request("/file", {"task": "First story"})
+        first = json.loads(self.request("/snapshot"))
+        headers = {"X-Saarang-Cursor": first["event_cursor"]}
+        self.assertEqual(json.loads(self.request("/snapshot", **headers))["events"], [])
+        self.request("/file", {"task": "Second story"})
+        delta = json.loads(self.request("/snapshot", **headers))
+        self.assertEqual(delta["events_since"], first["event_cursor"])
+        self.assertEqual(len(delta["events"]), 1)
+        self.assertEqual(len(delta["jobs"]), 2)
+        full = json.loads(self.request("/snapshot"))
+        self.assertEqual(delta["events"] + first["events"], full["events"])
+        self.assertEqual(delta["event_cursor"], full["event_cursor"])
+        with self.service.runner.store.transaction() as db:
+            db.execute("UPDATE events SET detail='{}' WHERE id=?", (first["events"][0]["id"],))
+        reset = json.loads(self.request("/snapshot", **headers))
+        self.assertIsNone(reset["events_since"])
+        self.assertEqual(len(reset["events"]), 2)
+        with self.assertRaises(HTTPError):
+            self.request("/snapshot", Authorization="", **headers)
+
     def test_patch_requires_authorization_and_a_completed_story(self):
         payload = {"id": 1, "approval": "stale"}
         with self.assertRaises(HTTPError) as denied:

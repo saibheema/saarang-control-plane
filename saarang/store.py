@@ -169,6 +169,11 @@ def event(db, job, kind, detail=None):
                (job, time.time(), kind, encode(detail)))
 
 
+def event_cursor(row):
+    # A reused numeric ID in a restored or replacement journal must not match by accident.
+    return f"{row['id']}:{digest(dict(row))}" if row else "0"
+
+
 def event_detail(text):
     try:
         return project.read_json(text)
@@ -877,6 +882,18 @@ class Store:
             event(db, row["id"], "model call", {"role": role, "phase": row["state"],
                                                 "attempt": row["attempt"], "revision": row["revision"]})
 
+    def record_check(self, token, phase, label, passed):
+        with self.transaction() as db:
+            machine = self._machine(db)
+            row = db.execute("SELECT * FROM jobs WHERE claim=? AND state='building'", (token,)).fetchone()
+            if self.stop_requested.is_set() or not row or row["generation"] != machine["generation"] or not row["executing"]:
+                raise project.PlanningError("The job claim was revoked")
+            build = db.execute("SELECT id FROM events WHERE job=? AND kind='building' ORDER BY id DESC LIMIT 1",
+                               (row["id"],)).fetchone()
+            event(db, row["id"], "verification check", {"phase": phase, "case": label, "passed": passed,
+                                                       "build": build["id"],
+                                                       "revision": row["revision"], "attempt": row["attempt"]})
+
     def reserve_cloud(self, token, request, head):
         with self.transaction() as db:
             self._machine(db)
@@ -1415,6 +1432,8 @@ class Store:
                 def reserve(role):
                     self.reserve_model(token, role)
                     return usage.append
+                def progress(phase, label, passed):
+                    self.record_check(token, phase, label, passed)
                 ticket = imported["ticket"]
                 tracker = row["ticket"].startswith("linear:")
                 if (tracker and ticket.team != linear.configured_team()) or imported["repository"] != linear.configured_repository():
@@ -1438,7 +1457,7 @@ class Store:
                     plan = json.loads(row["plan"])
                     if plan["repository"] != imported["repository"]:
                         raise Conflict("The plan references a different repository")
-                    result = project.build(ticket, plan, active, lock_fd, self.track_worker, reserve)
+                    result = project.build(ticket, plan, active, lock_fd, self.track_worker, reserve, progress)
                     state = "review" if result["passed"] else "failed"
             elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
@@ -1768,7 +1787,7 @@ class Store:
                 db.execute("INSERT INTO story_exports VALUES (?,?,?)",
                            (job_id, patch, story_export_digest(db, find(db, job_id), patch)))
 
-    def snapshot(self):
+    def snapshot(self, cursor=None):
         with self.transaction() as db:
             machine = self._machine(db)
             pending_creations = [row["id"] for row in db.execute(
@@ -1840,10 +1859,19 @@ class Store:
                 for key in ("plan", "evidence"):
                     job[key] = json.loads(row[key]) if row[key] else None
                 jobs.append(job)
-            events = [dict(row) for row in db.execute("SELECT * FROM events ORDER BY id DESC")]
+            after = 0
+            matched = None
+            if cursor and re.fullmatch(r"[1-9][0-9]{0,17}:[0-9a-f]{64}", cursor):
+                anchor = db.execute("SELECT * FROM events WHERE id=?", (int(cursor.split(":")[0]),)).fetchone()
+                if anchor and event_cursor(anchor) == cursor:
+                    matched = cursor
+                    after = anchor["id"]
+            events = [dict(row) for row in db.execute("SELECT * FROM events WHERE id>? ORDER BY id DESC", (after,))]
+            latest = event_cursor(events[0]) if events else matched or "0"
             for item in events:
                 item["detail"] = event_detail(item["detail"])
             return {"mode": machine["mode"], "generation": machine["generation"],
                     "cloud_enabled": self.cloud_enabled, "jobs": jobs, "events": events,
+                    "event_cursor": latest, "events_since": matched,
                     "pending_creations": pending_creations, "linear_retries": retries,
                     "linear_retry_ids": retry_ids, "linear_team": linear.configured_team()}

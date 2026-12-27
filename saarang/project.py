@@ -431,7 +431,7 @@ def create_worker(command, active, lock_fd, record=None):
     return identifier
 
 
-def verify(files, plan, active, lock_fd, track=None):
+def verify(files, plan, active, lock_fd, track=None, report=None):
     """The host judges raw observations. Candidate output cannot declare a test passed."""
     examples = cases()
     if not examples or plan.get("case_digest") != case_digest(examples) or set(examples) != set(plan["expected_checks"]):
@@ -442,8 +442,12 @@ def verify(files, plan, active, lock_fd, track=None):
             raise PlanningError("Check the approved Kubernetes worker image and journal")
         checks = {}
         for label, case in examples.items():
+            if report:
+                report(label, None)
             raw = kube.execute(files, plan["test_command"], case["input"], active, track)
             checks[label] = same_value(observation(raw), observation(json.dumps(case["expected"])))
+            if report:
+                report(label, checks[label])
         if case_digest(cases()) != plan["case_digest"]:
             raise PlanningError("Acceptance cases changed during verification")
         return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
@@ -461,6 +465,8 @@ def verify(files, plan, active, lock_fd, track=None):
             destination.chmod(0o444)
         Path(root).chmod(0o755)
         for label, case in examples.items():
+            if report:
+                report(label, None)
             name = "saarang-" + uuid.uuid4().hex
             labels = []
             if track:
@@ -513,6 +519,8 @@ def verify(files, plan, active, lock_fd, track=None):
                 raise PlanningError(f"Case {label} must return one JSON value") from error
             expected = observation(json.dumps(case["expected"]))
             checks[label] = same_value(actual, expected)
+            if report:
+                report(label, checks[label])
     if case_digest(cases()) != plan["case_digest"]:
         raise PlanningError("Acceptance cases changed during verification")
     return {"exit": int(not all(checks.values())), "checks": checks, "case_digest": plan["case_digest"]}
@@ -668,7 +676,7 @@ def unified_patch(sources, changes, legacy=False):
     return "".join(result)
 
 
-def build(ticket, plan, active, lock_fd, track=None, reserve=None):
+def build(ticket, plan, active, lock_fd, track=None, reserve=None, progress=None):
     """Generate edits only for approved paths. No model output becomes a shell command."""
     config = check_settings(plan)
     if not config["image"] or not config["case_digest"] or not set(plan["files"]) <= set(plan["scope"]):
@@ -678,7 +686,22 @@ def build(ticket, plan, active, lock_fd, track=None, reserve=None):
         raise PlanningError("The base commit changed. Replan before building.")
     if set(plan["files"]) & set(config["protected"]):
         raise PlanningError("The approved plan edits protected test files")
-    before = verify(sources, plan, active, lock_fd, track)
+    def run_checks(phase, files):
+        running = None
+
+        def report(label, passed):
+            nonlocal running
+            progress(phase, label, passed)
+            running = label if passed is None else None
+
+        try:
+            return verify(files, plan, active, lock_fd, track, report if progress else None)
+        except Exception:
+            if running is not None:
+                progress(phase, running, False)
+            raise
+
+    before = run_checks("baseline", sources)
     if before["exit"] != 1:
         raise PlanningError("The baseline must demonstrate the requested failure with exit code 1")
     details = {"title": ticket.title, "requirements": ticket.description, "plan": plan, "source": sources}
@@ -695,7 +718,7 @@ def build(ticket, plan, active, lock_fd, track=None, reserve=None):
     diff = unified_patch(sources, changes)
     if not diff:
         raise PlanningError("The candidate has no changes")
-    after = verify({**sources, **changes}, plan, active, lock_fd, track)
+    after = run_checks("candidate", {**sources, **changes})
     evidence = {"base": sha, "diff": diff, "changes": changes, "before": before, "after": after,
                 "test_command": plan["test_command"], "image": plan["image"], "usage": [usage],
                 "candidate": hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()}

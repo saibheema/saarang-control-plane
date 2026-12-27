@@ -25,6 +25,10 @@ async function testReconnect(browser, url) {
     };
     window.fetch = async (path, options) => {
       if (path === "/snapshot") {
+        if (window.failRefresh) {
+          window.failRefresh = false;
+          return Response.json({error: "Unavailable"}, {status: 503});
+        }
         if (window.holdPoll) {
           window.holdPoll = false;
           await new Promise(resolve => window.releasePoll = resolve);
@@ -44,6 +48,14 @@ async function testReconnect(browser, url) {
       }
       if (path === "/story/patch") {
         return Response.json({patch: "--- a/one.py\n+++ b/one.py\n@@ -1 +1 @@\n-a\n+b\n"});
+      }
+      if (path === "/linear/recover") {
+        window.review.pending_creations = [];
+        if (window.failRecovery) window.failRefresh = true;
+        return Response.json({snapshot: window.review, job: 1});
+      }
+      if (path === "/power") {
+        return Response.json({...data, factory: true, mode: "on"});
       }
       if (path === "/linear/comment" || path === "/linear/comment/check") {
         window.writes.push(path);
@@ -82,8 +94,16 @@ async function testReconnect(browser, url) {
       await page.evaluate(() => window.expired = true);
     }
     await page.getByLabel("Factory access token").fill(token);
+    assert.equal(await page.locator("#title").textContent(), "Home");
+    assert.equal(await page.locator("#count").textContent(), "");
+    assert.equal(await page.locator('nav [aria-current="page"]').count(), 0);
+    assert.equal(await page.locator("[data-power][aria-pressed=true]").count(), 0);
     await click("Connect");
     await page.getByText("Factory · off").waitFor();
+    if (action === "Preview issues") {
+      await click("On");
+      await page.getByText("Factory · on").waitFor();
+    }
     await page.evaluate(() => {
       if (window.releasePoll) {
         window.releasePoll();
@@ -94,6 +114,7 @@ async function testReconnect(browser, url) {
       delete window.resume;
     });
     await page.waitForFunction(previous => !previous.disabled, button);
+    if (action === "Preview issues") await page.getByText("Factory · off").waitFor();
     assert.equal(await page.locator("#status").textContent(), "Factory · off");
     assert.deepEqual(await page.evaluate(() => window.writes), []);
   }
@@ -148,6 +169,42 @@ async function testReconnect(browser, url) {
   await click("Check comment");
   await page.getByText("Posted to TEST-1").waitFor();
   assert.deepEqual(await page.evaluate(() => window.writes), ["/linear/comment", "/linear/comment/check"]);
+  await page.evaluate(() => {
+    const job = window.review.jobs[0];
+    job.state = "building";
+    window.review.pending_creations = ["recoverable"];
+    const check = build => ({job: 1, kind: "verification check", detail: {
+      phase: "baseline", case: "labels", passed: null, build
+    }});
+    window.review.events = [check(4), {job: 1, kind: "building", id: 4},
+      {job: 1, kind: "interrupted"}, check(1), {job: 1, kind: "building", id: 1}];
+  });
+  await click("Linear");
+  await click("Check issue recoverable");
+  await page.getByText(/Baseline · labels · Started · Build 4/).waitFor();
+  await page.getByText(/Baseline · labels · Interrupted · Build 1/).waitFor();
+  await page.evaluate(() => {
+    window.review.jobs[0].state = "interrupted";
+    window.review.events.unshift({job: 1, kind: "interrupted"});
+  });
+  await page.getByText(/Baseline · labels · Interrupted · Build 4/).waitFor();
+  await page.evaluate(() => {
+    window.review.pending_creations = ["lost-response"];
+    window.failRecovery = true;
+  });
+  await click("Linear");
+  await click("Check issue lost-response");
+  const guidance = page.locator("#view [role=status]").filter({hasText: "Open Jobs to check the Linear update."});
+  await guidance.waitFor();
+  await page.getByText("Factory · on").waitFor();
+  assert.equal(await page.getByRole("button", {name: "Check issue lost-response"}).count(), 0);
+  assert.equal(await guidance.isVisible(), true);
+  await click("Jobs");
+  await page.getByRole("searchbox").fill("private search");
+  await page.evaluate(() => window.expired = true);
+  await page.getByLabel("Factory access token").waitFor();
+  assert.equal(await page.getByRole("searchbox").inputValue(), "");
+  assert.equal(await page.locator("#count").textContent(), "");
   assert.deepEqual(errors, []);
   await page.close();
 }
@@ -256,16 +313,58 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     assert.equal(await page.locator(".card").count(), 1);
     await click("Activity");
     await page.getByText(/Job 1\s+·\s+Demo draft/).waitFor();
+    const activity = page.locator(".timeline > *");
+    const count = await activity.count();
+    const delta = page.waitForResponse(res => res.url().endsWith("/snapshot") &&
+      res.request().headers()["x-saarang-cursor"] === second.event_cursor &&
+      res.json().then(body => body.events.length > 0));
+    const headers = {Authorization: "Bearer " + await page.evaluate(() => sessionStorage.getItem("session"))};
+    const started = await page.request.post(new URL("/power", page.url()).href, {
+      headers, data: {mode: "on", generation: second.generation}
+    });
+    assert.ok(started.ok());
+    const update = await (await delta).json();
+    assert.equal(update.events_since, second.event_cursor);
+    assert.deepEqual(update.events.map(event => event.kind), ["on"]);
+    await page.getByText("Runner · on").waitFor();
+    assert.equal(await activity.count(), count + 1);
+    await click("Off");
+    await page.getByText("Runner · off").waitFor();
     await page.reload();
     await click("Jobs");
     await page.getByText("Demo draft").waitFor();
     await click("Linear");
     await click("Preview issues");
     await page.getByText("TEST-1 · Fix labels").click();
+    // Delay an import response while a newer poll observes another operator's change.
+    await page.evaluate(() => {
+      const fetchOriginal = window.fetch;
+      window.fetch = async (path, options) => {
+        const response = await fetchOriginal(path, options);
+        if (path === window.holdPath) {
+          window.holdPath = null;
+          await new Promise(resolve => window.release = resolve);
+          window.release = null;
+        }
+        if (path === "/linear/create") window.created = true;
+        return response;
+      };
+      window.holdPath = "/linear/import";
+    });
     await click("Import issue");
+    await page.waitForFunction(() => window.release);
+    await page.request.post(new URL("/file", page.url()).href, {headers, data: {task: "Concurrent task"}});
+    await page.waitForFunction(() => data.jobs.length === 3);
+    await page.evaluate(() => {
+      window.jobCounts = [];
+      new MutationObserver(() => window.jobCounts.push(data.jobs.length)).observe(
+        document.querySelector("#view"), {childList: true, subtree: true});
+    });
+    await page.evaluate(() => window.release());
     await page.getByText("TEST-1 · owner/project").waitFor();
+    assert.equal(await page.evaluate(() => data.jobs.length), 3);
+    assert.ok(await page.evaluate(() => window.jobCounts.every(count => count === 3)));
     await page.getByText("Queued", {exact: true}).waitFor();
-    await page.reload();
     await click("Jobs");
     await page.getByText("TEST-1", {exact: true}).waitFor();
     await click("Linear");
@@ -275,7 +374,12 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     await click("Create Linear issue");
     await page.getByText("Enter a title and acceptance criteria.").waitFor();
     await page.getByLabel("Issue title").fill("\u0085Fix names\u0085");
+    // Deliver the create response before an older poll. Its refresh must follow that poll.
+    await page.evaluate(() => { window.holdPath = "/snapshot"; });
+    await page.waitForFunction(() => window.release);
     await click("Create Linear issue");
+    await page.waitForFunction(() => window.created);
+    await page.evaluate(() => window.release());
     await page.getByText("TEST-2 · owner/project").waitFor();
     await page.getByText("Runner · off").waitFor();
     await click("Repositories");

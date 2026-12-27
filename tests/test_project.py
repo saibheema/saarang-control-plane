@@ -552,6 +552,53 @@ class RepositoryWorkflow(unittest.TestCase):
             with self.assertRaisesRegex(project.PlanningError, "Duplicate"):
                 project.verify({"labels.py": "test"}, plan, lambda: True, 0)
 
+    def test_verification_progress_is_scoped_to_active_attempt(self):
+        with patch.dict("os.environ", SAARANG_KUBE_IMAGE="saarang-worker:local"), \
+                patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "model", side_effect=[(self.plan, {}), *self.reviews,
+                                                           ({"labels.py": fixture.AFTER}, {}), *self.reviews]), \
+                patch("saarang.kube.execute", side_effect=['" QA "', '"qa"']):
+            self.store.run_claim(self.claim())
+            self.store.act(self.job, "approve", self.store.snapshot()["jobs"][0]["approval"])
+            token = self.claim()
+            self.store.run_claim(token)
+            events = list(reversed(self.store.snapshot()["events"]))
+            checks = [event["detail"] for event in events if event["kind"] == "verification check"]
+            self.assertEqual([(check["phase"], check["passed"]) for check in checks],
+                             [("baseline", None), ("baseline", False), ("candidate", None), ("candidate", True)])
+            self.assertTrue(all(check["attempt"] == 1 and check["case"] == "labels" for check in checks))
+            build = next(event["id"] for event in events if event["kind"] == "building")
+            self.assertEqual({check["build"] for check in checks}, {build})
+            self.assertNotIn(" QA ", json.dumps(checks))
+            with self.assertRaises(project.PlanningError):
+                self.store.record_check(token, "candidate", "labels", True)
+
+    def test_failed_worker_closes_case_without_exposing_private_values(self):
+        self.case_file.write_text(json.dumps({"labels": {"input": "private-input", "expected": "private-output"}}))
+        for backend in ("docker", "kube"):
+            with self.subTest(backend=backend), patch.dict("os.environ", {
+                "SAARANG_TEST_IMAGE": "sha256:" + "a"*64,
+                "SAARANG_KUBE_IMAGE": "saarang-worker:local" if backend == "kube" else "",
+            }):
+                self.store = Store(self.store.path.with_name(f"worker-{backend}.sqlite"))
+                job = self.store.import_linear(self.ticket, self.repository)
+                with patch.object(linear, "read_current", return_value=self.ticket), \
+                        patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                        patch.object(project, "model", side_effect=[(self.plan, {}), *self.reviews]), \
+                        patch.object(project.shutil, "which", return_value="docker"), \
+                        patch.object(project, "cleanup"), \
+                        patch.object(project, "run", return_value=subprocess.CompletedProcess([], 0, "private-result", "")), \
+                        patch("saarang.kube.execute", return_value="private-result"):
+                    self.store.run_claim(self.claim())
+                    self.store.act(job, "approve", self.store.snapshot()["jobs"][0]["approval"])
+                    self.store.run_claim(self.claim())
+                snapshot = self.store.snapshot()
+                self.assertEqual(snapshot["jobs"][0]["state"], "failed")
+                checks = [event["detail"] for event in snapshot["events"] if event["kind"] == "verification check"]
+                self.assertEqual([check["passed"] for check in checks], [False, None])
+                self.assertNotIn("private-", json.dumps(checks))
+
     def test_host_compares_observations_instead_of_accepting_candidate_verdicts(self):
         plan = {"test_command": "python3 labels.py", "image": "sha256:" + "a"*64,
                 "expected_checks": ["labels"], "case_digest": self.case_digest}

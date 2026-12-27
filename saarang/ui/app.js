@@ -12,6 +12,7 @@ let tab = "Timeline";
 let layout = "Board";
 let pending = Promise.resolve();
 let polling = false;
+let lastFullSnapshot = 0;
 let stopEpoch = 0;
 let stopping = false;
 let connected = false;
@@ -27,7 +28,7 @@ const states = {
 const lanes = {
   Queued: ["queued", "approved", "publish_pending"], Working: ["planning", "building", "publishing"],
   "Needs you": ["design", "review", "blocked", "failed", "interrupted", "held", "publication_pending"],
-  Draft: ["draft", "complete"], Rejected: ["rejected"]
+  Delivered: ["draft", "complete"], Rejected: ["rejected"]
 };
 const inbox = job => lanes["Needs you"].includes(job.state);
 
@@ -62,11 +63,29 @@ function openJob(id) {
   navigate("Job", id);
 }
 
+function eventLabel(event, interrupted = false) {
+  const detail = event.detail;
+  if (event.kind === "model call" && detail?.role) {
+    const role = detail.role[0].toUpperCase() + detail.role.slice(1);
+    const stage = detail.phase === "planning" ? "Plan" : "Candidate";
+    return stage + " · " + role;
+  }
+  if (event.kind === "verification check" && detail?.case) {
+    const phase = detail.phase === "baseline" ? "Baseline" : "Candidate";
+    const status = interrupted ? "Interrupted" : detail.passed === null ? "Started" : detail.passed ? "Passed" : "Failed";
+    const build = detail.build ? " · Build " + detail.build : "";
+    return phase + " · " + detail.case + " · " + status + build;
+  }
+  return states[event.kind] || event.kind;
+}
+
 function card(job) {
+  const recent = ["planning", "building"].includes(job.state) &&
+    data.events.find(event => event.job === job.id);
   const node = button("", () => openJob(job.id), "card");
   node.append(element("small", job.linear?.identifier || "Job " + job.id),
               element("strong", job.task),
-              group("row", element("span", job.pr_status ? job.pr_status + " PR" : states[job.state]),
+              group("row", element("span", recent ? eventLabel(recent) : job.pr_status ? job.pr_status + " PR" : states[job.state]),
                     element("small", "Rev " + job.revision, "push")));
   return node;
 }
@@ -192,9 +211,19 @@ function jobs() {
 
 function timeline(id) {
   const events = data.events.filter(event => id === null || event.job === id);
+  // A revoked worker cannot write a final verdict. Follow the job transitions in reverse order.
+  const stopped = new Set(data.jobs.filter(job => job.state !== "building").map(job => job.id));
+  const finished = new Set();
   const rows = events.map(event => {
+    let interrupted = false;
+    if (event.kind === "building") stopped.add(event.job);
+    if (event.kind === "verification check" && event.detail?.build) {
+      const key = JSON.stringify([event.job, event.detail.build, event.detail.phase, event.detail.case]);
+      if (event.detail.passed === null) interrupted = stopped.has(event.job) && !finished.has(key);
+      else finished.add(key);
+    }
     const label = new Date(event.created * 1000).toLocaleTimeString() + "  ·  " +
-      (event.job ? "Job " + event.job + "  ·  " : "") + (states[event.kind] || event.kind);
+      (event.job ? "Job " + event.job + "  ·  " : "") + eventLabel(event, interrupted);
     return event.job ? button(label, () => openJob(event.job)) : element("p", label, "muted");
   });
   return group("timeline", ...rows);
@@ -424,12 +453,14 @@ function detail() {
 
 function linearPreview() {
   const pendingIds = JSON.stringify([data.pending_creations, data.linear_retries]);
-  if (view.firstElementChild?.dataset.linear === String(data.linear_configured)) {
-    const pending = view.querySelector("[data-pending]");
+  const existing = view.firstElementChild?.dataset.linear === String(data.linear_configured);
+  const panel = existing ? view.firstElementChild : group("panel", element("h2", "Linear issues"));
+  const updateNotice = panel.querySelector("[role=status]") || element("p");
+  if (existing) {
+    const pending = panel.querySelector("[data-pending]");
     if (pending && pending.dataset.pending !== pendingIds) pending.replaceWith(pendingIssues());
     return;
   }
-  const panel = group("panel", element("h2", "Linear issues"));
   panel.dataset.linear = String(data.linear_configured);
   view.replaceChildren(panel);
   if (!data.linear_configured) {
@@ -438,6 +469,9 @@ function linearPreview() {
     return;
   }
   const results = group("timeline");
+  updateNotice.setAttribute("role", "status");
+  updateNotice.hidden = true;
+  panel.append(updateNotice);
   const repository = data.repository;
   async function linearRequest(path, payload) {
     const epoch = stopEpoch;
@@ -451,6 +485,17 @@ function linearPreview() {
     const result = await response.json();
     if (epoch !== stopEpoch) throw new Error("Request superseded.");
     if (!response.ok) throw new Error(result.error);
+    // Linear may finish after a newer poll. Only the serialized queue can replace the view.
+    if (result.snapshot) {
+      updateNotice.hidden = true;
+      const refreshed = await request("/snapshot", undefined, true);
+      if (epoch !== stopEpoch) throw new Error("Request superseded.");
+      if (!refreshed) {
+        updateNotice.textContent = "Open Jobs to check the Linear update.";
+        updateNotice.hidden = false;
+        throw new Error(updateNotice.textContent);
+      }
+    }
     return result;
   }
   const refresh = button("Preview issues", async () => {
@@ -477,7 +522,6 @@ function linearPreview() {
               if (epoch !== stopEpoch) {
                 notice.textContent = "Issue imported. Open Jobs to view it.";
               } else if (view.contains(issue)) {
-                data = imported.snapshot;
                 openJob(imported.job);
               }
             } catch (failure) {
@@ -505,7 +549,6 @@ function linearPreview() {
       try {
         const result = await linearRequest("/linear/sync", {});
         if (epoch !== stopEpoch || !view.contains(sync)) return;
-        data = result.snapshot;
         status.textContent = result.synced + " eligible issues synced.";
         render();
       } catch (failure) {
@@ -531,8 +574,7 @@ function linearPreview() {
         retry.disabled = true;
         try {
           const result = await linearRequest("/linear/recover", {id});
-          if (epoch === stopEpoch && view.contains(retry)) {
-            data = result.snapshot;
+          if (epoch === stopEpoch && view.contains(panel)) {
             openJob(result.job);
           }
         } catch (failure) {
@@ -549,8 +591,7 @@ function linearPreview() {
         confirm.disabled = true;
         try {
           const result = await linearRequest("/linear/acknowledge", {id});
-          if (epoch === stopEpoch && view.contains(confirm)) {
-            data = result.snapshot;
+          if (epoch === stopEpoch && view.contains(panel)) {
             render();
           }
         } catch (failure) {
@@ -599,7 +640,6 @@ function linearPreview() {
         const result = await linearRequest("/linear/create", {id, ...fields, retries});
         sessionStorage.removeItem(key);
         if (epoch === stopEpoch && view.contains(form)) {
-          data = result.snapshot;
           openJob(result.job);
         }
       } catch (failure) {
@@ -758,7 +798,7 @@ function render() {
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }
 
-function request(route, payload) {
+function request(route, payload, refresh = false) {
   if (!secret || (route !== "/snapshot" && (!loaded || (!connected && payload?.mode !== "off")))) {
     if (payload?.mode) {
       error.textContent = "Connect to the factory before sending power commands.";
@@ -769,17 +809,18 @@ function request(route, payload) {
   if (payload?.mode === "off") {
     if (stopping) return;
     stopEpoch++;
+    polling = false;
     stopping = true;
     render();
     return send(route, payload, stopEpoch);
   }
   if (stopping) return;
   const epoch = stopEpoch;
-  if (!payload && polling) return;
+  if (!payload && polling && !refresh) return;
   if (payload?.mode && payload.mode !== "off") payload.generation = data.generation;
-  if (!payload) polling = true;
+  if (!payload && !refresh) polling = true;
   pending = pending.then(() => epoch === stopEpoch && !stopping ? send(route, payload, epoch) : null).finally(() => {
-    if (!payload) polling = false;
+    if (epoch === stopEpoch && !payload && !refresh) polling = false;
   });
   return pending;
 }
@@ -789,6 +830,22 @@ function authRejected(response) {
   stopEpoch++;
   sessionStorage.removeItem("session");
   secret = null;
+  data = {jobs: [], events: []};
+  lastFullSnapshot = 0;
+  pending = Promise.resolve();
+  polling = false;
+  page = "Home";
+  selected = null;
+  tab = "Timeline";
+  search.value = "";
+  document.querySelector("#title").textContent = "Home";
+  document.querySelector("#count").textContent = "";
+  for (const control of document.querySelectorAll("nav button")) {
+    control.removeAttribute("aria-current");
+  }
+  for (const control of document.querySelectorAll("[data-power]")) {
+    control.setAttribute("aria-pressed", "false");
+  }
   loaded = false;
   connected = false;
   stopping = false;
@@ -800,6 +857,10 @@ function authRejected(response) {
 
 async function send(route, payload, epoch) {
   const headers = {"Authorization": "Bearer " + secret, "Content-Type": "application/json"};
+  if (route === "/snapshot" && loaded && connected && data.event_cursor &&
+      performance.now() - lastFullSnapshot < 30000) {
+    headers["X-Saarang-Cursor"] = data.event_cursor;
+  }
   try {
     const response = await fetch(route, {
       method: payload ? "POST" : "GET", headers, body: JSON.stringify(payload),
@@ -810,7 +871,17 @@ async function send(route, payload, epoch) {
     const result = await response.json();
     if (epoch !== stopEpoch) return;
     if (!response.ok) throw new Error(result.error);
-    if (route === "/snapshot") sessionStorage.setItem("session", secret);
+    if (route === "/snapshot") {
+      sessionStorage.setItem("session", secret);
+      if (result.events_since) {
+        if (result.events_since !== data.event_cursor || result.events_since !== headers["X-Saarang-Cursor"]) {
+          throw new Error("Activity changed. Reloading the factory history.");
+        }
+        result.events = result.events.length ? [...result.events, ...data.events] : data.events;
+      } else {
+        lastFullSnapshot = performance.now();
+      }
+    }
     if (route === "/repository/check" || route === "/story/patch") {
       error.hidden = true;
       return result;
@@ -822,11 +893,16 @@ async function send(route, payload, epoch) {
         form.dataset.generation = String(result.generation);
       }
     }
-    const changed = !connected || JSON.stringify(data) !== JSON.stringify(result);
+    delete result.events_since;
+    const {events: previousEvents, ...previous} = data;
+    const {events, ...current} = result;
+    const changed = !connected || JSON.stringify(previous) !== JSON.stringify(current) ||
+      (previousEvents !== events && JSON.stringify(previousEvents) !== JSON.stringify(events));
+    const connectedBefore = connected;
     connected = true;
     loaded = true;
     data = result;
-    if (payload) error.hidden = true;
+    if (payload || !connectedBefore) error.hidden = true;
     if (changed || payload) render();
     return result;
   } catch (failure) {
