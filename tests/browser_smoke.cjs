@@ -86,7 +86,8 @@ async function main() {
       await page.getByRole("button", {name: "Inbox 1"}).click();
       await page.locator(".card").click();
       const approved = await submit("Approve plan", "/act");
-      assert.equal(approved.jobs[0].state, "approved");
+      // The worker may already have claimed the approved job before the response arrives.
+      assert.equal(approved.events.filter(event => event.job === 1 && event.kind === "approved").length, 1);
       await waitFor(page.getByRole("button", {name: "Create demo draft", exact: true}), "Candidate review");
       await submit("Create demo draft", "/act");
       await page.getByText("demo-pr/1").waitFor();
