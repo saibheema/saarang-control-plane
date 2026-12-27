@@ -1,13 +1,14 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from saarang import factory, kube
+from saarang import factory, kube, server
 
 
 class Factory(unittest.TestCase):
@@ -77,6 +78,48 @@ class Factory(unittest.TestCase):
             self.assertEqual(json.loads(self.request("/snapshot"))["pending_workers"], [name])
             self.request("/worker/acknowledge", {"name": name})
             self.assertFalse(self.service.runner.store.pending_workers())
+
+    def test_restart_reconciles_later_worker_and_records_uid_before_delete(self):
+        path = Path(self.env["SAARANG_DATA_DIR"]) / "restart.sqlite"
+        store = server.Store(path)
+        missing, found = ("saarang-" + c * 32 for c in "ab")
+        target = {"kind": "kubernetes", "jobs": "/jobs", "owner": "a"*32, "submitted": 1}
+        for name in (missing, found):
+            store.track_worker(name, True, target)
+        deleted = []
+
+        def api(route, method="GET", body=None):
+            if route.startswith("/pods?"):
+                return {"items": []}
+            if route != "/jobs/" + found or deleted:
+                return None
+            if method == "DELETE":
+                self.assertEqual(store.worker_target(found)["uid"], "recovered")
+                self.assertEqual(body["preconditions"], {"uid": "recovered"})
+                deleted.append(found)
+                return None
+            return {"metadata": {"uid": "recovered", "labels": {"saarang-owner": target["owner"]}}}
+
+        with patch.object(kube, "paths", return_value=("/jobs", "/pods")), patch.object(kube, "api", side_effect=api):
+            runner = server.Runner(path, factory=True)
+            try:
+                self.assertEqual(deleted, [found])
+                self.assertEqual(runner.snapshot()["acknowledge_workers"], [missing])
+                runner.request("/worker/acknowledge", {"name": missing})
+                self.assertFalse(store.pending_workers())
+            finally:
+                runner.close()
+
+    def test_early_acknowledgement_is_a_conflict(self):
+        name = "saarang-" + "e"*32
+        target = {"kind": "kubernetes", "jobs": "/jobs", "owner": "a"*32, "submitted": time.time()}
+        self.service.runner.store.track_worker(name, True, target)
+        with patch.object(kube, "paths", return_value=("/jobs", "/pods")), patch.object(kube, "api", return_value=None):
+            self.assertEqual(json.loads(self.request("/snapshot"))["acknowledge_workers"], [])
+            with self.assertRaises(HTTPError) as error:
+                self.request("/worker/acknowledge", {"name": name})
+            self.assertEqual(error.exception.code, 409)
+            self.service.runner.store.track_worker(name, False)
 
     def test_worker_requires_complete_output_frame(self):
         self.assertEqual(kube.observation("SAARANG:6:MTIzNDU2:END\n"), "123456")

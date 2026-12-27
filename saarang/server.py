@@ -210,9 +210,16 @@ class Runner:
         if not self.cleanup_lock.acquire(timeout=project.docker_timeout(30)):
             raise RuntimeError("Worker cleanup is still in progress")
         try:
+            pending = None
             for name in self.store.pending_workers():
-                project.cleanup(name, self.store.worker_target(name), self.store.track_worker)
+                try:
+                    project.cleanup(name, self.store.worker_target(name), self.store.track_worker)
+                except kube.PendingCreation as error:
+                    pending = error
+                    continue
                 self.store.track_worker(name, False)
+            if pending:
+                raise pending
         finally:
             self.cleanup_lock.release()
 
@@ -323,7 +330,10 @@ class Runner:
                 if (self.generation is not None or self.stop_in_progress or not self.idle.is_set()
                         or not target or target.get("kind") != "kubernetes" or target.get("uid")):
                     raise Conflict("Check the unresolved Job with the factory Off")
-                kube.cleanup(name, target, confirm_absent=True)
+                try:
+                    kube.cleanup(name, target, confirm_absent=True)
+                except kube.WorkerError as error:
+                    raise Conflict(str(error)) from error
                 self.store.track_worker(name, False)
                 self.fault = None
         elif route == "/story" and self.factory:
@@ -383,6 +393,12 @@ class Runner:
         data["factory"] = self.factory
         if self.factory:
             data["pending_workers"] = self.store.pending_workers()
+            data["acknowledge_workers"] = []
+            if data["mode"] == "off" and self.idle.is_set() and not self.stop_in_progress:
+                for name in data["pending_workers"]:
+                    target = self.store.worker_target(name)
+                    if target and kube.can_acknowledge(target):
+                        data["acknowledge_workers"].append(name)
         if self.stopping or (data["mode"] == "off" and not self.idle.is_set()):
             data["mode"] = "stopping"
         if data["mode"] == "off" and (self.store.pending_cloud() or self.store.pending_workers()):

@@ -89,6 +89,11 @@ def job(name, image, files, command, value, owner=None):
                      "template": {"metadata": {"labels": labels}, "spec": pod}}}
 
 
+def can_acknowledge(target):
+    return (target.get("kind") == "kubernetes" and not target.get("uid")
+            and target.get("submitted") and time.time() >= target["submitted"] + 180)
+
+
 def cleanup(name, target, confirm_absent=False, track=None):
     from .project import docker_timeout
     jobs, pods = paths()
@@ -111,7 +116,7 @@ def cleanup(name, target, confirm_absent=False, track=None):
         api(path, "DELETE", {"propagationPolicy": "Foreground", "preconditions": {"uid": metadata["uid"]}})
     elif target.get("submitted") and not target.get("uid") and not confirm_absent:
         raise PendingCreation("Kubernetes creation unconfirmed. Check the Job before acknowledging absence.")
-    if confirm_absent and not target.get("uid") and time.time() < target.get("submitted", 0) + 180:
+    if confirm_absent and not can_acknowledge(target):
         raise WorkerError("Wait for the Kubernetes Job deadline before confirming absence")
     deadline = time.monotonic() + docker_timeout(15)
     while time.monotonic() < deadline:

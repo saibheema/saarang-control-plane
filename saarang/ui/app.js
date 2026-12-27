@@ -94,10 +94,12 @@ function home() {
         return;
       }
       create.disabled = true;
+      const epoch = stopEpoch;
       try {
         const fields = {title: trim(title.value), description: trim(description.value)};
         const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
         const key = "story:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
+        if (epoch !== stopEpoch) return;
         const delivery = localStorage.getItem(key) || crypto.randomUUID();
         localStorage.setItem(key, delivery);
         const result = await request("/story", {delivery, repository, ...fields});
@@ -387,13 +389,16 @@ function linearPreview() {
   const results = group("timeline");
   const repository = data.repository;
   async function linearRequest(path, payload) {
+    const epoch = stopEpoch;
     const response = await fetch(path, {
       method: "POST", body: JSON.stringify(payload),
       headers: {"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
       signal: AbortSignal.timeout(60000)
     });
+    if (epoch !== stopEpoch) throw new Error("Request superseded.");
     if (authRejected(response)) throw new Error("Check the factory access token.");
     const result = await response.json();
+    if (epoch !== stopEpoch) throw new Error("Request superseded.");
     if (!response.ok) throw new Error(result.error);
     return result;
   }
@@ -537,6 +542,7 @@ function linearPreview() {
         const retries = retryId ? {[retryId]: data.linear_retries[retryId]} : {};
         const bytes = new TextEncoder().encode(JSON.stringify([repository, fields]));
         const key = "linear:" + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))).join("-");
+        if (epoch !== stopEpoch) return;
         const id = sessionStorage.getItem(key) || crypto.randomUUID();
         sessionStorage.setItem(key, id);
         const result = await linearRequest("/linear/create", {id, ...fields, retries});
@@ -680,6 +686,10 @@ function render() {
         (data.factory ? " · Factory service" : " · Local SQLite · " +
           (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
       for (const name of data.pending_workers || []) {
+        if (!data.acknowledge_workers?.includes(name)) {
+          health.append(element("p", name + " · Waiting for Kubernetes cleanup or the Job deadline."));
+          continue;
+        }
         health.append(element("p", name + " · Check the Job and its pods in Kubernetes before confirming absence."));
         health.append(button("Confirm Job absence", () => request("/worker/acknowledge", {name})));
       }
@@ -806,7 +816,8 @@ function connect() {
     submit.disabled = true;
     authenticating = true;
     secret = field.value.trim();
-    const result = await request("/snapshot");
+    // Authentication must be independent of an outstanding poll from the expired session.
+    const result = await send("/snapshot", undefined, stopEpoch);
     authenticating = false;
     if (!result) {
       secret = null;

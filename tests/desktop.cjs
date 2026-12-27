@@ -6,6 +6,87 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const assert = require("node:assert/strict");
 
+async function testReconnect(browser, url) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const click = name => page.getByRole("button", {name, exact: true}).click();
+  await page.addInitScript(() => {
+    const fetchOriginal = window.fetch;
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    window.writes = [];
+    crypto.subtle.digest = async (...args) => {
+      if (window.delayHash) {
+        window.delayHash = false;
+        await new Promise(resolve => window.resume = resolve);
+      }
+      return digest(...args);
+    };
+    window.fetch = async (path, options) => {
+      if (path === "/snapshot") {
+        if (window.holdPoll) {
+          window.holdPoll = false;
+          await new Promise(resolve => window.releasePoll = resolve);
+          return new Response(null, {status: 403});
+        }
+        if (window.expired) {
+          window.expired = false;
+          return new Response(null, {status: 403});
+        }
+        const snapshot = await (await fetchOriginal(path, options)).json();
+        return Response.json({...snapshot, factory: true, desktop: false});
+      }
+      if (path === "/linear/preview") {
+        await new Promise(resolve => window.resume = resolve);
+        return new Response(null, {status: 403});
+      }
+      window.writes.push(path);
+      return Response.json({}, {status: 400});
+    };
+  });
+  await page.goto(url);
+  const token = new URL(url).hash.slice(1);
+  for (const action of ["Preview issues", "Create story", "Create Linear issue"]) {
+    await page.getByText("Factory · off").waitFor();
+    const story = action === "Create story";
+    await click(story ? "Home" : "Linear");
+    if (action !== "Preview issues") {
+      if (!story) await page.getByText("New Linear issue").click();
+      await page.getByLabel(story ? "Story title" : "Issue title").fill("Retry");
+      await page.getByLabel("Acceptance criteria").fill("Preserve session");
+      await page.evaluate(() => window.delayHash = true);
+    }
+    const button = await page.getByRole("button", {name: action, exact: true}).elementHandle();
+    await button.click();
+    await page.waitForFunction(() => window.resume);
+    if (action === "Preview issues") {
+      await page.evaluate(() => window.holdPoll = true);
+      await page.waitForFunction(() => window.releasePoll);
+      await page.evaluate(() => window.resume());
+    } else {
+      await page.evaluate(() => window.expired = true);
+    }
+    await page.getByLabel("Factory access token").fill(token);
+    await click("Connect");
+    await page.getByText("Factory · off").waitFor();
+    await page.evaluate(() => {
+      if (window.releasePoll) {
+        window.releasePoll();
+        delete window.releasePoll;
+      } else {
+        window.resume();
+      }
+      delete window.resume;
+    });
+    await page.waitForFunction(previous => !previous.disabled, button);
+    assert.equal(await page.locator("#status").textContent(), "Factory · off");
+    assert.deepEqual(await page.evaluate(() => window.writes), []);
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function main() {
   const root = mkdtempSync(join(tmpdir(), "saarang-ui-"));
   const host = `
@@ -42,6 +123,7 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
   try {
     const [line] = await once(server.stdout, "data");
     browser = await chromium.launch();
+    await testReconnect(browser, line.toString().trim());
     const page = await browser.newPage({viewport: {width: 1200, height: 800}});
     page.setDefaultTimeout(6000);
     const errors = [];
