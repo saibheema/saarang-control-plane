@@ -142,7 +142,7 @@ class Planner:
         skill = self.grant(name, "skill")
         if handoff:
             skill += "\n" + self.instructions("review")
-        data = {"inputs": state["inputs"], "kind": self.request.kind}
+        data = {"inputs": state["inputs"], "kind": self.request.kind, "prior_episodes": state["episodes"]}
         if handoff:
             data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
                         approved_sources=state["sources"], task_order=state["task_order"])

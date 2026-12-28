@@ -17,7 +17,7 @@ docker build -t saarang-planner-index:local planner
 docker image inspect saarang-planner-index:local --format '{{.Id}}'
 ```
 
-Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved Codex model. The route preview needs only the database. To plan from a specific review branch, register a `repo_read` tool release with `{"commit":"FULL_40_CHARACTER_SHA"}` in a dedicated planner database. The planner and build read that immutable commit. Publication still checks the target branch head before writing.
+Set `SAARANG_GRAPHIFY_IMAGE` to that image ID and `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string. The planner defaults to GPT-6.1 Terra. Set `SAARANG_PLANNER_MODEL` to override that default. The route preview needs only the database. To plan from a specific review branch, register a `repo_read` tool release with `{"commit":"FULL_40_CHARACTER_SHA"}` in a dedicated planner database. The planner and build read that immutable commit. Publication still checks the target branch head before writing.
 
 For an unpublished local revision, run the planner from the exact checkout being planned.
 Register `repo_read` with `{"commit":"FULL_40_CHARACTER_SHA","local":true}` in a dedicated scope.
@@ -112,7 +112,19 @@ from planner.memory import Memory
 memory = Memory(db, run_id, "developer", task_id="T1")
 prior = memory.recall()
 episode_id = memory.record("test-1", "unit_test", "failed", evidence_ref="receipt-1")
+new_events = memory.recall(after_id=episode_id)
 ```
+
+The host verifies the scheduled handoff digest against the approved task before supplying a
+task feed. The feed links the run, task, plan hash, handoff step and recent episode IDs. The
+developer refreshes it for each UI, test and correction call. Review and QA use the same
+task scope. The host supplies the approved contract and relevant evidence alongside the IDs.
+An isolated Codex call cannot dereference database IDs directly. After a restart, the build
+recovers bounded review findings for the exact rejected candidate. A rejected checkpoint
+cannot be used as an approved result.
+
+For incremental reads, use the last returned episode ID as the cursor. Pages after a cursor
+are ordered oldest first. Reads without a cursor return the most recent episodes first.
 
 The event key is local to the run, agent and task. Replaying the same outcome returns its
 original ID. Reusing the key for a different result raises an error. Use a new key for a
@@ -419,16 +431,17 @@ other role capabilities. Replan after changing a pinned release.
 
 ### Model routing and skills
 
-The developer router uses the approved handoff and task history. On Codex, a bounded first
-attempt uses GPT-6 Luna at low effort. Security work, an explicitly complex request, a retry,
-more than two writable files, more than five acceptance checks or over 32,000 bytes of source
-select GPT Reserve at medium effort. The reviewer and tester default to Luna at low effort.
+The planner, developer, reviewer and tester default to GPT-6.1 Terra. The developer router
+uses low effort for a bounded first attempt. Security work, an explicitly complex request,
+a retry, more than two writable files, more than five acceptance checks or over 32,000 bytes
+of source select the advanced tier at medium effort. Explicit model grants and router
+settings still apply. The reviewer and tester can raise effort on a retry.
 The `implement` trace records the model, reason, tier,
 effort and selected skill versions. The developer model grant must allow the selected name.
 Register model IDs available to your Codex account in the router profile. The effort setting applies to Codex calls.
 
 ```sh
-python -m planner register-tool dev_router --settings '{"standard":"gpt-6-luna","advanced":"gpt-reserve","max_checks":5}'
+python -m planner register-tool dev_router --settings '{"standard":"gpt-6.1-terra","advanced":"gpt-6.1-terra","max_checks":5}'
 ```
 
 Use the same role at organization, division, project or repository level. A denial wins at

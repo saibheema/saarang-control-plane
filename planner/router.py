@@ -1,9 +1,9 @@
 """Deterministic routing from approved handoff metadata and actual attempt history."""
 import re
 
-from . import policy
+from . import policy, tools
 
-DEFAULTS = {"standard": "gpt-6-luna", "advanced": "gpt-reserve",
+DEFAULTS = {"standard": tools.DEFAULT_MODEL, "advanced": tools.DEFAULT_MODEL,
             "max_files": 2, "max_checks": 5, "max_bytes": 32000, "issue_retries": 0}
 
 

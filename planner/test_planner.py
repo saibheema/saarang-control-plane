@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -14,6 +15,13 @@ from .workflow_fixture import DRAFT, REPO, WorkflowFixture
 
 
 class Routing(unittest.TestCase):
+    def test_planner_defaults_to_terra_and_honors_explicit_model(self):
+        with patch.dict(os.environ, {"SAARANG_PLANNER_MODEL": ""}):
+            self.assertEqual(tools.Model().name, "gpt-6.1-terra")
+        with patch.dict(os.environ, {"SAARANG_PLANNER_MODEL": "planner-override"}):
+            self.assertEqual(tools.Model().name, "planner-override")
+            self.assertEqual(tools.Model({"name": "pinned"}).name, "pinned")
+
     def test_dispatch_does_not_consume_model_budget(self):
         planner = Planner.__new__(Planner)
         planner.db = unittest.mock.Mock()

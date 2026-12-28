@@ -52,7 +52,19 @@ class SharedMemory(unittest.TestCase):
             writer.record("check-1", "test", "passed")
         self.assertEqual([(r["agent"], r["outcome"]) for r in reader.recall()],
                          [("developer", "failed"), ("planner", "scheduled")])
+        self.assertEqual(reader.recall(after_id=first), [])
+        writer.record("check-2", "test", "passed")
+        self.assertEqual([r["outcome"] for r in reader.recall(after_id=first)], ["passed"])
+        for index in range(3, 25):
+            writer.record(f"check-{index}", "test", "passed")
+        page = reader.recall(after_id=first)
+        self.assertEqual(len(page), 20)
+        remaining = reader.recall(after_id=page[-1]["id"])
+        self.assertEqual(len(remaining), 3)
+        self.assertEqual(len({row["id"] for row in page + remaining}), 23)
+        self.assertEqual(reader.recall(after_id=remaining[-1]["id"]), [])
         sibling = Memory(self.db, self.run_id, "reviewer", task_id="T2")
+        self.assertEqual(sibling.recall(after_id=first), [])
         self.assertEqual([r["outcome"] for r in sibling.recall()], ["scheduled"])
         with self.assertRaises(PermissionError):
             Memory(self.db, self.run_id, "reviewer", task_id="T3")

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from saarang import project
 
-from . import policy, spec
+from . import policy, spec, tools
 from .workflow_fixture import DRAFT, SOURCE, WorkflowFixture
 
 # Kept out of the editable source tree. Both arms run this exact suite on a new checkout.
@@ -47,11 +47,11 @@ def replay():
         schema = {"title": "Candidate"}
         start = time.monotonic()
         candidate, usage = project.model(json.dumps({"schema": schema, "data": inputs}),
-                                         lambda: True, None, model_name="gpt-6-luna", effort="low")
+                                         lambda: True, None, model_name=tools.DEFAULT_MODEL, effort="low")
         direct = verify(candidate["edits"])
         standalone = {"attempted": 1, "completed": 1, "verified": int(direct), "success_rate": float(direct),
                       "elapsed_ms": round((time.monotonic()-start)*1000), "calls": 1, "interventions": 0,
-                      "cost": None, "models": ["gpt-6-luna"], **usage}
+                      "cost": None, "models": [tools.DEFAULT_MODEL], **usage}
         fixture.calls.clear()
         start = time.monotonic()
         plan = fixture.plan()

@@ -12,6 +12,8 @@ from saarang.providers import coding_provider
 
 from .spec import Assessment, NativeDraft, Research, Review, Stretch, Triage
 
+DEFAULT_MODEL = "gpt-6.1-terra"
+
 BUILTIN_TOOLS = frozenset({"model", "repo_read", "graphify", "memory_read", "memory_write", "public_search", "public_evidence",
                            "dev_read", "dev_write", "dev_test", "dev_router", "review_read", "qa_read", "qa_test",
                            "safe_anything", "github_publish", "github_watch"})
@@ -134,7 +136,7 @@ if __name__ == "__main__":
 class Model:
     def __init__(self, settings=None):
         self.provider = coding_provider().name
-        self.name = (settings or {}).get("name") or os.environ["SAARANG_PLANNER_MODEL"]
+        self.name = (settings or {}).get("name") or os.getenv("SAARANG_PLANNER_MODEL") or DEFAULT_MODEL
 
     def search(self, topic, skill, settings):
         raise ValueError("Supply reviewed public evidence for Codex planning")

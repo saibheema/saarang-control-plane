@@ -388,8 +388,8 @@ class Builder(unittest.TestCase):
     def test_default_models_and_escalation(self):
         task = {"checks": [], "write_paths": ["app.py"]}
         ctx = {"security": False, "complex": False}
-        self.assertEqual(router.choose({}, ctx, task, {}, 1)["model"], "gpt-6-luna")
-        self.assertEqual(router.choose({}, ctx, task, {}, 2)["model"], "gpt-reserve")
+        self.assertEqual(router.choose({}, ctx, task, {}, 1)["model"], "gpt-6.1-terra")
+        self.assertEqual(router.choose({}, ctx, task, {}, 2)["model"], "gpt-6.1-terra")
         self.assertEqual(router.choose({"advanced": "custom"}, {**ctx, "security": True}, task, {}, 1)["model"],
                          "custom")
 
@@ -485,7 +485,7 @@ class DeveloperIntegration(WorkflowFixture):
         with self.assertRaisesRegex(ValueError, "exhausted"):
             self.build(checksum)
         self.assertEqual([name for schema, name in self.calls if schema == "Candidate"],
-                         ["gpt-6-luna", "gpt-reserve"])
+                         ["gpt-6.1-terra", "gpt-6.1-terra"])
         steps = self.trace()["steps"]
         self.assertEqual([s["status"] for s in steps if s["step"] == "implement"], ["failed", "failed"])
         self.assertFalse(any(s["step"] in ("review", "sandbox", "publish") for s in steps))

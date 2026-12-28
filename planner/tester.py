@@ -635,6 +635,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     settings = policy.require(grants, "model", "tool")
     trace = Trace(db, run_id)
     tasks = [task["task"] for task in handoffs]
+    memories = {task: Memory(db, run_id, "tester", task_id=task) for task in tasks}
     candidate = policy.digest(files)
     checks = [check for task in handoffs for check in task["checks"]]
     test = profile["test_file"]
@@ -686,10 +687,13 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
 
     def design(state):
         retry = state.get("retry", False)
-        model = tools.Model({"name": settings.get("name", "gpt-reserve" if retry else "gpt-6-luna")})
+        model = tools.Model({"name": settings.get("name", tools.DEFAULT_MODEL)})
         with trace.step("test_design", candidate=candidate, model=model.name, skills=versions) as step:
             contracts = [{key: task[key] for key in ("task", "action", "requirements", "checks", "read_paths")}
                          for task in handoffs]
+            feeds = [memories[task["task"]].task_feed(task) for task in handoffs]
+            step.details["episode_ids"] = {feed["task_id"]: [item["id"] for item in feed["episodes"]]
+                                           for feed in feeds}
             interfaces = {path: [node.name + "(" + ast.unparse(node.args) + ")"
                                  for node in ast.parse(files[path]).body if isinstance(node, ast.FunctionDef)]
                           for path in {p for task in handoffs for p in task["write_paths"]}
@@ -708,7 +712,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                                           "in cases, for example T1 maps to [test_price]. Define each named "
                                           "method inside a unittest.TestCase class and call self.assertEqual "
                                           "directly inside each method. Return the complete module in source.",
-                                          {"contracts": contracts, "interfaces": interfaces,
+                                          {"contracts": contracts, "task_feeds": feeds, "interfaces": interfaces,
                                            "feedback": state.get("issue"),
                                            "metrics": [metric.model_dump() for metric in targets]},
                                           effort="medium" if retry else "low")
@@ -777,9 +781,14 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     else:
         graph.add_edge("regression", END)
     # The outer graph counts waves. This graph needs up to six steps, including a design retry.
-    result = graph.compile().invoke({}, {"recursion_limit": 8})["receipt"]
-    for task in tasks:
-        memory = Memory(db, run_id, "tester", task_id=task)
-        memory.record("qa:" + candidate, "test_wave", "passed" if result["passed"] else "blocked",
-                      evidence_ref=candidate)
+    try:
+        result = graph.compile().invoke({}, {"recursion_limit": 8})["receipt"]
+    except Exception:
+        for memory in memories.values():
+            memory.record("qa:blocked:" + candidate, "test_wave", "blocked", evidence_ref=candidate)
+        raise
+    for memory in memories.values():
+        outcome = "passed" if result["passed"] else "blocked"
+        key = "qa:" + candidate if result["passed"] else "qa:blocked:" + candidate
+        memory.record(key, "test_wave", outcome, evidence_ref=candidate)
     return result

@@ -53,17 +53,39 @@ class Memory:
         if not row:
             raise PermissionError("Step is outside the assigned run or task")
 
-    def recall(self):
+    def recall(self, *, after_id=None):
         """Task IDs can be reused in a new plan. Only the planner sees prior revisions."""
+        if after_id is not None and (type(after_id) is not int or not 0 <= after_id < 2**63):
+            raise ValueError("Invalid episode cursor")
         limit = self.require("memory_read").get("limit", 20)
-        return self.db.execute("""
+        # A cursor must return the oldest unseen page so the caller never skips events.
+        order = "m.id ASC" if after_id is not None else "r.revision DESC, m.id DESC"
+        return self.db.execute(f"""
             SELECT m.id, r.revision, m.agent, nullif(m.task_id,'') AS task_id,
                    m.action, m.outcome, m.step_id, m.evidence_ref,
                    r.spec_hash, r.approved_by IS NOT NULL AS approved
             FROM agent_memory m JOIN planner_runs r ON r.id=m.run_id
-            WHERE r.scope=%s AND r.request_id=%s AND r.revision<=%s
+            WHERE r.scope=%s AND r.request_id=%s AND r.revision<=%s AND m.id>%s
               AND (CASE WHEN %s::text IS NULL THEN r.id<>%s
                         ELSE r.id=%s AND m.task_id=%s END)
-            ORDER BY r.revision DESC, m.id DESC LIMIT %s
+            ORDER BY {order} LIMIT %s
             """, (self.run["scope"], self.run["request_id"], self.run["revision"],
-                  self.task_id, self.run_id, self.run_id, self.task_id, limit)).fetchall()
+                  after_id or 0, self.task_id, self.run_id, self.run_id, self.task_id, limit)).fetchall()
+
+    def task_feed(self, handoff):
+        """Resolve the approved task by ID and return only bounded, same-task episode references."""
+        if not self.task_id or handoff["task"] != self.task_id:
+            raise PermissionError("Task feed requires the assigned handoff")
+        episodes = self.recall()
+        row = self.db.execute("""
+            SELECT s.id, s.details->>'handoff_digest' AS digest, r.spec_hash
+            FROM planner_steps s JOIN planner_runs r ON r.id=s.run_id
+            WHERE s.run_id=%s AND s.task_id=%s AND s.step='handoff'
+              AND s.status='scheduled' AND r.approved_by IS NOT NULL AND NOT r.paused
+            """, (self.run_id, self.task_id)).fetchone()
+        if not row or row["digest"] != policy.digest(handoff):
+            raise PermissionError("Missing or changed approved handoff")
+        return {"run_id": self.run_id, "task_id": self.task_id, "spec_hash": row["spec_hash"],
+                "handoff_step_id": row["id"], "handoff_digest": row["digest"],
+                "episodes": [{key: item[key] for key in ("id", "step_id", "agent", "action", "outcome")}
+                             for item in episodes]}

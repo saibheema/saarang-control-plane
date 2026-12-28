@@ -242,6 +242,14 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                 draft["tasks"][0]["steps"].append("Add the test_export_filed_attempt_zero_unit developer unit test.")
                 return draft
             if schema in ("ExportUI", "ExportTests"):
+                feed = data["task_feed"]
+                self.assertEqual(feed["task_id"], "T1")
+                self.assertIn("handoff_step_id", feed)
+                if schema == "ExportTests":
+                    self.assertIn(("check_ui", "passed"), [(e["action"], e["outcome"]) for e in feed["episodes"]])
+                    if "repair_keys" in data:
+                        self.assertIn(("check_methods", "failed"),
+                                      [(e["action"], e["outcome"]) for e in feed["episodes"]])
                 self.assertEqual(data["steps"], ["Connect the fixture to the jobs page.",
                                                   "Verify each document in Chromium.",
                                                   "Add the test_export_filed_attempt_zero_unit developer unit test."])

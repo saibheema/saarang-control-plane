@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from . import policy, reviewer
+from . import policy, reviewer, router
 from .workflow_fixture import EDITS, SOURCE, WorkflowFixture
 
 
@@ -39,6 +40,41 @@ class ReviewerTests(unittest.TestCase):
 
 
 class ReviewIntegration(WorkflowFixture):
+    def test_resume_after_review_recalls_the_same_candidate_and_feedback(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        attempts = []
+
+        def reply(schema, data):
+            if schema == "Candidate":
+                attempts.append(data)
+                if len(attempts) == 1:
+                    return {"edits": {**EDITS, "app.py": "def value(quantity=1): return 1\n"}}
+            if schema == "Verdict" and len(attempts) == 1:
+                return {"findings": [{"path": "app.py", "line": 1, "issue": "regression",
+                                      "defect": "PRIVATE_SYNTHETIC_REVIEW"}]}
+            return respond(schema, data)
+
+        self.response = reply
+        choose = router.choose
+        def interrupt_retry(settings, context, task, source, attempt):
+            if attempt > 1:
+                raise RuntimeError("interrupted")
+            return choose(settings, context, task, source, attempt)
+
+        with patch.object(router, "choose", side_effect=interrupt_retry), \
+                self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.build(checksum)
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_checkpoints").fetchone()["n"], 0)
+        self.assertEqual(self.cli("build", "repo", self.job, checksum, "--db", self.journal)["status"], "verified")
+        feedback = attempts[1]["failed_candidate"]
+        review = next(s for s in self.trace()["steps"] if s["step"] == "review" and s["status"] == "blocked")
+        self.assertEqual(feedback["candidate"], review["details"]["candidate"])
+        self.assertEqual(feedback["findings"][0]["issue"], "regression")
+        self.assertNotIn("PRIVATE", str(attempts[1]))
+        self.assertIn(review["id"], [item["step_id"] for item in attempts[1]["task_feed"]["episodes"]])
+
     def test_reviewer_blocks_publication(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)
@@ -112,7 +148,7 @@ class ReviewIntegration(WorkflowFixture):
         self.response = reply
         self.assertEqual(self.build(checksum)["status"], "verified")
         self.assertEqual([name for schema, name in self.calls if schema == "Verdict"],
-                         ["gpt-6-luna", "gpt-reserve"])
+                         ["gpt-6.1-terra", "gpt-6.1-terra"])
         steps = self.trace()["steps"]
         self.assertEqual([s["status"] for s in steps if s["step"] == "review"], ["failed", "passed"])
         self.assertEqual([s["step"] for s in steps].count("sandbox"), 1)

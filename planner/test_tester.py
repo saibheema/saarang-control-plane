@@ -225,6 +225,8 @@ class TesterIntegration(WorkflowFixture):
         self.assertEqual(self.repo.writes, [])
         self.assertEqual(self.trace()["steps"][-1]["step"], "test_wave")
         self.assertEqual(self.trace()["steps"][-1]["status"], "failed")
+        episode = self.db.execute("SELECT task_id,outcome FROM agent_memory WHERE agent='tester'").fetchone()
+        self.assertEqual(episode, {"task_id": "T1", "outcome": "blocked"})
         self.assertEqual(self.trace()["metrics"]["verified"], 0)
 
     def test_path_grant_change_after_approval_blocks_execution(self):

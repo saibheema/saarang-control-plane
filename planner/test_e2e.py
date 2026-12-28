@@ -18,6 +18,16 @@ from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 class Lifecycle(WorkflowFixture):
     def test_lifecycle(self):
         self.clarify = self.retry = True
+        respond = self.response
+        feeds = {}
+
+        def capture(schema, data):
+            if schema in ("Candidate", "Verdict", "Scenarios"):
+                feed = data["task_feeds"][0] if schema == "Scenarios" else data["task_feed"]
+                feeds[schema] = feed
+            return respond(schema, data)
+
+        self.response = capture
         question = self.plan()
         self.assertEqual(question["questions"], ["Which default quantity should be used?"])
         result = self.plan("--answer", "Use one item.")
@@ -32,8 +42,15 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual(build["delivery"]["status"], "awaiting_review")
         self.assertEqual(build["edits"], EDITS)
         self.assertTrue(build["metrics"][0]["passed"])
+        for schema, action in (("Candidate", "implement"), ("Verdict", "sandbox"), ("Scenarios", "review")):
+            feed = feeds[schema]
+            self.assertEqual((feed["run_id"], feed["spec_hash"], feed["task_id"]),
+                             (build["run_id"], checksum, "T1"))
+            self.assertIn(action, [e["action"] for e in feed["episodes"]])
+        self.assertEqual({model for schema, model in self.calls if schema in ("Candidate", "Verdict", "Scenarios")},
+                         {"gpt-6.1-terra"})
         self.assertEqual([model for schema, model in self.calls if schema == "Candidate"],
-                         ["gpt-6-luna", "gpt-reserve"])
+                         ["gpt-6.1-terra", "gpt-6.1-terra"])
         self.assertEqual(len(self.repo.writes), 4)
         self.repo.comments = [{"id": 31, "user": {"login": "reviewer", "type": "User"},
                                "body": "/saarang recheck"}]

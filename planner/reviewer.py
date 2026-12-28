@@ -112,11 +112,13 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
 
     def assess(state):
         retry = state.get("retry", False)
-        model = tools.Model({"name": settings.get("name", "gpt-reserve" if retry else "gpt-6-luna")})
+        model = tools.Model({"name": settings.get("name", tools.DEFAULT_MODEL)})
         with trace.step("review", task_id=task, candidate=digest, model=model.name, skills=versions) as step:
             limits = {path: len(text.splitlines()) for path, text in edits.items()}
+            feed = trace.memory.task_feed(handoff)
+            step.details["episode_ids"] = [item["id"] for item in feed["episodes"]]
             context = {"handoff": handoff, "source": source, "edits": edits, "line_limits": limits,
-                       "history": trace.memory.recall(), "receipt": receipt}
+                       "task_feed": feed, "receipt": receipt}
             if retry:
                 context["correction"] = state["correction"]
             try:

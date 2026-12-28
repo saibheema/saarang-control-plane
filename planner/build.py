@@ -180,13 +180,16 @@ def export_candidate(model, skill, context, effort, trace, task, attempt, grants
 
     def generate(stage, schema, instructions, data, correction):
         check()
+        # Each isolated call gets the latest durable task events, including the preceding UI probe.
+        data = {**data, "task_feed": trace.memory.task_feed(handoff)}
         with trace.step(stage, task_id=task, attempt_number=attempt, correction=correction,
                         handoff_digest=policy.digest(handoff), input_digest=policy.digest(data),
                         instructions_digest=policy.digest(instructions),
                         checks=[c["id"] for c in data["checks"]], steps=len(data["steps"]),
                         graph_nodes=len(data["evidence"]), producers=sorted(data["producers"]),
                         model=model.name, effort=effort, input_fields=sorted(data),
-                        repair_keys=data.get("repair_keys", [])) as step:
+                        repair_keys=data.get("repair_keys", []),
+                        episode_ids=[item["id"] for item in data["task_feed"]["episodes"]]) as step:
             result = model.structured(schema, instructions, data, effort=effort)
             step.details["response_digest"] = policy.digest(result.model_dump())
             return result
@@ -395,6 +398,38 @@ class Rejection(BaseModel):
     anchor_index: int | None = Field(default=None, ge=0, lt=30)
     check_index: int | None = Field(default=None, ge=0, lt=100)
     syntax_kind: Literal["indentation", "unclosed", "string", "delimiter", "syntax"] | None = None
+
+
+def review_feedback(handoff, verdict, edits=None):
+    """Use the same approved references for a live correction and a resumed build."""
+    findings = verdict["findings"]
+    locations = [Rejection(category="review", code="review_changes_required", field="edits",
+                           path_index=handoff["write_paths"].index(f["path"]), line=f["line"]
+                           ).model_dump(exclude_none=True) for f in findings[:4]]
+    return {"issue": "Reviewer rejected the candidate. Recheck the approved requirements and indicated "
+                     "locations. Preserve all existing behavior.",
+            "candidate": verdict["candidate"], "validation": locations,
+            "findings": reviewer.feedback(handoff, findings, edits)}
+
+
+def resume_review(trace, handoff, attempt):
+    """Recover the rejected review for this exact proposal, without restoring rejected edits."""
+    row = trace.db.execute("""
+        SELECT r.id, r.details, p.details->>'candidate' AS candidate
+        FROM planner_steps p JOIN planner_steps r ON r.run_id=p.run_id AND r.task_id=p.task_id
+        WHERE p.run_id=%s AND p.task_id=%s AND p.step='implement' AND p.attempt=%s
+          AND r.id>p.id AND r.step='review' AND r.status='blocked' AND r.reason='changes_required'
+        ORDER BY r.id DESC LIMIT 1
+        """, (trace.run_id, handoff["task"], attempt)).fetchone()
+    if not row:
+        return None
+    details = row["details"]
+    if not row["candidate"] or details.get("candidate") != row["candidate"]:
+        raise PermissionError("Review attached to a different candidate")
+    verdict = reviewer.Verdict.model_validate({"findings": details["findings"]})
+    if not verdict.findings or any(f.path not in handoff["write_paths"] for f in verdict.findings):
+        raise PermissionError("Invalid review feedback")
+    return review_feedback(handoff, {"candidate": row["candidate"], "findings": verdict.model_dump()["findings"]})
 
 
 class UnitManifestError(ValueError):
@@ -837,7 +872,7 @@ class Build:
                 with trace.step("implement", task_id=task, developer=handoff["developer"],
                                 route=route, skills=versions, attempt_number=state["attempt"]) as step:
                     context = {
-                        "handoff": handoff, "source": source, "history": trace.memory.recall(),
+                        "handoff": handoff, "source": source,
                         "failed_candidate": state["previous"], "protected_test": self.test,
                         "metrics": self.spec["metrics"],
                         "output_contract": candidate_contract(handoff),
@@ -877,6 +912,8 @@ class Build:
                                                                         self.grants, self.quality["tester"],
                                                                         lambda: self.check(db))
                         else:
+                            context["task_feed"] = trace.memory.task_feed(handoff)
+                            step.details["episode_ids"] = [item["id"] for item in context["task_feed"]["episodes"]]
                             response = model.structured(Candidate, skill, context, effort=route["effort"])
                     except (project.InvalidModelOutput, ValidationError) as error:
                         return reject("invalid_model_response", model_rejections(error))
@@ -1007,14 +1044,8 @@ class Build:
                                (self.run_id, task))
                     if state.get("attempt", attempts) >= handoff["max_attempts"]:
                         raise ValueError("Reviewer requested changes. Task exhausted its candidate attempts.")
-                    locations = [Rejection(category="review", code="review_changes_required", field="edits",
-                                           path_index=handoff["write_paths"].index(f["path"]), line=f["line"]
-                                           ).model_dump(exclude_none=True) for f in verdict["findings"][:4]]
                     return {"retry": True, "attempt": state.get("attempt", attempts),
-                            "previous": {"issue": "Reviewer rejected the candidate. Recheck the approved "
-                                       "requirements and indicated locations. Preserve all existing behavior.",
-                                       "candidate": verdict["candidate"], "validation": locations,
-                                       "findings": reviewer.feedback(handoff, verdict["findings"], state["edits"])}}
+                            "previous": review_feedback(handoff, verdict, state["edits"])}
                 result = {"edits": state["edits"], "receipt": {**state["receipt"], "review": verdict}}
                 self.checkpoint(db, handoff, source, result)
                 return result
@@ -1031,7 +1062,10 @@ class Build:
             graph.add_conditional_edges("verify", lambda s: "route" if s["retry"] else "review",
                                         ["route", "review"])
             graph.add_conditional_edges("review", lambda s: "route" if s["retry"] else END, ["route", END])
-            previous = developer.resume_feedback(trace, task, attempts, handoff) if attempts and not saved else None
+            previous = None
+            if attempts and not saved:
+                previous = resume_review(trace, handoff, attempts) or developer.resume_feedback(
+                    trace, task, attempts, handoff)
             result = graph.compile().invoke({**saved, "attempt": attempts, "retry": False} if saved else
                                             {"attempt": attempts, "previous": previous},
                                             {"recursion_limit": 4 * handoff["max_attempts"] + 2})
