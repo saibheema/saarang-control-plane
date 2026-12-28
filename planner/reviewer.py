@@ -20,6 +20,8 @@ class Finding(BaseModel):
     check_id: str | None = Field(default=None, max_length=64)
     issue: Literal["missing_behavior", "incorrect_result", "invalid_input", "regression",
                    "missing_test", "source_only_test", "privacy", "other"] = "other"
+    condition: Literal["missing_later_id", "malformed_id", "mixed_ids", "repeated_case_label",
+                       "superseded_revision", "later_attempt", "cleared_evidence"] | None = None
 
 
 class Verdict(BaseModel):
@@ -34,7 +36,7 @@ class State(TypedDict, total=False):
     correction: dict
 
 
-def feedback(handoff, findings):
+def feedback(handoff, findings, edits=None):
     """Use trusted acceptance text and a bounded issue type, never raw reviewer prose."""
     checks = {c["id"]: c for c in handoff["checks"]}
     result = []
@@ -43,8 +45,21 @@ def feedback(handoff, findings):
         item = {"path": finding["path"], "line": finding["line"], "issue": finding.get("issue", "other")}
         if check:
             item.update(check_id=check["id"], when=check["when"], expect=check["expect"])
+            condition = finding.get("condition")
+            if condition and condition in {
+                "test_export_planner_identity_subtests": {"missing_later_id", "malformed_id", "mixed_ids"},
+                "test_export_revision_and_attempt_isolation": {"repeated_case_label", "superseded_revision",
+                                                               "later_attempt", "cleared_evidence"},
+            }.get(check.get("test_case"), ()):
+                item["condition"] = condition
         else:
             item["checks"] = [c["id"] for c in handoff["checks"] if c["test_file"] == finding["path"]]
+        if edits and finding["path"] == "saarang/ui/app.js":
+            lines = edits[finding["path"]].splitlines()
+            if "// BEGIN JOB EXPORT" in lines and "// END JOB EXPORT" in lines:
+                start = lines.index("// BEGIN JOB EXPORT") + 1
+                if start < finding["line"] <= lines.index("// END JOB EXPORT"):
+                    item["previous_ui_function_line"] = finding["line"] - start
         result.append(item)
     return result
 
@@ -108,7 +123,11 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
                 verdict = model.structured(Verdict, skill + " Use only the supplied text. Do not use tools. "
                                            "Return an empty findings list if the change meets the contract. "
                                            "Report only actionable defects in edited files. Give each finding "
-                                           "an approved check_id and issue category. Cite one-based lines in the "
+                                           "an approved check_id and issue category. For export findings, supply "
+                                           "the matching condition from the schema when applicable. For A07 use "
+                                           "missing_later_id, malformed_id or mixed_ids. For A04 use repeated_case_label, "
+                                           "superseded_revision, later_attempt or cleared_evidence. "
+                                           "Cite one-based lines in the "
                                            "complete edited file within line_limits. On correction retain real "
                                            "defects and repair the references.",
                                            context, effort="medium" if retry or receipt.get("browser") else "low")

@@ -5,6 +5,22 @@ from .workflow_fixture import EDITS, SOURCE, WorkflowFixture
 
 
 class ReviewerTests(unittest.TestCase):
+    def test_export_feedback_maps_condition_and_line_without_reviewer_text(self):
+        path = "saarang/ui/app.js"
+        checks = [{"id": "A07", "test_case": "test_export_planner_identity_subtests",
+                   "when": "Export a planner timeline", "expect": "Omit invalid history"}]
+        edits = {path: "old\n// BEGIN JOB EXPORT\nfirst\nsecond\n// END JOB EXPORT\n"}
+        finding = {"path": path, "line": 4, "check_id": "A07", "issue": "incorrect_result",
+                   "condition": "missing_later_id", "defect": "PRIVATE_SYNTHETIC_REVIEW"}
+        result = reviewer.feedback({"checks": checks}, [finding], edits)[0]
+        self.assertEqual(result["condition"], "missing_later_id")
+        self.assertEqual(result["previous_ui_function_line"], 2)
+        self.assertNotIn("checks", result)
+        self.assertNotIn("checks", reviewer.feedback({"checks": checks}, [finding])[0])
+        self.assertNotIn("PRIVATE", str(result))
+        finding["condition"] = "repeated_case_label"
+        self.assertNotIn("condition", reviewer.feedback({"checks": checks}, [finding], edits)[0])
+
     def test_portable_pipe_assertions_in_try_body_are_reachable(self):
         from pathlib import Path
         path = "tests/test_portable.py"

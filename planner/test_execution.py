@@ -246,8 +246,9 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                                                   "Verify each document in Chromium.",
                                                   "Add the test_export_filed_attempt_zero_unit developer unit test."])
                 self.assertEqual([node["id"] for node in data["evidence"]], ["app"])
-                for name in ("snapshot", "history", "record_check"):
+                for name in ("snapshot", "history", "record_check", "build", "verify"):
                     self.assertTrue(data["producers"][name].startswith(f"def {name}("))
+                self.assertIn('"base": sha', data["producers"]["build"])
             if schema == "ExportUI":
                 self.assertNotIn("saarang/server.py", data)
                 action = fixture_control().splitlines()[1:]
@@ -272,6 +273,9 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                 test_calls += 1
                 self.assertEqual(len(data["downloads"]), 3)
                 self.assertIn("def _export_serialize", data["helpers"])
+                self.assertEqual(data["completed_fields"], {"planned_commit": True, "input_base": False,
+                                                            "output_base": False, "output_candidate": True})
+                self.assertEqual("\n".join(data["current_ui"]["functions"]), data["implementation"])
                 self.assertEqual(data["unit_name"], "test_export_filed_attempt_zero_unit")
                 if "repair_keys" in data:
                     if multiple_errors:
@@ -355,6 +359,11 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
                          [model] * 4)
         steps = self.trace()["steps"]
         digest = policy.digest(plan["spec"]["execution"]["waves"][0]["handoffs"][0])
+        failed = next(s for s in steps if s["step"] == "check_methods" and s["status"] == "failed")
+        diagnostic = Path(os.environ["SAARANG_ARTIFACT_DIR"]) / "diagnostics" / failed["details"]["diagnostic_file"]
+        self.assertEqual(policy.digest(json.loads(diagnostic.read_text())["edits"]), failed["details"]["candidate"])
+        corrections = [s for s in steps if s["step"] == "compose_tests" and s["details"]["correction"]]
+        self.assertEqual(corrections[0]["details"]["repair_keys"], ["A05", "unit"] if multiple_errors else ["A01"])
         self.assertTrue(all(s["details"]["handoff_digest"] == digest for s in steps if s["step"] in
                             ("handoff", "route_model", "implement", "compose_ui", "compose_tests")))
         self.assertEqual([len(s["details"]["test_timings"]) for s in steps if s["step"] == "check_methods"],

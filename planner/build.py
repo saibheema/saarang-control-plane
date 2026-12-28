@@ -66,7 +66,8 @@ def export_sources(source):
     """Read the producers of the exported data from the approved task snapshot."""
     excerpts = {}
     for path, names in (("saarang/store.py", {"snapshot", "record_check"}),
-                        ("planner/trace.py", {"history"})):
+                        ("planner/trace.py", {"history"}),
+                        ("saarang/project.py", {"build", "verify"})):
         if path not in source:
             continue
         text = source[path]
@@ -111,7 +112,7 @@ def export_methods(handoff, bodies):
     return "class Export(unittest.TestCase):\n" + "\n\n".join(methods) + "\n"
 
 
-def save_browser_failure(trace, task, attempt, edits, failure):
+def save_diagnostic(trace, task, attempt, edits, failure):
     """Keep a private diagnostic copy, never an approved checkpoint or a model input."""
     folder = versions.root() / "diagnostics"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -184,7 +185,8 @@ def export_candidate(model, skill, context, effort, trace, task, attempt, grants
                         instructions_digest=policy.digest(instructions),
                         checks=[c["id"] for c in data["checks"]], steps=len(data["steps"]),
                         graph_nodes=len(data["evidence"]), producers=sorted(data["producers"]),
-                        model=model.name, effort=effort) as step:
+                        model=model.name, effort=effort, input_fields=sorted(data),
+                        repair_keys=data.get("repair_keys", [])) as step:
             result = model.structured(schema, instructions, data, effort=effort)
             step.details["response_digest"] = policy.digest(result.model_dump())
             return result
@@ -208,6 +210,7 @@ the Store hashes a JSON pair. Always use the recorded run_id. The browser fixtur
 events, a non-job runner event can occur in a real Store, and verification kind is "verification check".
 Keep the planned commit distinct from the observed evidence base. A repository result can carry
 a 40-character lowercase hex base and the fixture Store uses a 64-character hex base.
+Use the supplied project build and verify producers for repository evidence when available.
 Check job.id and revision, numeric identities,
 event.detail for verification and approval pairs, and snapshot.planner_timelines[job.id].
 Return job_id, revision, run_id, outcome, requirements:{job_id,revision},
@@ -216,6 +219,8 @@ evidence:{candidate,base,suite,before:{exit,checks},after:{exit,checks}} with Bo
 verification_history:[{position,attempt,build,phase,passed}], optional planner:{run_id,timeline}.
 Use null or absence for missing evidence. Preserve all contract constraints.
 If correcting, use the previous sections and the observed failure. Keep working behavior.
+For review feedback, previous_ui_function_line is one-based within previous_ui.functions.
+Use the condition to reproduce the issue against the stated acceptance outcome.
 """
     for correction in range(2):
         product = generate("compose_ui", ExportUI, ui_prompt, ui_data, correction)
@@ -235,8 +240,9 @@ If correcting, use the previous sections and the observed failure. Keep working 
                 step.details["ui_digest"] = policy.digest(updated)
                 stage = tester.export_preflight(grants, {**source, **updated}, code)
                 if not stage:
-                    browser = tester.browser_evidence(quality, {**source, **updated}, handoff["checks"])
-                    step.details["downloads"] = browser["downloads"]
+                    browser = tester.browser_evidence(quality, {**source, **updated}, handoff["checks"],
+                                                      inspect_fields=True)
+                    step.details.update(downloads=browser["downloads"], completed_fields=browser["fields"])
                     failure = tester.export_rejection_probe(quality, {**source, **updated})
                     if not failure:
                         step.details["rejections"] = ["absent_job_id", "wrong_build", "foreign_job"]
@@ -257,7 +263,8 @@ If correcting, use the previous sections and the observed failure. Keep working 
 
     end = sections["test_end"]
     support = tester.export_support()
-    test_data = {**common, "implementation": code, "test_file": source[test], "helpers": support,
+    test_data = {**common, "implementation": code, "current_ui": product.model_dump(),
+                 "completed_fields": browser["fields"], "test_file": source[test], "helpers": support,
                  "unit_name": export_unit(handoff),
                  "downloads": browser["downloads"], "previous_tests": prior.get("tests")}
     prompt = skill + """
@@ -272,6 +279,9 @@ Use the exact synthetic records in browser_fixture for expected event tuples. Fo
 the recorded hashes are in downloads. The missing-first case uses the same job as A01.
 For A01 the browser fixture has plan.commit but no evidence.base. Check the recorded candidate
 and positional results. Do not infer a current evidence digest from a planned commit.
+Use completed_fields to distinguish fields present in the synthetic input from fields observed
+in the actual downloaded JSON. These observations describe the candidate, not the expected result.
+Use current_ui for the current proposal. previous_ui, when present, is the earlier proposal.
 Exercise valid evidence.base references in the repository-map and privacy inputs that supply them.
 A05 and A06 call _export_rejections(snapshots) once each, with a list of full independent
 snapshots. Use valid defaults from browser_fixture, including mode, runner, desktop, generation,
@@ -332,7 +342,7 @@ assertion. Never change expected behavior to match an implementation error.
                         break
                     if replay:
                         step.details.update(failure=result["diagnostic"], candidate=result["candidate"],
-                                            diagnostic_file=save_browser_failure(
+                                            diagnostic_file=save_diagnostic(
                                                 trace, task, attempt, edits, result["diagnostic"]))
                         step.finish("failed", "browser_execution")
                         raise RuntimeError("Repeated browser timeout on the same candidate")
@@ -353,8 +363,8 @@ assertion. Never change expected behavior to match an implementation error.
                 failure = error.rejection.model_dump(exclude_none=True)
                 index = error.rejection.check_index
             step.details["failure"] = failure
-            if browser_failure(failure):
-                step.details["diagnostic_file"] = save_browser_failure(trace, task, attempt, edits, failure)
+            if failure.get("failures"):
+                step.details["diagnostic_file"] = save_diagnostic(trace, task, attempt, edits, failure)
             step.finish("failed", "method_preflight")
             repair_keys = method_feedback(trace, handoff, step, failure, keys)
             test_data.update(previous_tests=bodies, observation=failure, repair_keys=repair_keys)
@@ -952,7 +962,7 @@ class Build:
                 if self.browser_profile == "job_export" and browser_failure(evidence["diagnostic"]):
                     with trace.step("browser_diagnostic", task_id=task, attempt_number=state["attempt"],
                                     candidate=receipt["candidate"]) as step:
-                        step.details["diagnostic_file"] = save_browser_failure(
+                        step.details["diagnostic_file"] = save_diagnostic(
                             trace, task, state["attempt"], state["edits"], evidence["diagnostic"])
                 if handoff.get("issue_retries") and prior_sections:
                     if any(f.get("index") is not None for f in evidence["diagnostic"]["failures"]):
@@ -1004,7 +1014,7 @@ class Build:
                             "previous": {"issue": "Reviewer rejected the candidate. Recheck the approved "
                                        "requirements and indicated locations. Preserve all existing behavior.",
                                        "candidate": verdict["candidate"], "validation": locations,
-                                       "findings": reviewer.feedback(handoff, verdict["findings"])}}
+                                       "findings": reviewer.feedback(handoff, verdict["findings"], state["edits"])}}
                 result = {"edits": state["edits"], "receipt": {**state["receipt"], "review": verdict}}
                 self.checkpoint(db, handoff, source, result)
                 return result

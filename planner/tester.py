@@ -319,6 +319,15 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
     assert.equal(errors,0);
     const summary={id:job.id,revision:job.revision,run_id:ids[0].run_id,outcome:job.state,
                   events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length};
+    if(typeof inspectFields !== "undefined" && job.state==="complete" && !missingPlanner){
+      // Only report presence, never values or arbitrary keys from a candidate download.
+      summary.fields={
+        planned_commit:Object.hasOwn(job.plan,"commit"),
+        input_base:Object.hasOwn(job.evidence,"base"),
+        output_base:Object.hasOwn(parsed.evidence??{},"base"),
+        output_candidate:Object.hasOwn(parsed.evidence??{},"candidate")
+      };
+    }
     if (typeof collectBytes !== "undefined") summary.raw=raw;
     results.push(summary);
   } catch(error) {
@@ -551,7 +560,7 @@ process.stdout.write(JSON.stringify(serializeJobExport(snapshot, job.id)));
 _EXPORT_BROWSER = ''' + repr(runner) + "\n"
 
 
-def browser_evidence(grants, files, checks):
+def browser_evidence(grants, files, checks, *, inspect_fields=False):
     """The browser owns the download event. Candidate files cannot supply QA receipts."""
     profile = policy.require(grants, "qa_test", "tool")
     assigned = {c["id"]: c["test_case"] for c in checks}
@@ -574,7 +583,8 @@ sys.exit(result.returncode)
 """
     image = grants["images"]["developer"]["image"]
     try:
-        result = developer.sandbox(image, {"files": assets, "browser": EXPORT_BROWSER}, runner)
+        script = "const inspectFields=true;\n" + EXPORT_BROWSER if inspect_fields else EXPORT_BROWSER
+        result = developer.sandbox(image, {"files": assets, "browser": script}, runner)
         if len(result.stdout) > 4096:
             raise ValueError("Browser verification failed")
         records = json.loads(result.stdout)
@@ -588,6 +598,13 @@ sys.exit(result.returncode)
             raise ValueError("Browser verification failed")
         if not isinstance(records, list) or len(records) != 3:
             raise ValueError("Missing download records")
+        fields = None
+        if inspect_fields:
+            fields = records[0].pop("fields", None) if isinstance(records[0], dict) else None
+            if (not isinstance(fields, dict) or set(fields) != {"planned_commit", "input_base", "output_base",
+                                                                 "output_candidate"}
+                    or not all(type(value) is bool for value in fields.values())):
+                raise ValueError("Invalid field observations")
         for item, expected in zip(records, [(41, 2, "complete", 7), (77, 3, "held", 2), (41, 2, "complete", 7)]):
             if (not isinstance(item, dict) or set(item) != {"id", "revision", "run_id", "outcome", "events", "digest", "bytes"}
                     or (item["id"], item["revision"], item["outcome"], item["events"]) != expected
@@ -602,9 +619,12 @@ sys.exit(result.returncode)
             raise ValueError("Download identity mismatch")
     except (ValueError, TypeError, OSError, TimeoutError, subprocess.TimeoutExpired):
         raise ValueError("Independent browser download verification failed") from None
-    return {"profile": "job_export", "candidate": policy.digest(files), "checks": list(EXPORT_CASES),
-            "assets": policy.digest(assets), "downloads": records,
-            "harness": hashlib.sha256(EXPORT_BROWSER.encode()).hexdigest()}
+    receipt = {"profile": "job_export", "candidate": policy.digest(files), "checks": list(EXPORT_CASES),
+               "assets": policy.digest(assets), "downloads": records,
+               "harness": hashlib.sha256(script.encode()).hexdigest()}
+    if inspect_fields:
+        receipt["fields"] = fields
+    return receipt
 
 
 def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets, final):
