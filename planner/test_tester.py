@@ -53,6 +53,7 @@ class TesterTests(unittest.TestCase):
         complete.update(approvals=[6,9], evidence={"candidate":"c"*64})
         held = record(77, 3, "held", "SECOND", [(2,"intake","accepted"),(4,"approval","held")])
         stub = """
+        fetch("/snapshot");
         const view=document.querySelector("#view");
         const add=(name,action,cls="")=>{
           const b=document.createElement("button");

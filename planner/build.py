@@ -72,10 +72,19 @@ def export_sources(source):
     return excerpts
 
 
+def export_unit(handoff):
+    """Honor the planned extra unit name without changing the nine assigned cases."""
+    assigned = {c["test_case"] for c in handoff["checks"]}
+    names = set(re.findall(r"\btest_[a-zA-Z0-9_]+_unit\b", " ".join(handoff["steps"]))) - assigned
+    if len(names) > 1:
+        raise ValueError("Ambiguous additional developer unit")
+    return next(iter(names), "test_export_safe_integer_boundary_unit")
+
+
 def export_methods(handoff, bodies):
     """Bind the approved names on the host and compile each method before assembly."""
     names = {c["id"]: c["test_case"] for c in handoff["checks"]}
-    names["unit"] = "test_export_safe_integer_boundary_unit"
+    names["unit"] = export_unit(handoff)
     if bodies.keys() != names.keys():
         raise EditError("missing_acceptance", handoff["write_paths"].index("tests/test_portable.py"))
     methods = []
@@ -133,8 +142,9 @@ def export_candidate(model, skill, context, effort, trace, task, attempt, grants
     ui_prompt = skill + """
 This is the UI stage. The scoped response schema supersedes the general edit format. The host
 assembles the edits, runs the serializer and clicks the button before requesting any tests.
-Return only JavaScript, one line per string. functions defines serializeJobExport(job, snapshot)
+Return only JavaScript, one line per string. functions defines serializeJobExport(snapshot, jobId)
 and its helpers as a standalone pure block above detail(). Throw for invalid journal identity.
+Resolve exactly one matching job in snapshot.jobs. The action calls serializeJobExport(data, job.id).
 timeline replaces only the given fragment. Preserve the surrounding loop and balanced braces.
 action is the button and download handler inserted immediately after the actions declaration.
 Use window.alert with a fixed message for rejected input. Preserve patch and polling.
@@ -183,6 +193,7 @@ If correcting, use the previous sections and the observed failure. Keep working 
     end = sections["test_end"]
     support = tester.export_support()
     test_data = {**common, "implementation": code, "test_file": source[test], "helpers": support,
+                 "unit_name": export_unit(handoff),
                  "downloads": browser["downloads"], "previous_tests": prior.get("tests")}
     prompt = skill + """
 This is the Python stage. The host writes the class and exact method headers. Return a bodies
@@ -199,13 +210,14 @@ snapshots. Use valid defaults from browser_fixture, including mode, runner, desk
 sample, repository, pending_creations, linear_retries, jobs, events and a visible task.
 Use named subtests for each case. Check one alert and zero downloads. For valid controls use
 _export_control(snapshot). For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
+Always include the selected job in snapshot["jobs"]. The helper passes its ID to the serializer.
 For A03 use Store(Path(directory)/"jobs.sqlite") in tempfile.TemporaryDirectory(), then
 job_id = store.file(fixture.TASK, ticket="ABC-1"), generation = store.power("on"),
 fixture.advance(store, generation), store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"]),
 fixture.advance(store, generation), snapshot = store.snapshot(). Select snapshot["jobs"][0].
 Read actual schema and independently check expected results. The actual Store can have non-job
-events. Keep fixture map and array expectations separate. Use the extra unit for attempt zero,
-the maximum safe integer event ID and rejection of its unsafe successor. No source assertions,
+events. Keep fixture map and array expectations separate. Follow the approved steps for the
+extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
 no extra JS, no dependencies, no skip. Preserve existing ordinary Python discovery.
 On correction return only the keys requested in repair_keys. Keep all checks and expectations.
 When the implementation is wrong, identify the discrepancy in the test and keep the failing

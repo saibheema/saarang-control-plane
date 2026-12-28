@@ -329,7 +329,8 @@ methods in two bounded responses within one attempt. The host supplies the stand
 browser and serializer test drivers, anchors the edits and verifies the combined candidate.
 Both calls receive the approved steps, deliverable, task-specific graph references and
 the snapshot, verification and timeline functions available within the task's read paths.
-The Python driver calls the JavaScript serializer with the selected job first.
+The Python driver passes the snapshot and selected job ID to the JavaScript serializer.
+The host binds the additional unit to the name in the approved steps when supplied.
 The developer checks JavaScript syntax, the serializer and real Chromium downloads before
 the test-writing call. The host binds test bodies to the approved names, compiles each method
 and runs them in order, stopping on the first failure. Each stage permits one focused correction

@@ -133,8 +133,34 @@ async function download(page, label) {
   assert.ok(fs.statSync(path).size <= 262144);
   return {name:file.suggestedFilename(),bytes:fs.readFileSync(path)};
 }
-async function check(browser, job, missingPlanner, input=snapshot, reject=false, control=false) {
-  const page=await browser.newPage({acceptDownloads:true});
+async function launch() {
+  return chromium.launch({args:["--disable-gpu","--disable-software-rasterizer",
+    "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
+}
+async function check(session, job, missingPlanner, input=snapshot, reject=false, control=false) {
+  // Chromium can stall while allocating its first renderer. Recover only before
+  // any page interaction, using a new context with no inherited storage.
+  for(let attempt=0; attempt<2; attempt++){
+    stage="browser_launch";
+    const context=await session.browser.newContext({acceptDownloads:true});
+    let timer;
+    try {
+      const page=await Promise.race([context.newPage(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error("renderer_startup")),4000);
+      })]);
+      clearTimeout(timer);
+      return await exercise(page,job,missingPlanner,input,reject,control);
+    } catch(error) {
+      if(attempt || !["renderer_startup","navigation_startup"].includes(error.message)) throw error;
+    } finally {
+      clearTimeout(timer);
+      await context.close();
+    }
+    await session.browser.close();
+    session.browser=await launch();
+  }
+}
+async function exercise(page, job, missingPlanner, input, reject, control) {
   page.setDefaultTimeout(5000);
   let writes=0, errors=0, exports=0;
   page.on("pageerror",()=>errors++);
@@ -172,7 +198,18 @@ async function check(browser, job, missingPlanner, input=snapshot, reject=false,
       return route.abort();
     });
     stage="page_load";
-    await page.goto(root+"/#synthetic-local-fixture");
+    // The deferred application script is ready at DOMContentLoaded. Wait for the
+    // actual snapshot and rendered controls rather than unrelated load events.
+    try {
+      await Promise.all([
+        page.waitForResponse(response => response.url() === root+"/snapshot" && response.ok()),
+        page.goto(root+"/#synthetic-local-fixture", {waitUntil:"domcontentloaded"})
+      ]);
+    } catch(error) {
+      if(error.name==="TimeoutError" && !errors && !snapshots && !writes && !exports)
+        throw new Error("navigation_startup");
+      throw error;
+    }
     stage="job_navigation";
     await page.getByRole("button",{name:"Jobs",exact:true}).click();
     stage=missingPlanner ? "missing_planner_navigation" : "job_navigation";
@@ -247,10 +284,9 @@ async function check(browser, job, missingPlanner, input=snapshot, reject=false,
   } finally {await page.close();}
 }
 (async()=>{
-  const browser=await chromium.launch({args:["--disable-gpu","--disable-software-rasterizer",
-    "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
-  try {await check(browser,jobs[0],false);await check(browser,jobs[1],false);await check(browser,jobs[0],true);}
-  finally {await browser.close();}
+  const session={browser:await launch()};
+  try {await check(session,jobs[0],false);await check(session,jobs[1],false);await check(session,jobs[0],true);}
+  finally {await session.browser.close();}
   process.stdout.write(JSON.stringify(results));
 })().catch(()=>{process.stdout.write(JSON.stringify({failure:stage}));process.exitCode=1});
 """
@@ -316,13 +352,13 @@ def export_preflight(grants, files, code):
     probe = EXPORT_BROWSER.split("const results = [];")[0] + "\n" + code + """
 const selected = jobs[0];
 const copy = JSON.stringify(snapshot);
-const doc = serializeJobExport(selected, snapshot);
+const doc = serializeJobExport(snapshot, selected.id);
 assert.equal(doc.job_id, selected.id);
 assert.equal(doc.revision, selected.revision);
 assert.equal(doc.run_id, events[0].run_id);
 assert.deepEqual(doc.events.map(e=>e.id), [1,3,5,6,7,8,9]);
 assert.equal(JSON.stringify(snapshot), copy);
-assert.throws(()=>serializeJobExport(selected, {...snapshot, events:[]}));
+assert.throws(()=>serializeJobExport({...snapshot, events:[]}, selected.id));
 """
     runner = developer.WORKSPACE + """
 import subprocess
@@ -350,22 +386,21 @@ def export_support():
     runner = "const collectBytes=true;\n" + browser + """
 (async()=>{
   const inputs=JSON.parse(fs.readFileSync(0,"utf8"));
-  const browser=await chromium.launch({args:["--disable-gpu","--disable-software-rasterizer",
-    "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
+  const session={browser:await launch()};
   try {
     if (inputs === null) {
-      await check(browser,jobs[0],false);
-      await check(browser,jobs[1],false);
-      await check(browser,jobs[0],true);
+      await check(session,jobs[0],false);
+      await check(session,jobs[1],false);
+      await check(session,jobs[0],true);
     } else if (!Array.isArray(inputs)) {
-      results.push(await check(browser,inputs.jobs[0],false,inputs,false,true));
+      results.push(await check(session,inputs.jobs[0],false,inputs,false,true));
     } else {
       for(const input of inputs) {
-        const outcome=await check(browser,input.jobs[0],false,input,true);
+        const outcome=await check(session,input.jobs[0],false,input,true);
         results.push(outcome);
       }
     }
-  } finally {await browser.close();}
+  } finally {await session.browser.close();}
   process.stdout.write(JSON.stringify(results));
 })().catch(()=>{process.stderr.write(stage);process.exitCode=1});
 """
@@ -396,7 +431,7 @@ def _export_serialize(snapshot, job):
 
 _EXPORT_SERIALIZER = r"""
 const [snapshot,job] = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
-process.stdout.write(JSON.stringify(serializeJobExport(job, snapshot)));
+process.stdout.write(JSON.stringify(serializeJobExport(snapshot, job.id)));
 """
 _EXPORT_BROWSER = ''' + repr(runner) + "\n"
 

@@ -138,7 +138,7 @@ class Execution(WorkflowFixture):
             control = fixture_control()
             tests = candidate_tests()
             if mode in ("fake", "missing"):
-                tests = tests.replace("await check(browser,jobs[0],true)", "await check(browser,jobs[0],false)")
+                tests = tests.replace("await check(session,jobs[0],true)", "await check(session,jobs[0],false)")
             if mode == "missing":
                 tests = tests.replace('self.assertEqual(self.records[2]["id"], 41)',
                                       'self.assertEqual(self.records[2]["id"], 77)')
@@ -201,10 +201,12 @@ class Independent(unittest.TestCase):
             if schema == "NativeDraft":
                 draft = original(schema, data)
                 draft["acceptance"][-1]["test_case"] = "test_export_privacy_allowlist_unit"
+                draft["tasks"][0]["steps"].append("Add the test_export_filed_attempt_zero_unit developer unit test.")
                 return draft
             if schema in ("ExportUI", "ExportTests"):
                 self.assertEqual(data["steps"], ["Connect the fixture to the jobs page.",
-                                                  "Verify each document in Chromium."])
+                                                  "Verify each document in Chromium.",
+                                                  "Add the test_export_filed_attempt_zero_unit developer unit test."])
                 self.assertEqual([node["id"] for node in data["evidence"]], ["app"])
                 for name in ("snapshot", "history", "record_check"):
                     self.assertTrue(data["producers"][name].startswith(f"def {name}("))
@@ -212,7 +214,8 @@ class Independent(unittest.TestCase):
                 self.assertNotIn("saarang/server.py", data)
                 action = fixture_control().splitlines()[1:]
                 action.insert(2, '    if (!data.events.length) return window.alert("Invalid input");')
-                functions = ["function serializeJobExport(job, snapshot) {",
+                functions = ["function serializeJobExport(snapshot, jobId) {",
+                             "  if (jobId !== 41) throw new Error('unknown');",
                              "  if (!snapshot.events.length) throw new Error('missing');",
                              "  return " + fixture_documents()[41] + ";", "}"]
                 if "observation" not in data:
@@ -225,6 +228,7 @@ class Independent(unittest.TestCase):
             if schema == "ExportTests":
                 self.assertEqual(len(data["downloads"]), 3)
                 self.assertIn("def _export_serialize", data["helpers"])
+                self.assertEqual(data["unit_name"], "test_export_filed_attempt_zero_unit")
                 if "repair_keys" in data:
                     self.assertEqual(data["repair_keys"], ["A01"])
                     self.assertEqual(data["observation"]["failures"][0]["assertion_kind"], "equal")
@@ -267,6 +271,7 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
         self.assertEqual([len(s["details"]["test_timings"]) for s in steps if s["step"] == "check_methods"],
                          [1, 10])
         self.assertTrue(result["edits"][TEST].startswith(self.source[TEST]))
+        self.assertIn("def test_export_filed_attempt_zero_unit(self):", result["edits"][TEST])
         metrics = self.trace()["metrics"]
         self.assertEqual(metrics["calls"], len(self.calls))
         self.assertEqual(metrics["input_tokens"], len(self.calls)*10)
