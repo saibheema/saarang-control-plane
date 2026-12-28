@@ -331,6 +331,27 @@ class Independent(unittest.TestCase):
         self.assertIn("test_export_filed_attempt_zero_unit", " ".join(plan["spec"]["tasks"][0]["steps"]))
         self.assertEqual(graph["edges"][0]["source"], "app")
 
+    def test_recalled_export_keeps_browser_rejections_out_of_privacy_unit(self):
+        path = self.request.parent / "export_contract.yaml"
+        path.write_text("name: export_contract\ninstructions: Keep browser and serializer coverage.\n")
+        self.cli("register-skill", "export_contract", "--file", path)
+        self.db.execute("INSERT INTO agent_grants VALUES ('repo','planner','export_contract',true)")
+        self.db.execute("INSERT INTO planner_skills VALUES ('repo','planner','feature','export_contract')")
+        previous = self.plan()
+        previous_run = self.trace()["run_id"]
+        self.approve(previous["hash"])
+        schema = self.db.execute("SELECT current_schema() AS name").fetchone()["name"]
+        self.cli("register-tool", "memory_read", "--settings", json.dumps({"limit": 1}))
+        original = tools.Model.plan
+        def inspect(model, skill, data):
+            self.assertIn("A09 independently calls the serializer", skill)
+            self.assertIn("A05 alone covers both corresponding browser alerts", skill)
+            self.assertNotIn("browser subtests in A09", skill)
+            return original(model, skill, data)
+        with patch.object(tools.Model, "plan", inspect):
+            result = self.plan("--recall-plan", schema, previous_run, previous["hash"])
+        self.assertEqual(result["spec"]["recalled_plan"]["run_id"], previous_run)
+
     def test_browser_failure_is_corrected_within_the_same_budget(self):
         self.reject_first = False
         plan = self.plan()
