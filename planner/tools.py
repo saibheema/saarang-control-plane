@@ -151,12 +151,12 @@ class Model:
                 e.keys() == {"source", "target", "relation", "confidence"} for e in graph["edges"]):
             # Keep the pinned graph intact in the checkpoint. Use node positions on the wire.
             indices = {node["id"]: i for i, node in enumerate(graph["nodes"])}
-            if all(e["source"] in indices and e["target"] in indices for e in graph["edges"]):
-                edges = [[indices[e["source"]], indices[e["target"]], e["relation"], e["confidence"]]
-                         for e in graph["edges"]]
-                data = {**data, "graph": {**graph, "edges": edges}}
-                instructions += (" Graph edges are [source index, target index, relation, confidence]. "
-                                 "Indices are zero-based in graph.nodes. Always cite the original node IDs.")
+            edges = [[indices.get(e["source"], e["source"]), indices.get(e["target"], e["target"]),
+                      e["relation"], e["confidence"]] for e in graph["edges"]]
+            data = {**data, "graph": {**graph, "edges": edges}}
+            instructions += (" Graph edges are [source, target, relation, confidence]. Numeric endpoints "
+                             "are zero-based positions in graph.nodes. External endpoints retain their "
+                             "original names. Cite only original IDs from graph.nodes.")
         if step and step.reader:
             history = step.reader.conversation(data)
             data = {**data, "conversation": history}

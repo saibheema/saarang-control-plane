@@ -177,6 +177,10 @@ class Independent(unittest.TestCase):
         return self.cli("build", "repo", self.job, spec["hash"], "--db", self.journal)
 
     def test_export_contract_reaches_intake_before_source_read(self):
+        graph = {"nodes": [{"id": "app", "source_file": UI}],
+                 "edges": [{"source": "app", "target": "external", "relation": "calls",
+                            "confidence": "EXTRACTED"} for _ in range(101)]}
+        self.enterContext(patch.object(tools, "index", return_value=graph))
         for name in ("export_contract", "browser_checks"):
             path = self.request.parent / (name + ".yaml")
             path.write_text(f"name: {name}\ninstructions: Keep both named downloads.\n")
@@ -186,13 +190,14 @@ class Independent(unittest.TestCase):
         original = self.response
 
         def inspect(schema, data):
-            if schema == "Review":
+            if schema in ("Review", "Triage"):
                 contract = data["registered_contract"]
                 self.assertEqual(contract["contract"], "Keep both named downloads.")
                 self.assertEqual(contract["developer"]["protected_test"], PROTECTED)
                 self.assertEqual(contract["tester"]["browser"], "job_export")
                 self.assertEqual(contract["approved_paths"], sorted(self.source))
-                if "draft" in data:
+                if "draft" in data or schema == "Triage":
+                    self.assertEqual(data["graph"]["edges"], [[0, "external", "calls", "EXTRACTED"]] * 101)
                     self.assertIn("def for_jobs(", data["approved_sources"]["planner/trace.py"])
                     self.assertIn('job["ticket"]', data["approved_sources"]["planner/trace.py"])
                 else:
@@ -201,6 +206,7 @@ class Independent(unittest.TestCase):
 
         self.response = inspect
         self.assertTrue(self.plan()["hash"])
+        self.assertEqual(graph["edges"][0]["source"], "app")
 
     def test_browser_failure_is_corrected_within_the_same_budget(self):
         self.reject_first = False

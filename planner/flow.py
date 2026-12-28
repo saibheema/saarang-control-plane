@@ -241,12 +241,19 @@ class Planner:
         if "triage" in self.route["skipped_skills"]:
             return {"triage": {"status": "ready", "skipped": True}, "questions": [], "choices": []}
         instructions = self.instructions("triage")
-        outcome = self.model_call("triage", self.model.triage, instructions, {
+        context = {
             "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
             **self.planning_sources(state),
             "memory": state["memory"], "prior_episodes": state["episodes"], "feedback": state.get("feedback", []),
             "extension_results": state.get("extension_results", {})
-        })
+        }
+        contract = self.export_context()
+        if contract:
+            context["registered_contract"] = contract
+            instructions += (" The registered contract supplies the exact checks and approved paths. "
+                             "The current read-only call evaluates feasibility. The host runs implementation "
+                             "and tests separately after approval using the scoped profiles.")
+        outcome = self.model_call("triage", self.model.triage, instructions, context)
         choices = outcome.frontier(self.nodes(state), state["memory"])
         result = {"triage": outcome.model_dump(), "choices": choices,
                   "questions": [item["question"] for item in choices]}
