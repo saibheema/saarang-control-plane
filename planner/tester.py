@@ -138,6 +138,9 @@ async function launch() {
     "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
 }
 async function check(session, job, missingPlanner, input=snapshot, reject=false, control=false) {
+  return withPage(session, page=>exercise(page,job,missingPlanner,input,reject,control));
+}
+async function withPage(session, run) {
   // Chromium can stall while allocating its first renderer. Recover only before
   // any page interaction, using a new context with no inherited storage.
   for(let attempt=0; attempt<2; attempt++){
@@ -149,7 +152,7 @@ async function check(session, job, missingPlanner, input=snapshot, reject=false,
         timer=setTimeout(()=>reject(new Error("renderer_startup")),4000);
       })]);
       clearTimeout(timer);
-      return await exercise(page,job,missingPlanner,input,reject,control);
+      return await run(page);
     } catch(error) {
       if(attempt || !["renderer_startup","navigation_startup"].includes(error.message)) throw error;
     } finally {
@@ -160,7 +163,20 @@ async function check(session, job, missingPlanner, input=snapshot, reject=false,
     session.browser=await launch();
   }
 }
-async function exercise(page, job, missingPlanner, input, reject, control) {
+// A rejection batch needs one renderer, not one Chromium context per input.
+async function rejectBatch(session, inputs) {
+  await withPage(session, async page=>{
+    const first=results.length;
+    for (let index=first; index<inputs.length; index++) {
+      caseIndex=index;
+      stage="page_load";
+      const input=inputs[index];
+      const outcome=await exercise(page,input.jobs[0],false,input,true,false,index,index===first);
+      results.push(outcome);
+    }
+  });
+}
+async function exercise(page, job, missingPlanner, input, reject, control, index=null, first=true) {
   page.setDefaultTimeout(5000);
   let writes=0, errors=0, exports=0;
   page.on("pageerror",()=>errors++);
@@ -169,7 +185,13 @@ async function exercise(page, job, missingPlanner, input, reject, control) {
   const alerts=[];
   page.on("dialog",async dialog=>{alerts.push(dialog.message());await dialog.dismiss();});
   // Keep the application's periodic refresh out of the export observation window.
-  await page.addInitScript(()=>{window.setInterval=()=>0;});
+  if(first) await page.addInitScript(()=>{
+    window.setInterval=()=>0;
+    if(location.origin==="http://127.0.0.1") {
+      sessionStorage.clear();
+      localStorage.clear();
+    }
+  });
   let snapshots=0;
   if(missingPlanner) sample.planner_timelines={[job.id]:[
     {id:"first",stage:"context",status:"passed",revision:job.revision,request_id:job.ticket,
@@ -203,7 +225,7 @@ async function exercise(page, job, missingPlanner, input, reject, control) {
     try {
       await Promise.all([
         page.waitForResponse(response => response.url() === root+"/snapshot" && response.ok()),
-        page.goto(root+"/#synthetic-local-fixture", {waitUntil:"domcontentloaded"})
+        page.goto(root+"/?case="+(index ?? 0)+"#synthetic-local-fixture", {waitUntil:"domcontentloaded"})
       ]);
     } catch(error) {
       if(error.name==="TimeoutError" && !errors && !snapshots && !writes && !exports)
@@ -211,9 +233,11 @@ async function exercise(page, job, missingPlanner, input, reject, control) {
       throw error;
     }
     stage="job_navigation";
+    // Wait for the Job card after the snapshot has been applied by the app.
     await page.getByRole("button",{name:"Jobs",exact:true}).click();
     stage=missingPlanner ? "missing_planner_navigation" : "job_navigation";
     await page.locator(".card").filter({hasText:job.task}).click();
+    if(await page.locator("#title").textContent()==="Jobs") throw new Error("selection_lost");
     await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
     const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
     const requests=snapshots;
@@ -224,6 +248,8 @@ async function exercise(page, job, missingPlanner, input, reject, control) {
       await page.waitForTimeout(80);
       assert.equal(errors,0);
       assert.equal(writes,0);
+      assert.equal(snapshots,requests);
+      assert.deepEqual(await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]),before);
       return {alerts,downloads:exports};
     }
     const file=await download(page,"Export JSON");
@@ -281,7 +307,15 @@ async function exercise(page, job, missingPlanner, input, reject, control) {
                   events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length};
     if (typeof collectBytes !== "undefined") summary.raw=raw;
     results.push(summary);
-  } finally {await page.close();}
+  } finally {
+    if(index===null) await page.close();
+    else {
+      await page.unrouteAll({behavior:"wait"});
+      page.removeAllListeners("pageerror");
+      page.removeAllListeners("dialog");
+      page.removeAllListeners("download");
+    }
+  }
 }
 (async()=>{
   const session={browser:await launch()};
@@ -380,8 +414,53 @@ print("ok")
     raise RuntimeError("Export preflight unavailable")
 
 
-def export_support():
-    """Standalone local test drivers for the assigned Python file. No product logic."""
+def export_rejection_probe(grants, files):
+    """Click on real Job cards for malformed identity and cross-build negative controls."""
+    profile = policy.require(grants, "qa_test", "tool")
+    paths = ("saarang/ui/app.js", "saarang/ui/index.html")
+    if profile.get("browser") != "job_export" or not set(paths) <= set(grants["paths"]):
+        raise PermissionError("Require approved browser assets")
+    job = dict(id=41, revision=2, task="Control", state="held", attempt=1, ticket="story:fixture",
+               executor="repository", story=True, approval="synthetic")
+    base = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
+                sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
+    missing = {**job}
+    del missing["id"]
+    event = dict(job=41, revision=2, attempt=1, run_id="a"*64, created=1700000001)
+    build = dict(event, id=2, kind="building", stage="developer", status="running")
+    verdict = dict(event, id=3, kind="verification check", stage="tester", status="passed",
+                   detail=dict(revision=2, attempt=1, build=2, passed=True, phase="candidate", case="test"))
+    cases = [dict(base, jobs=[missing], events=[dict(event, id=1, kind="filed", stage="intake", status="accepted")]),
+             dict(base, events=[build, dict(verdict, detail={**verdict["detail"], "build": 99})]),
+             dict(base, events=[dict(build, job=77), verdict])]
+    data = {"files": {key: files[key] for key in paths}, "inputs": cases, "browser": export_runner()}
+    result = developer.sandbox(grants["images"]["developer"]["image"], data, developer.WORKSPACE + """
+import subprocess
+result = subprocess.run(["node", "-e", data["browser"]], input=json.dumps(data["inputs"]),
+                        capture_output=True, text=True, timeout=25)
+if result.returncode:
+    print(result.stderr[:100])
+    sys.exit(1)
+print(result.stdout[:4096])
+""")
+    if result.returncode:
+        match = re.fullmatch(r"(browser_launch|page_load|job_navigation|download|side_effects):([0-2]):"
+                             r"(selection_lost|timeout|renderer_startup|navigation_startup|assertion|other)",
+                             result.stdout.strip())
+        if match:
+            return {"stage": match[1], "case": int(match[2]), "kind": match[3]}
+        return {"stage": "rejection_probe"}
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list) or len(rows) != len(cases):
+        raise ValueError("Missing browser rejection results")
+    for index, row in enumerate(rows):
+        if (row.get("downloads") != 0 or len(row.get("alerts", [])) != 1 or
+                not row["alerts"][0].strip() or "synthetic" in row["alerts"][0].lower()):
+            return {"stage": "rejection", "case": index}
+    return None
+
+
+def export_runner():
     browser, _ = EXPORT_BROWSER.rsplit("(async()=>{", 1)
     runner = "const collectBytes=true;\n" + browser + """
 let caseIndex=0;
@@ -396,11 +475,7 @@ let caseIndex=0;
     } else if (!Array.isArray(inputs)) {
       results.push(await check(session,inputs.jobs[0],false,inputs,false,true));
     } else {
-      for(const input of inputs) {
-        caseIndex=results.length;
-        const outcome=await check(session,input.jobs[0],false,input,true);
-        results.push(outcome);
-      }
+      await rejectBatch(session,inputs);
     }
   } finally {await session.browser.close();}
   process.stdout.write(JSON.stringify(results));
@@ -408,11 +483,18 @@ let caseIndex=0;
   const kind=error.name==="TimeoutError" ? "timeout" :
     error.name==="AssertionError" ? "assertion" :
     error.message==="renderer_startup" ? "renderer_startup" :
-    error.message==="navigation_startup" ? "navigation_startup" : "other";
+    error.message==="navigation_startup" ? "navigation_startup" :
+    error.message==="selection_lost" ? "selection_lost" : "other";
   process.stderr.write(stage+":"+caseIndex+":"+kind);
   process.exitCode=1;
 });
 """
+    return runner
+
+
+def export_support():
+    """Standalone local test drivers for the assigned Python file. No product logic."""
+    runner = export_runner()
     return '''
 import functools
 

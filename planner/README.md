@@ -340,6 +340,12 @@ records input and instruction digests, assigned checks and graph counts for each
 When a method fails twice, the next attempt in the same build receives the failed case,
 the previous bodies and the bounded observation. Browser errors carry the zero-based input
 index and failure category. A stalled renderer can restart once before any UI interaction.
+The Job export UI preflight checks an absent job ID, a nonexistent build and a foreign
+build through the actual button. The developer can edit the navigation declaration to
+preserve an undefined Job ID. Rejection batches reuse a Chromium page, navigate to a
+fresh document with empty storage for each input and isolate the request and event handlers.
+Startup recovery resumes at the first unfinished input. The independent download gate,
+protected suite, named acceptance methods and fresh QA still run on the assembled candidate.
 The developer receives the preceding UI and test sections in memory within the same task.
 Failed code stays out of persisted diagnostics. Python syntax failures include the line,
 column and a bounded category. Model usage counts the two responses individually. The runner records elapsed milliseconds per

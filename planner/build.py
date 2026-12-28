@@ -34,6 +34,7 @@ class Candidate(BaseModel):
 
 class ExportUI(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    navigation: StrictStr
     functions: list[StrictStr] = Field(min_length=1, max_length=400)
     timeline: list[StrictStr] = Field(min_length=1, max_length=30)
     action: list[StrictStr] = Field(min_length=1, max_length=40)
@@ -54,7 +55,7 @@ def export_sections(handoff, source):
     text = source[ui]
     start = text.index("  if (planner?.length) {")
     end = text.index("    for (const entry of [...planner].reverse()) {", start)
-    return {"timeline": text[start:end].rstrip("\n"), "detail": "function detail() {",
+    return {"navigation": "function navigate(destination, id = null) {", "timeline": text[start:end].rstrip("\n"), "detail": "function detail() {",
             "actions": '  const actions = group("row space");', "test_end": source[test].splitlines(keepends=True)[-1]}
 
 
@@ -147,6 +148,10 @@ assembles the edits, runs the serializer and clicks the button before requesting
 Return only JavaScript, one line per string. functions defines serializeJobExport(snapshot, jobId)
 and its helpers as a standalone pure block above detail(). Throw for invalid journal identity.
 Resolve exactly one matching job in snapshot.jobs. The action calls serializeJobExport(data, job.id).
+navigation replaces just the navigate declaration. A click on a card without an id passes undefined.
+The default id=null loses this distinction and returns to Jobs without a button. Preserve undefined
+for destination "Job" and null for other destinations. Keep the existing body. The selected malformed
+job must render, and pressing Export JSON must alert and download nothing.
 timeline replaces only the given fragment. Preserve the surrounding loop and balanced braces.
 action is the button and download handler inserted immediately after the actions declaration.
 Use window.alert with a fixed message for rejected input. Preserve patch and polling.
@@ -170,6 +175,8 @@ If correcting, use the previous sections and the observed failure. Keep working 
                      "\n// END JOB EXPORT\n\n" + sections["detail"]),
             TextEdit(before=sections["timeline"], after="\n".join(product.timeline)),
             TextEdit(before=sections["actions"], after=sections["actions"] + "\n" + "\n".join(product.action))]
+        if product.navigation != sections["navigation"]:
+            changes.append(TextEdit(before=sections["navigation"], after=product.navigation))
         check()
         with trace.step("check_ui", task_id=task, attempt_number=attempt, correction=correction) as step:
             try:
@@ -180,8 +187,12 @@ If correcting, use the previous sections and the observed failure. Keep working 
                 if not stage:
                     browser = tester.browser_evidence(quality, {**source, **updated}, handoff["checks"])
                     step.details["downloads"] = browser["downloads"]
-                    break
-                failure = {"stage": stage}
+                    failure = tester.export_rejection_probe(quality, {**source, **updated})
+                    if not failure:
+                        step.details["rejections"] = ["absent_job_id", "wrong_build", "foreign_job"]
+                        break
+                else:
+                    failure = {"stage": stage}
             except tester.BrowserFailure as error:
                 failure = {"stage": error.code}
             except EditError as error:
@@ -211,7 +222,12 @@ the recorded hashes are in downloads. The missing-first case uses the same job a
 A05 and A06 call _export_rejections(snapshots) once each, with a list of full independent
 snapshots. Use valid defaults from browser_fixture, including mode, runner, desktop, generation,
 sample, repository, pending_creations, linear_retries, jobs, events and a visible task.
-Use named subtests for each case. Check one alert and zero downloads. For valid controls use
+Use named subtests for each case. Check one alert and zero downloads.
+A05 includes an omitted job.id, not just null. Keep job.task nonempty and job.state="held".
+A06 use kind="verification check", detail={revision,attempt,build,passed,phase,case}.
+Make missing_build omit the key. For later_build, include the real building event with a higher id.
+For a foreign build, mutate the building event only. Use independent deep copies for each input.
+Use _export_control for unrelated-event and valid controls, including a valid earlier build. For valid controls use
 _export_control(snapshot). For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
 Always include the selected job in snapshot["jobs"]. The helper passes its ID to the serializer.
 For A03 use Store(Path(directory)/"jobs.sqlite") in tempfile.TemporaryDirectory(), then

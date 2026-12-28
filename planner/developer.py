@@ -36,7 +36,7 @@ class Failure(BaseModel):
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
                            "page_errors"] | None = None
     browser_case: int | None = Field(default=None, ge=0, le=999)
-    browser_error: Literal["timeout", "assertion", "renderer_startup", "navigation_startup", "other"] | None = None
+    browser_error: Literal["timeout", "assertion", "renderer_startup", "navigation_startup", "selection_lost", "other"] | None = None
 
 
 class Diagnostic(BaseModel):
@@ -348,7 +348,7 @@ class Report(unittest.TextTestResult):
                     stage = fields[0]
                 elif (len(fields) == 3 and fields[1].isascii() and fields[1].isdigit()
                       and len(fields[1]) <= 3 and fields[2] in ("timeout", "assertion", "renderer_startup",
-                                                                "navigation_startup", "other")):
+                                                                "navigation_startup", "selection_lost", "other")):
                     stage, browser_case, browser_error = fields[0], int(fields[1]), fields[2]
         error_type = None
         if kind == "exception":

@@ -226,7 +226,7 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
             if schema == "ExportUI":
                 self.assertNotIn("saarang/server.py", data)
                 action = fixture_control().splitlines()[1:]
-                action.insert(2, '    if (!data.events.length) return window.alert("Invalid input");')
+                action.insert(2, '    if (!data.events.length || !job.id || data.events.length === 2) return window.alert("Invalid input");')
                 functions = ["function serializeJobExport(snapshot, jobId) {",
                              "  if (jobId !== 41) throw new Error('unknown');",
                              "  if (!snapshot.events.length) throw new Error('missing');",
@@ -237,7 +237,9 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                     self.assertEqual(data["observation"]["stage"], "javascript_syntax")
                 else:
                     self.assertEqual(data["observation"]["failures"][0]["browser_case"], 1)
-                return {"functions": functions, "timeline": data["sections"]["timeline"].replace(
+                return {"functions": functions,
+                        "navigation": 'function navigate(destination, id = destination === "Job" ? undefined : null) {',
+                        "timeline": data["sections"]["timeline"].replace(
                             "planner[0].run_id.slice", "(planner[0].run_id || '').slice").splitlines(),
                         "action": action}
             if schema == "ExportTests":
