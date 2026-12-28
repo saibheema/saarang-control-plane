@@ -29,6 +29,8 @@ class Failure(BaseModel):
                             "none", "not_none", "python_assert", "other"] | None = None
     assertion_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     subprocess_kind: Literal["syntax", "assertion", "missing_module", "node_exception", "unknown"] | None = None
+    exception_type: Literal["KeyError", "IndexError", "TypeError", "ValueError", "AttributeError",
+                            "NameError", "RuntimeError", "OverflowError", "other"] | None = None
     browser_stage: Literal["browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
                            "download", "side_effects", "parse", "privacy", "identity", "timeline",
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
@@ -286,13 +288,16 @@ import unittest
 failures = []
 indices = {tuple(check): index for index, check in enumerate(data["checks"])}
 
-def record(kind, index=None, line=None, subprocess_exit=None, subprocess_kind=None, browser_stage=None):
+def record(kind, index=None, line=None, subprocess_exit=None, subprocess_kind=None, browser_stage=None,
+           exception_type=None):
     if len(failures) < 4:
         item = {"kind": kind, "index": index, "line": line, "subprocess_exit": subprocess_exit}
         if subprocess_kind:
             item["subprocess_kind"] = subprocess_kind
         if browser_stage:
             item["browser_stage"] = browser_stage
+        if exception_type:
+            item["exception_type"] = exception_type
         failures.append(item)
 
 class Report(unittest.TextTestResult):
@@ -335,7 +340,12 @@ class Report(unittest.TextTestResult):
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
                            "page_errors"):
                 stage = message
-        record(kind, index, line, code, subtype, stage)
+        error_type = None
+        if kind == "exception":
+            error_type = {KeyError: "KeyError", IndexError: "IndexError", TypeError: "TypeError",
+                          ValueError: "ValueError", AttributeError: "AttributeError", NameError: "NameError",
+                          RuntimeError: "RuntimeError", OverflowError: "OverflowError"}.get(err[0], "other")
+        record(kind, index, line, code, subtype, stage, error_type)
 
     def addFailure(self, test, err):
         self.problem(test, err)

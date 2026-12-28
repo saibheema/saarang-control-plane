@@ -3,7 +3,11 @@ from datetime import datetime
 
 
 def summarize(steps, timeline, verified, total, approved):
-    calls = [s["details"] for s in steps if s["step"] in ("model", "implement", "review", "test_design")]
+    split = {(s.get("task_id"), s["details"].get("attempt_number")) for s in steps
+             if s["step"] in ("compose_ui", "compose_tests")}
+    calls = [s["details"] for s in steps
+             if s["step"] in ("model", "compose_ui", "compose_tests", "review", "test_design")
+             or (s["step"] == "implement" and (s.get("task_id"), s["details"].get("attempt_number")) not in split)]
     usage = [c.get("usage") for c in calls]
 
     def tokens(field):

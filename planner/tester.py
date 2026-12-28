@@ -357,7 +357,7 @@ def _export_serialize(snapshot, job):
 
 _EXPORT_SERIALIZER = r"""
 const [snapshot,job] = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
-process.stdout.write(JSON.stringify(serializeJobExport(snapshot,job)));
+process.stdout.write(JSON.stringify(serializeJobExport(job, snapshot)));
 """
 _EXPORT_BROWSER = ''' + repr(runner) + "\n"
 
@@ -452,6 +452,10 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
             step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"],
                                 test_timings=receipt["test_timings"])
             if not receipt["passed"]:
+                step.details["diagnostic"] = receipt["diagnostic"]
+                step.details["failed_check_ids"] = [
+                    checks[item["index"]]["id"] for item in receipt["diagnostic"]["failures"]
+                    if item.get("index") is not None and item["index"] < len(checks)]
                 raise ValueError("Independent regression or acceptance checks failed")
             return {"receipt": {**state["receipt"], **receipt}}
 

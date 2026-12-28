@@ -130,6 +130,19 @@ class Builder(unittest.TestCase):
             with self.subTest(path=path), self.assertRaises(EditError):
                 preserve_baseline(task, source, {path: text})
 
+    def test_python_syntax_diagnostics_identify_the_line_without_source_text(self):
+        task = {**self.task, "write_paths": ["test.py"]}
+        source = {"test.py": "class Case:\n    pass\n"}
+        for broken, kind in [("    value = 'PRIVATE", "string"), ("    value = (1", "unclosed"),
+                             ("    def test_x(self):\n    pass", "indentation")]:
+            with self.subTest(kind=kind), self.assertRaises(EditError) as raised:
+                preserve_baseline(task, source, {"test.py": source["test.py"] + broken})
+            record = raised.exception.rejection
+            self.assertEqual(record.syntax_kind, kind)
+            self.assertGreaterEqual(record.line, 3)
+            self.assertGreaterEqual(record.column, 1)
+            self.assertNotIn("PRIVATE", record.model_dump_json())
+
     def test_model_output_is_only_file_text(self):
         for output in ({"edits": {}}, {"edits": {"left.py": 1}}, {"edits": {"left.py": "text"}},
                        {"edits": {"left.py": [{"before": "x", "after": "y"}]}, "run": "cmd"},
@@ -564,6 +577,8 @@ class DeveloperIntegration(WorkflowFixture):
                 if category == "subprocess":
                     self.assertEqual(failure["subprocess_exit"], 23)
                     self.assertEqual(failure["subprocess_kind"], "syntax")
+                if category == "exception":
+                    self.assertEqual(failure["exception_type"], "RuntimeError")
                 self.assertEqual(receipt["test_timings"][0]["check_id"], "A1")
                 self.assertGreaterEqual(receipt["test_timings"][0]["elapsed_ms"], 0)
 

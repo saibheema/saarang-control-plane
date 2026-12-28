@@ -202,11 +202,17 @@ class Independent(unittest.TestCase):
                 draft = original(schema, data)
                 draft["acceptance"][-1]["test_case"] = "test_export_privacy_allowlist_unit"
                 return draft
+            if schema in ("ExportUI", "ExportTests"):
+                self.assertEqual(data["steps"], ["Connect the fixture to the jobs page.",
+                                                  "Verify each document in Chromium."])
+                self.assertEqual([node["id"] for node in data["evidence"]], ["app"])
+                for name in ("snapshot", "history", "record_check"):
+                    self.assertTrue(data["producers"][name].startswith(f"def {name}("))
             if schema == "ExportUI":
                 self.assertNotIn("saarang/server.py", data)
                 action = fixture_control().splitlines()[1:]
                 action.insert(2, '    if (!data.events.length) return window.alert("Invalid input");')
-                return {"functions": ["function serializeJobExport(snapshot, job) { return job.id; }"],
+                return {"functions": ["function serializeJobExport(job, snapshot) { return job.id; }"],
                         "timeline": data["sections"]["timeline"].replace(
                             "planner[0].run_id.slice", "(planner[0].run_id || '').slice").splitlines(),
                         "action": action}
@@ -241,6 +247,10 @@ class Driver(unittest.TestCase):
                           ("implement", "compose_ui", "compose_tests", "sandbox", "browser_gate", "review", "test_browser")],
                          ["implement", "compose_ui", "compose_tests", "sandbox", "browser_gate", "review", "test_browser"])
         self.assertTrue(result["edits"][TEST].startswith(self.source[TEST]))
+        metrics = self.trace()["metrics"]
+        self.assertEqual(metrics["calls"], len(self.calls))
+        self.assertEqual(metrics["input_tokens"], len(self.calls)*10)
+        self.assertEqual(metrics["output_tokens"], len(self.calls)*20)
         self.assertEqual(self.repo.writes, [])
 
     def test_restart_restores_timeout_feedback_for_the_correct_check(self):

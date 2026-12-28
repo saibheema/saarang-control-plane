@@ -1,6 +1,6 @@
 # Saarang testing readiness
 
-The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 491 distinct tests, including 333 application, 151 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
+The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 492 distinct tests, including 333 application, 152 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
 
 ## Coverage inventory
 
@@ -24,14 +24,14 @@ The original application inventory contained 324 tests across seven suites. The 
 
 ## Independent agent suites
 
-The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 79 tests. The 151 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
+The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 80 tests. The 152 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
 
 Run these commands from the root in a Python 3.11+ environment with `planner/requirements.txt` installed and `SAARANG_PLANNER_DB` pointing to a local PostgreSQL database. Each database test creates and drops a private schema and uses a temporary artifact directory. Use a role permitted to create schemas. A skipped database test is incomplete coverage.
 
 | Suite and exact command | Passed | Contract and negative cases |
 | --- | ---: | --- |
 | Planner and plan mode · `python -m unittest planner.test_planner -v` | 31 | Route preview does not invoke a model. A cyclic draft, invented research source, unsafe Unicode input and unresolved conflicting scope block approval. Defensive login requirements pass. Pinned review commits survive default branch changes and invalid or mismatched commits block handoff. Local pinned reads ignore uncommitted files and deny publication. |
-| Developer · `python -m unittest planner.test_developer -v` | 36 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. Synthetic sandbox failures exercise bounded diagnostics, privacy, attempt exhaustion, cross-run isolation and correction. One-, three- and nine-check contracts cover host-derived metadata, baseline preservation, missing or duplicate tests, malformed responses, assertion references and transport failure. |
+| Developer · `python -m unittest planner.test_developer -v` | 37 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. Synthetic sandbox failures exercise bounded diagnostics, privacy, attempt exhaustion, cross-run isolation and correction. One-, three- and nine-check contracts cover host-derived metadata, baseline preservation, missing or duplicate tests, malformed responses, assertion references and transport failure. |
 | Reviewer · `python -m unittest planner.test_reviewer -v` | 13 | Recognize assertions in the portable pipe test’s try block. Reject missing, unreachable, duplicate and self-comparing assertions. Test stale evidence, invalid findings, bounded location correction and a simulated defect report after green tests. |
 | Tester · `python -m unittest planner.test_tester -v` | 15 | Exercise independent checks, protected regression, scenario filename collisions, invalid scanner output and metric failures. A real scanner checks a synthetic debug configuration. |
 | Delivery · `python -m unittest planner.test_delivery -v` | 14 | Reconcile lost branch and PR responses, check exact candidate edits, ignore self-approval and stale reviews, test dismissal and duplicate feedback, and verify Linear pagination and identity. |

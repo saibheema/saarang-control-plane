@@ -327,8 +327,12 @@ The `qa_test` profile `"browser":"job_export"` requires independent Chromium dow
 For the nine-check Job export contract the developer produces the UI sections and Python
 methods in two bounded responses within one attempt. The host supplies the standalone
 browser and serializer test drivers, anchors the edits and verifies the combined candidate.
-The developer receives the preceding UI sections in memory within the same task. Failed
-code stays out of persisted diagnostics. The runner records elapsed milliseconds per
+Both calls receive the approved steps, deliverable, task-specific graph references and
+the snapshot, verification and timeline functions available within the task's read paths.
+The Python driver calls the JavaScript serializer with the selected job first.
+The developer receives the preceding UI and test sections in memory within the same task.
+Failed code stays out of persisted diagnostics. Python syntax failures include the line,
+column and a bounded category. Model usage counts the two responses individually. The runner records elapsed milliseconds per
 assigned check and unit, a bounded subprocess category and the failing browser stage.
 A timeout can use the remaining attempts. Restart reads
 the last matching failure for the same run and task.
