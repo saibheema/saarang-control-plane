@@ -22,6 +22,21 @@ class ReviewerTests(unittest.TestCase):
         finding["condition"] = "repeated_case_label"
         self.assertNotIn("condition", reviewer.feedback({"checks": checks}, [finding], edits)[0])
 
+    def test_actionable_export_feedback_uses_only_approved_reproductions(self):
+        cases = [("A04", "test_export_revision_and_attempt_isolation", "phase_order", "opposite"),
+                 ("A07", "test_export_planner_identity_subtests", "planner_stages", "validate"),
+                 ("A08", "test_export_missing_first_planner_id_browser", "invalid_timestamp", "JSON object")]
+        checks = [dict(id=key, test_case=name, when="Export", expect="Preserve the journal")
+                  for key, name, _, _ in cases]
+        for key, _, condition, detail in cases:
+            finding = dict(check_id=key, issue="incorrect_result", path="saarang/ui/app.js", line=12,
+                           condition=condition, defect="PRIVATE_SYNTHETIC_REVIEW")
+            result = reviewer.feedback({"checks": checks}, [finding])[0]
+            self.assertIn(detail, result["reproduction"])
+            self.assertNotIn("PRIVATE", str(result))
+            finding["condition"] = "malformed_id" if key != "A07" else "phase_order"
+            self.assertNotIn("reproduction", reviewer.feedback({"checks": checks}, [finding])[0])
+
     def test_portable_pipe_assertions_in_try_body_are_reachable(self):
         from pathlib import Path
         path = "tests/test_portable.py"

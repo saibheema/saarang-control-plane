@@ -318,7 +318,10 @@ verification_history:[{position,attempt,build,phase,passed}], optional planner:{
 Use null or absence for missing evidence. Preserve all contract constraints.
 If correcting, use the previous sections and the observed failure. Keep working behavior.
 For review feedback, previous_ui_function_line is one-based within previous_ui.functions.
-Use the condition to reproduce the issue against the stated acceptance outcome.
+Use the condition and reproduction to check the previous code against the stated acceptance outcome.
+For planner history, verify the context and validate stages from the browser fixture with valid IDs.
+Guard date conversion against non-primitive timestamps. Check the same verification cases across phases
+in different order, preserving repeated occurrences and distinct builds.
 """
     for correction in range(2):
         product = generate("compose_ui", ExportUI, ui_prompt, ui_data, correction)

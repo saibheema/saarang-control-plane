@@ -21,7 +21,8 @@ class Finding(BaseModel):
     issue: Literal["missing_behavior", "incorrect_result", "invalid_input", "regression",
                    "missing_test", "source_only_test", "privacy", "other"] = "other"
     condition: Literal["missing_later_id", "malformed_id", "mixed_ids", "repeated_case_label",
-                       "superseded_revision", "later_attempt", "cleared_evidence"] | None = None
+                       "superseded_revision", "later_attempt", "cleared_evidence", "phase_order",
+                       "planner_stages", "invalid_timestamp"] | None = None
 
 
 class Verdict(BaseModel):
@@ -36,6 +37,22 @@ class State(TypedDict, total=False):
     correction: dict
 
 
+REVIEW_CASES = {
+    "test_export_revision_and_attempt_isolation": {
+        "phase_order": "Compare the same two checks in opposite baseline and candidate order within one build. "
+                       "Inspect positional identity across phases, including start and verdict pairs.",
+    },
+    "test_export_planner_identity_subtests": {
+        "planner_stages": "Use matching planner entries with valid run IDs and the context and validate "
+                          "stages from the browser fixture. Check that both entries survive in order.",
+    },
+    "test_export_missing_first_planner_id_browser": {
+        "invalid_timestamp": "Open the Job timeline with a matching planner entry whose timestamp is "
+                             "a JSON object instead of a date. Check rendering and the journal download.",
+    },
+}
+
+
 def feedback(handoff, findings, edits=None):
     """Use trusted acceptance text and a bounded issue type, never raw reviewer prose."""
     checks = {c["id"]: c for c in handoff["checks"]}
@@ -46,6 +63,9 @@ def feedback(handoff, findings, edits=None):
         if check:
             item.update(check_id=check["id"], when=check["when"], expect=check["expect"])
             condition = finding.get("condition")
+            case = REVIEW_CASES.get(check.get("test_case"), {}).get(condition)
+            if case:
+                item.update(condition=condition, reproduction=case)
             if condition and condition in {
                 "test_export_planner_identity_subtests": {"missing_later_id", "malformed_id", "mixed_ids"},
                 "test_export_revision_and_attempt_isolation": {"repeated_case_label", "superseded_revision",
@@ -134,8 +154,10 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
                                            "Report only actionable defects in edited files. Give each finding "
                                            "an approved check_id and issue category. For export findings, supply "
                                            "the matching condition from the schema when applicable. For A07 use "
-                                           "missing_later_id, malformed_id or mixed_ids. For A04 use repeated_case_label, "
-                                           "superseded_revision, later_attempt or cleared_evidence. "
+                                           "missing_later_id, malformed_id, mixed_ids or planner_stages. "
+                                           "For A04 use repeated_case_label, phase_order, superseded_revision, "
+                                           "later_attempt or cleared_evidence. For A08 use invalid_timestamp "
+                                           "when malformed planner timestamps prevent navigation. "
                                            "Cite one-based lines in the "
                                            "complete edited file within line_limits. On correction retain real "
                                            "defects and repair the references.",
