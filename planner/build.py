@@ -50,6 +50,12 @@ class ExportTests(BaseModel):
     bodies: dict[str, StrictStr] = Field(min_length=1, max_length=10)
 
 
+class ExportRepair(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    verification: StrictStr = Field(min_length=1, max_length=6000)
+    planner: StrictStr = Field(min_length=1, max_length=6000)
+
+
 def export_test_schema(requested):
     """Require each requested method on the wire. Keep partial replies available for coverage repair."""
     schema = ExportTests.model_json_schema()
@@ -277,7 +283,7 @@ def load_export_candidate(handoff, source, directory, digest):
     return edits
 
 
-def extend_export_tests(handoff, source, saved, additions):
+def extend_export_tests(handoff, source, saved, additions, *, repair=False):
     """Append regression subtests to the existing methods, preserving all previous code."""
     test = "tests/test_portable.py"
     names = {c["id"]: c["test_case"] for c in handoff["checks"]}
@@ -291,9 +297,17 @@ def extend_export_tests(handoff, source, saved, additions):
     for key, body in additions.items():
         method = methods[names[key]]
         suffix = textwrap.indent(textwrap.dedent(body).strip("\n"), "        ") + "\n"
-        insertions[method.end_lineno] = suffix
-    for line, suffix in sorted(insertions.items(), reverse=True):
-        lines.insert(line, suffix)
+        if repair and key == "A04":
+            # The rejected subtest asserted the wrong positions. Replace only that terminal subtest.
+            old = method.body[-1]
+            if not isinstance(old, ast.With) or "phase_order" not in ast.get_source_segment(original, old):
+                raise PermissionError("Missing rejected phase-order subtest")
+            method.body.pop()
+            insertions[old.lineno - 1] = (old.end_lineno, suffix)
+            continue
+        insertions[method.end_lineno] = (method.end_lineno, suffix)
+    for line, (end, suffix) in sorted(insertions.items(), reverse=True):
+        lines[line:end] = [suffix]
     updated = "".join(lines)
     updated_tree = ast.parse(updated)
     after = {node.name: node for node in ast.walk(updated_tree) if isinstance(node, ast.FunctionDef)}
@@ -301,6 +315,8 @@ def extend_export_tests(handoff, source, saved, additions):
         previous = methods[names[key]]
         current = after[names[key]]
         extra = current.body[len(previous.body):]
+        if repair and key == "A04" and "phase_order" not in additions[key]:
+            raise PermissionError("Missing corrected phase-order subtest")
         if not reviewer.has_assertion(ast.Module(body=extra, type_ignores=[])) or not any(
                 isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "subTest"
                 for node in ast.walk(ast.Module(body=extra, type_ignores=[]))):
@@ -323,11 +339,55 @@ def extend_export_tests(handoff, source, saved, additions):
     return proposal
 
 
-def reuse_export(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved):
+def repair_export_ui(model, skill, context, effort, trace, task, attempt, saved):
+    """Give the developer the rejected code and change only the two failing serializer sections."""
+    handoff, source = context["handoff"], context["source"]
+    path = "saarang/ui/app.js"
+    ui = saved[path]
+    start = ui.index("      if (!buildStates.has(detail.build))")
+    end = ui.index("\n    }\n    if ((event.kind", start)
+    planner = ui.index("    const plannerStages = ", end)
+    boundary = ui.index("\n    if (entries.length", planner)
+    sections = {"verification": ui[start:end], "planner": ui[planner:boundary]}
+    stages = tester.planner_stages(source)
+    data = {"sections": sections, "current_ui": ui.split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0],
+            "checks": handoff["checks"], "requirements": handoff["requirements"], "steps": handoff["steps"],
+            "evidence": context["evidence"], "producers": export_sources(source), "planner_stages": stages,
+            "feedback": context["failed_candidate"], "task_feed": trace.memory.task_feed(handoff)}
+    instructions = skill + """
+Repair the two indicated sections of the rejected export. Return only verification and planner
+as replacement JavaScript strings for the exact sections supplied. Preserve all surrounding code.
+The reviewer rejected A04 phase_order. The old mapping shares case positions across phases, so
+baseline A then B and candidate B then A produced candidate positions [1,0]. With candidate
+verdicts [true,false], lookup by those positions incorrectly returns [false,true]. Assign positions
+by the recorded order within the same revision, build, attempt and phase. Each phase starts at
+zero. Match starts with their verdicts by case and occurrence, including repeated labels, while
+preserving null starts and standalone verdicts. Keep the existing verificationHistory fields.
+A07 lost a complete matching planner timeline because the stage allowlist is incomplete. Include
+every exact name in planner_stages plus the existing valid names. Preserve the explicit stage and
+status allowlists and all identity checks. Keep both declarations in the planner section.
+"""
+    with trace.step("compose_ui", task_id=task, attempt_number=attempt, correction=0,
+                    reused_candidate=policy.digest(saved), handoff_digest=policy.digest(handoff),
+                    input_digest=policy.digest(data), instructions_digest=policy.digest(instructions),
+                    checks=[c["id"] for c in handoff["checks"]], steps=len(data["steps"]),
+                    graph_nodes=len(data["evidence"]), producers=sorted(data["producers"]),
+                    model=model.name, effort=effort,
+                    episode_ids=[item["id"] for item in data["task_feed"]["episodes"]]) as step:
+        response = model.structured(ExportRepair, instructions, data, effort=effort)
+        step.details["response_digest"] = policy.digest(response.model_dump())
+    changes = [TextEdit(before=original, after=getattr(response, name)) for name, original in sections.items()]
+    return {**saved, **apply_edits(handoff, saved, Candidate(edits={path: changes}))}
+
+
+def reuse_export(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved, *, repair=False):
     """Recheck the saved UI, then ask for test additions only. Normal build gates still apply."""
     handoff, source = context["handoff"], context["source"]
     ui, test = "saarang/ui/app.js", "tests/test_portable.py"
     candidate = policy.digest(saved)
+    if repair:
+        saved = repair_export_ui(model, skill, context, effort, trace, task, attempt, saved)
+        check()
     with trace.step("check_ui", task_id=task, attempt_number=attempt, reused_candidate=candidate) as step:
         files = {**source, **saved}
         code = saved[ui].split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0]
@@ -335,6 +395,11 @@ def reuse_export(model, skill, context, effort, trace, task, attempt, grants, qu
             raise ValueError("Saved export failed current UI checks")
         browser = tester.browser_evidence(quality, files, handoff["checks"], inspect_fields=True)
         step.details.update(downloads=browser["downloads"], completed_fields=browser["fields"])
+        if repair:
+            result = tester.export_regression_probe(grants, source, code)
+            step.details["regression"] = result
+            if not result["passed"]:
+                raise ValueError("Export regression probe failed")
     keys = ["A04", "A07", "A09"]
     checks = handoff["checks"]
     methods = {m.name: ast.get_source_segment(saved[test], m)
@@ -366,6 +431,19 @@ synthetic label. Call _export_rejections once with both snapshots. Assert one ge
 'Unable to export this job.' and zero downloads for each. The alerts field is a list, downloads an int.
 Return all three additions in one response. No edits to the UI, existing methods or other files.
 """
+    if repair:
+        data["planner_stages"] = tester.planner_stages(source)
+        instructions += """
+For this repair, A04 replaces only the terminal with self.subTest(name='phase_order') block,
+whose old expectations were incorrect. Return the entire corrected named block. Use the existing
+check(identifier, attempt, build, phase, passed, case) helper and event helper. Use build 10 and
+attempt 2 for the current evidence. Set the after.checks list to [True, False] and make candidate
+two pass and one fail. Assert both the ordered positions and lookup of verdicts by position.
+The original repeated_case_label block is preserved separately. A07 appends a new named block using
+the existing entry and base, with the entire planner_stages list and a distinct timestamp per stage.
+For A09 append the browser rejection cases. The existing browser rejection helper accepts a list of
+snapshots. Do not repeat the existing method or class headers.
+"""
     check()
     with trace.step("compose_tests", task_id=task, attempt_number=attempt, correction=0,
                     reused_candidate=candidate, handoff_digest=policy.digest(handoff),
@@ -378,7 +456,7 @@ Return all three additions in one response. No edits to the UI, existing methods
     check()
     with trace.step("check_methods", task_id=task, attempt_number=attempt, reused_candidate=candidate,
                     requested_methods=keys, received_methods=sorted(response.bodies)) as step:
-        proposal = extend_export_tests(handoff, source, saved, response.bodies)
+        proposal = extend_export_tests(handoff, source, saved, response.bodies, repair=repair)
         edits = apply_edits(handoff, source, proposal)
         units = discover_units(handoff, source, edits)
         preview = {**handoff, "task_checks_only": True, "unit_tests": units}
@@ -1129,7 +1207,7 @@ class Build:
                             if self.reuse:
                                 response = reuse_export(model, skill, context, route["effort"], trace,
                                                         task, state["attempt"], self.grants, self.quality["tester"],
-                                                        lambda: self.check(db), self.reuse)
+                                                        lambda: self.check(db), self.reuse, repair=self.repair)
                             else:
                                 response, prior_sections = export_candidate(model, skill, context, route["effort"],
                                                                             trace, task, state["attempt"],
@@ -1391,7 +1469,7 @@ class Build:
                     not isinstance(browser["downloads"], list) or len(browser["downloads"]) != 3):
                 raise PermissionError("Missing or mismatched browser evidence")
 
-    def run(self, *, reuse=None):
+    def run(self, *, reuse=None, repair=False):
         if not self.db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
                                (self.run_id,)).fetchone()["locked"]:
             raise ValueError("A planner or builder already owns this run")
@@ -1399,6 +1477,9 @@ class Build:
         with self.trace.step("build", spec_hash=self.checksum) as step:
             base = self.snapshot()
             self.reuse = None
+            self.repair = repair
+            if repair and not reuse:
+                raise PermissionError("Require an exact rejected candidate for repair")
             if reuse:
                 if (self.spec["source"] != "local" or self.browser_profile != "job_export" or
                         len(self.waves) != 1 or len(self.waves[0]["handoffs"]) != 1):
@@ -1406,11 +1487,13 @@ class Build:
                 handoff = self.waves[0]["handoffs"][0]
                 self.reuse = load_export_candidate(handoff, base, *reuse)
                 step.details["reused_candidate"] = policy.digest(self.reuse)
+                step.details["repair"] = repair
             prior = self.db.execute("""
-                SELECT details->>'reused_candidate' AS candidate FROM planner_steps
+                SELECT details->>'reused_candidate' AS candidate, details->'repair' AS repair FROM planner_steps
                 WHERE run_id=%s AND step='build' AND status<>'running' ORDER BY id
             """, (self.run_id,)).fetchall()
-            if any(row["candidate"] != step.details.get("reused_candidate") for row in prior):
+            if any(row["candidate"] != step.details.get("reused_candidate") or
+                   bool(row["repair"]) != repair for row in prior):
                 raise PermissionError("The candidate input changed. Start a fresh plan.")
             files = dict(base)
             saved = self.db.execute("SELECT * FROM build_waves WHERE run_id=%s ORDER BY wave",

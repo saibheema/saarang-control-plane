@@ -389,6 +389,10 @@ with the saved files under their original paths and the candidate digest. The ho
 digest, baseline and test inventory, preserves the UI, and asks the developer to append focused
 subtests to A04, A07 and A09. The result runs through the same browser, sandbox, review, scan
 and QA gates. A resumed build must use the same candidate. Publication is unavailable in this mode.
+For the rejected export containing a terminal phase_order subtest, use `--repair-candidate DIR DIGEST`
+with a fresh approved local plan. The developer may change the verification and planner sections of
+the serializer, correct that subtest and add A07 and A09 coverage. The host independently checks
+reversed verdicts and the pinned planner stages before the ordinary verification gates.
 The developer checks JavaScript syntax, the serializer and real Chromium downloads before
 the test-writing call. The host binds test bodies to the approved names, compiles each method
 and runs them in order, stopping on the first failure. Each stage permits one focused correction

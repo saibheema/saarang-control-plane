@@ -127,6 +127,27 @@ class PortableDiscovery(unittest.TestCase):
             partial = {"bodies": {keys[0]: "self.assertTrue(_export_downloads())"}}
             self.assertEqual(adapter.validate_python(partial).model_dump(), partial)
 
+    def test_repair_replaces_only_the_rejected_phase_order_subtest(self):
+        cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
+        handoff = {"checks": [{"id": key, "test_case": name, "test_file": TEST}
+                              for key, name in cases.items()], "steps": [], "write_paths": [UI, TEST]}
+        source = {path: Path(path).read_text() for path in (UI, TEST)}
+        bodies = dict.fromkeys([*cases, "unit"], "self.assertTrue(_export_downloads())")
+        bodies["A04"] += "\nwith self.subTest(name='phase_order'):\n    self.assertEqual(positions, [1, 0])"
+        saved = {UI: source[UI] + "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n",
+                 TEST: source[TEST] + tester.export_support() + build.export_methods(handoff, bodies)}
+        additions = {key: f"with self.subTest(name='{key}'):\n    self.assertTrue(_export_downloads())"
+                     for key in ("A07", "A09")}
+        additions["A04"] = "with self.subTest(name='phase_order'):\n    self.assertEqual(positions, [0, 1])"
+        result = build.apply_edits(handoff, source, build.extend_export_tests(
+            handoff, source, saved, additions, repair=True))
+        self.assertEqual(result[TEST].count("name='phase_order'"), 1)
+        self.assertNotIn("self.assertEqual(positions, [1, 0])", result[TEST])
+        self.assertIn("self.assertEqual(positions, [0, 1])", result[TEST])
+        self.assertEqual(result[TEST].count("self.assertTrue(_export_downloads())"), 12)
+        self.assertEqual(result[UI], saved[UI])
+        self.assertIn("recall", tester.planner_stages({"planner/trace.py": Path("planner/trace.py").read_text()}))
+
     def test_python_only_discovery_preserves_baseline(self):
         handoff = {"checks": [{"id": key, "test_case": name} for key, name in CASES.items()],
                    "steps": [], "write_paths": [UI, TEST]}

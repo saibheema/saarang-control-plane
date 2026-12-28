@@ -440,6 +440,64 @@ print("ok")
     raise RuntimeError("Export preflight unavailable")
 
 
+def planner_stages(source):
+    """Derive stage names from the pinned history producer, including the two run-log stages."""
+    tree = ast.parse(source["planner/trace.py"])
+    exits = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "EXITS" for t in node.targets))
+    return sorted(set(ast.literal_eval(exits)) | {"control", "delivery"})
+
+
+def export_regression_probe(grants, source, code):
+    """Independent, deterministic checks for phase ordering and complete planner history."""
+    policy.require(grants, "dev_test", "tool")
+    policy.require(grants, "dev_read", "tool")
+    stages = planner_stages(source)
+    probe = EXPORT_BROWSER.split("const results = [];")[0] + "\n" + code + """
+const selected = jobs[0], build = events.find(event => event.kind === "building");
+const input = {jobs:[selected], events:[build]};
+selected.evidence.before.checks = {A:false,B:true};
+selected.evidence.after.checks = {B:true,A:false};
+for (const [phase, verdicts] of [["baseline", selected.evidence.before.checks],
+                                 ["candidate", selected.evidence.after.checks]]) {
+  for (const [label, verdict] of Object.entries(verdicts)) {
+    for (const passed of [null, verdict]) {
+      input.events.push({...build,id:build.id+input.events.length,kind:"verification check",
+        stage:"tester",status:passed === null ? "running" : passed ? "passed" : "failed",
+        detail:{revision:build.revision,attempt:build.attempt,build:build.id,phase,case:label,passed}});
+    }
+  }
+}
+const stages = JSON.parse(fs.readFileSync(0,"utf8"));
+const entries = stages.map((stage,index)=>({stage,request_id:selected.ticket,revision:selected.revision,
+  run_id:build.run_id,status:"passed",attempt:1,timestamp:"2026-01-01 00:00:00."+String(index*10000).padStart(6,"0")+"+00"}));
+input.planner_timelines = {[selected.id]: [...entries].reverse()};
+const before = JSON.stringify(input);
+const doc = serializeJobExport(input,selected.id);
+assert.equal(JSON.stringify(input),before);
+const rows = doc.verification_history.filter(row=>row.phase==="candidate");
+const positions = rows.map(row=>row.position);
+const verdicts = rows.filter(row=>row.passed!==null).map(row=>doc.evidence.after.checks[row.position]);
+const history = doc.planner?.timeline || [];
+const a04 = JSON.stringify(positions)==="[0,0,1,1]" && JSON.stringify(verdicts)==="[true,false]";
+const a07 = history.length===entries.length && history.every((row,i)=>row.stage===entries[i].stage &&
+  row.status===entries[i].status && row.timestamp===entries[i].timestamp);
+console.log(JSON.stringify({A04:a04,A07:a07,positions,verdicts,planner_entries:history.length}));
+"""
+    runner = developer.WORKSPACE + """
+import subprocess
+subprocess.run(["node","-e",data["probe"]],input=json.dumps(data["stages"]),text=True,check=True,timeout=10)
+"""
+    result = developer.sandbox(grants["images"]["developer"]["image"],
+                               {"files": {}, "probe": probe, "stages": stages}, runner)
+    if result.returncode or len(result.stdout) > 1024:
+        raise ValueError("Export regression probe failed to execute")
+    report = json.loads(result.stdout)
+    report["passed"] = report["A04"] is True and report["A07"] is True
+    report["expected_entries"] = len(stages)
+    return report
+
+
 def export_rejection_probe(grants, files):
     """Click on real Job cards for malformed identity and cross-build negative controls."""
     profile = policy.require(grants, "qa_test", "tool")
