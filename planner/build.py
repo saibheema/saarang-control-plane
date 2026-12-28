@@ -206,6 +206,8 @@ Use window.alert with a fixed message for rejected input. Preserve patch and pol
 Use the supplied browser fixture and actual producers. The fixture hashes ticket + revision while
 the Store hashes a JSON pair. Always use the recorded run_id. The browser fixture uses unordered
 events, a non-job runner event can occur in a real Store, and verification kind is "verification check".
+Keep the planned commit distinct from the observed evidence base. A repository result can carry
+a 40-character lowercase hex base and the fixture Store uses a 64-character hex base.
 Check job.id and revision, numeric identities,
 event.detail for verification and approval pairs, and snapshot.planner_timelines[job.id].
 Return job_id, revision, run_id, outcome, requirements:{job_id,revision},
@@ -268,6 +270,9 @@ A01, A02 and A08 call _export_downloads() which caches the actual completed, hel
 first planner ID downloads, checking patch, identity, privacy, controls, storage and requests.
 Use the exact synthetic records in browser_fixture for expected event tuples. For A01 and A02
 the recorded hashes are in downloads. The missing-first case uses the same job as A01.
+For A01 the browser fixture has plan.commit but no evidence.base. Check the recorded candidate
+and positional results. Do not infer a current evidence digest from a planned commit.
+Exercise valid evidence.base references in the repository-map and privacy inputs that supply them.
 A05 and A06 call _export_rejections(snapshots) once each, with a list of full independent
 snapshots. Use valid defaults from browser_fixture, including mode, runner, desktop, generation,
 sample, repository, pending_creations, linear_retries, jobs, events and a visible task.

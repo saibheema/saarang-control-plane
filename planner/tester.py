@@ -165,7 +165,8 @@ async function withPage(session, run) {
 }
 // Keep one browser and bound consecutive navigations on each page.
 async function rejectBatch(session, inputs) {
-  const batchSize=16;
+  // A renderer crashed as early as the seventh load in the verification batch.
+  const batchSize=6;
   while(results.length<inputs.length) {
     const end=Math.min(results.length+batchSize,inputs.length);
     await withPage(session, async page=>{
