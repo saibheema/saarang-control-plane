@@ -194,6 +194,7 @@ class Independent(unittest.TestCase):
                 draft = original(schema, data)
                 unit = data["developer_unit"]
                 self.assertIn("attempt zero", unit["boundary"])
+                self.assertIn(unit["decision_source"], data["inputs"])
                 draft["tasks"][0]["steps"].append("Add " + unit["name"] + " for the new job.")
                 return draft
             if schema in ("Review", "Triage"):

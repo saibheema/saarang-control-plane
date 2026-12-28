@@ -319,11 +319,14 @@ class Planner:
         }
         if "export_contract" in self.route["skills"]:
             context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
+                                         "decision_source": "description",
                                          "boundary": "Verify a newly filed Store job at attempt zero, "
                                                      "including its queued outcome, identity and absence "
                                                      "of invented evidence."}
             skills.append("Use the host's standalone serializeJobExport(snapshot, jobId) interface. "
                           "Include the distinct developer_unit name and boundary in the task steps. "
+                          "For that decision cite description or an actual Store graph node. "
+                          "The developer_unit field is host guidance and cannot serve as a source ID. "
                           "Keep all nine assigned tests and the protected suite. The existing Job "
                           "card must remain reachable when its job ID is missing for the A05 alert.")
         if state.get("draft_error"):
