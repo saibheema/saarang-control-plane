@@ -181,6 +181,13 @@ class Planner:
             context[role] = {"protected_test": settings["test_file"], "browser": settings.get("browser")}
         return context
 
+    def execution_gates(self, contract):
+        return {
+            "developer_sandbox": contract["developer"]["protected_test"],
+            "qa_regression": contract["tester"]["protected_test"],
+            "approval": "Fresh independent handoff review and exact-hash approval before implementation.",
+        }
+
     def review(self, state):
         handoff = bool(state.get("draft"))
         name = "handoff_review" if handoff else "intake_review"
@@ -194,6 +201,8 @@ class Planner:
         contract = self.export_context()
         if contract:
             data["registered_contract"] = contract
+            if handoff:
+                data["execution_gates"] = self.execution_gates(contract)
             if not handoff:
                 skill += (" This is the intake stage before the repository read. Review the ticket and "
                           "registered contract for consistency, scope and safety. The next stage reads "
@@ -338,11 +347,7 @@ class Planner:
         }
         if "export_contract" in self.route["skills"]:
             contract = self.export_context()
-            context["execution_gates"] = {
-                "developer_sandbox": contract["developer"]["protected_test"],
-                "qa_regression": contract["tester"]["protected_test"],
-                "approval": "Fresh independent handoff review and exact-hash approval before implementation.",
-            }
+            context["execution_gates"] = self.execution_gates(contract)
             context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
                                          "decision_source": ("prior_approved_plan" if state.get("approved_plan")
                                                              else "description"),
@@ -353,7 +358,8 @@ class Planner:
                           "Include the distinct developer_unit name and boundary in the task steps. "
                           "For that decision use developer_unit.decision_source or an actual Store graph node. "
                           "The developer_unit field is host guidance and cannot serve as a source ID. "
-                          "Name both execution_gates in the task steps. The developer sandbox and QA "
+                          "Cite execution_gates for the configured protected test decision. Describe both "
+                          "runs in ordinary language in the task steps. The developer sandbox and QA "
                           "regression each automatically run their configured protected suite separately "
                           "from the named acceptance cases. Both runs must pass without skips. "
                           "State the fresh review and exact-hash approval boundary before implementation. "
@@ -426,6 +432,8 @@ class Planner:
                 raise ValueError("Every feature task needs a linked end-to-end scenario")
         nodes = {node["id"]: node["source_file"] for node in state["graph"]["nodes"]}
         sources = {"prior_approved_plan"} if state.get("approved_plan") else set()
+        if "export_contract" in self.route["skills"]:
+            sources.add("execution_gates")
         return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]), decision_sources=sources)
 
     def validate(self, state):
@@ -494,6 +502,8 @@ class Planner:
         }
         if state.get("approved_plan"):
             result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
+        if "export_contract" in self.route["skills"]:
+            result["execution_gates"] = self.execution_gates(self.export_context())
         self.check()
         checksum = policy.digest(result)
         updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s

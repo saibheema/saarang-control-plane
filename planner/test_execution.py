@@ -258,6 +258,7 @@ class Independent(unittest.TestCase):
                 self.assertEqual(gates["developer_sandbox"], PROTECTED)
                 self.assertEqual(gates["qa_regression"], PROTECTED)
                 self.assertIn("exact-hash approval", gates["approval"])
+                draft["decisions"][0]["source"] = "execution_gates"
                 unit = data["developer_unit"]
                 self.assertIn("attempt zero", unit["boundary"])
                 self.assertIn(unit["decision_source"], data["inputs"])
@@ -269,6 +270,8 @@ class Independent(unittest.TestCase):
                 self.assertEqual(contract["developer"]["protected_test"], PROTECTED)
                 self.assertEqual(contract["tester"]["browser"], "job_export")
                 self.assertEqual(contract["approved_paths"], sorted(self.source))
+                if "draft" in data:
+                    self.assertEqual(data["execution_gates"]["qa_regression"], PROTECTED)
                 if "draft" in data or schema == "Triage":
                     self.assertEqual(data["graph"]["edges"], [[0, "external", "calls", "EXTRACTED"]] * 101)
                     self.assertIn("def for_jobs(", data["approved_sources"]["planner/trace.py"])
@@ -279,6 +282,8 @@ class Independent(unittest.TestCase):
 
         self.response = inspect
         plan = self.plan()
+        self.assertEqual(plan["spec"]["execution_gates"]["developer_sandbox"], PROTECTED)
+        self.assertEqual(plan["spec"]["decisions"][0]["source"], "execution_gates")
         self.assertIn("test_export_filed_attempt_zero_unit", " ".join(plan["spec"]["tasks"][0]["steps"]))
         self.assertEqual(graph["edges"][0]["source"], "app")
 

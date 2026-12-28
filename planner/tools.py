@@ -238,6 +238,7 @@ If validation_error is supplied, correct the previous draft, preserving all requ
 Record the problem, solution, implementation decisions with source keys or node IDs,
 Use literal keys in inputs or actual graph node IDs for decision sources. When supplied, the
 literal key prior_approved_plan is also valid for decisions carried forward from that plan.
+When supplied, cite execution_gates for the configured protected test runs.
 Use short actor names and copy each scenario.actor exactly from the actors list.
 and the test boundary. When scenario design is requested, link every task to at least
 one end-to-end scenario via its acceptance IDs. For a bounded defect, scenarios may be empty.
