@@ -337,6 +337,12 @@ class Planner:
             "research": state.get("research"), "layer": state.get("layer")
         }
         if "export_contract" in self.route["skills"]:
+            contract = self.export_context()
+            context["execution_gates"] = {
+                "developer_sandbox": contract["developer"]["protected_test"],
+                "qa_regression": contract["tester"]["protected_test"],
+                "approval": "Fresh independent handoff review and exact-hash approval before implementation.",
+            }
             context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
                                          "decision_source": ("prior_approved_plan" if state.get("approved_plan")
                                                              else "description"),
@@ -347,13 +353,19 @@ class Planner:
                           "Include the distinct developer_unit name and boundary in the task steps. "
                           "For that decision use developer_unit.decision_source or an actual Store graph node. "
                           "The developer_unit field is host guidance and cannot serve as a source ID. "
+                          "Name both execution_gates in the task steps. The developer sandbox and QA "
+                          "regression each automatically run their configured protected suite separately "
+                          "from the named acceptance cases. Both runs must pass without skips. "
+                          "State the fresh review and exact-hash approval boundary before implementation. "
                           "Keep all nine assigned tests and the protected suite. The existing Job "
                           "card must remain reachable when its job ID is missing for the A05 alert.")
             if state.get("approved_plan"):
-                skills.append("Cite prior_approved_plan for the standalone serializer and attempt-zero "
-                              "unit decisions. Cite the current Job timeline graph node for rendering "
-                              "and the trace history node for stored history. Keep the requirement "
-                              "sources exactly as registered.")
+                skills.append("Cite prior_approved_plan for decisions carried forward, including the "
+                              "standalone serializer and attempt-zero unit. Preserve each prior task "
+                              "boundary. For the ticket to request ID mapping cite the actual for_jobs "
+                              "node. Cite the current Job timeline graph node for rendering and the "
+                              "trace history node for stored history. Keep the requirement sources "
+                              "exactly as registered.")
         if state.get("draft_error"):
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
         draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)

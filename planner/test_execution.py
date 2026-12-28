@@ -224,6 +224,10 @@ class Independent(unittest.TestCase):
         def inspect(schema, data):
             if schema == "NativeDraft":
                 draft = original(schema, data)
+                gates = data["execution_gates"]
+                self.assertEqual(gates["developer_sandbox"], PROTECTED)
+                self.assertEqual(gates["qa_regression"], PROTECTED)
+                self.assertIn("exact-hash approval", gates["approval"])
                 unit = data["developer_unit"]
                 self.assertIn("attempt zero", unit["boundary"])
                 self.assertIn(unit["decision_source"], data["inputs"])
