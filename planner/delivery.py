@@ -9,7 +9,7 @@ from psycopg.types.json import Jsonb
 
 from saarang import intake_review, linear, project, publish
 from . import policy, router, spec, tester
-from .trace import Trace
+from .trace import Trace, check_pause
 
 
 TERMINAL = {"closed", "merged"}
@@ -99,9 +99,12 @@ class Delivery:
         return project.github_request(path, self.active, body)
 
     def authorize(self, name):
+        check_pause(self.db, self.run_id)
         grants = policy.resolve(self.db, self.plan["scope"], self.repo, agent="delivery")
         if policy.digest(grants) != self.spec["execution"].get("delivery_policy_hash"):
             raise PermissionError("Delivery policy changed")
+        if name == "github_publish" and self.spec.get("source") == "local":
+            raise PermissionError("Publication requires the current GitHub source policy")
         policy.require(grants, "delivery", "script")
         policy.require(grants, name, "tool")
         return grants
@@ -128,7 +131,7 @@ class Delivery:
                     or not receipts[-1]["passed"] or not receipts[-1]["security"]["passed"]):
                 raise PermissionError("Incomplete quality evidence")
         combined = {path: value for wave in waves for path, value in wave["edits"].items()}
-        if any(combined.get(path) != value for path, value in result["edits"].items()):
+        if combined != result["edits"]:
             raise PermissionError("Candidate differs from the verified waves")
         final = waves[-1]["receipts"][-1]
         if (set(final["acceptance_ids"]) != {c["id"] for c in self.spec["acceptance"]}
@@ -140,6 +143,10 @@ class Delivery:
     def publish(self, build, result):
         self.authorize("github_publish")
         self.verified(result)
+        if self.spec.get("hawkeye_script"):
+            from . import hawkeye
+
+            hawkeye.require(self.db, self.run_id)
         self.active = lambda: build.current_job() == self.job and time.monotonic() < build.deadline
         with self.trace.step("publish", candidate=result["candidate"]) as step:
             build.check(self.db)

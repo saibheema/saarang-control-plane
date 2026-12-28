@@ -1,4 +1,5 @@
 """Post-intake planner. The graph ends at a validated draft or a blocking question."""
+import ast
 from functools import wraps
 from typing import TypedDict
 from urllib.parse import urlparse
@@ -9,7 +10,7 @@ from psycopg.types.json import Jsonb
 
 from . import dispatch, images, policy, spec, tools
 from .memory import Memory
-from .trace import ModelBudgetExceeded, Trace
+from .trace import ModelBudgetExceeded, Trace, check_pause
 
 
 class State(TypedDict, total=False):
@@ -19,6 +20,7 @@ class State(TypedDict, total=False):
     sources: dict
     memory: list
     episodes: list
+    approved_plan: dict | None
     research: dict
     draft: dict
     layer: dict
@@ -32,15 +34,17 @@ class State(TypedDict, total=False):
     task_order: list[str]
     draft_error: str
     repaired: bool
+    review_repaired: bool
 
 
 class Planner:
-    def __init__(self, db, job, scope, request, model, evidence=None):
+    def __init__(self, db, job, scope, request, model, evidence=None, recall_plan=None):
         self.db = db
         self.job = job
         self.scope = scope
         self.request = request
         self.evidence = evidence
+        self.recall_plan = recall_plan
         self.policy = policy.resolve(db, scope, job["repository"])
         self.model = model or tools.Model(policy.require(self.policy, "model", "tool"))
         self.hash = policy.digest(self.policy)
@@ -134,7 +138,55 @@ class Planner:
         return None
 
     def recall(self, state):
-        return {"episodes": self.trace.memory.recall()}
+        return {"episodes": self.trace.memory.recall(),
+                "approved_plan": self.trace.memory.approved_plan(self.job, self.recall_plan)}
+
+    def recall_context(self, state):
+        data = {"prior_episodes": state["episodes"]}
+        if state.get("approved_plan"):
+            data["prior_approved_plan"] = state["approved_plan"]
+        return data
+
+    def planning_sources(self, state):
+        sources = state["sources"]
+        if "export_contract" not in self.route["skills"] or "saarang/ui/app.js" not in sources:
+            return {"approved_sources": sources}
+        # Keep all pinned paths in the plan and full files in the checkpoint. Only send
+        # the UI, tests, fixtures and the functions producing the exported records.
+        complete = {"saarang/ui/app.js", "saarang/ui/index.html", "tests/test_portable.py",
+                    "saarang/audit.py", "saarang/fixture.py"}
+        producers = {"saarang/store.py": {"snapshot", "approval", "record_check", "verification_summary"},
+                     "saarang/project.py": {"plan", "build", "verify", "suite_digest"},
+                     "planner/trace.py": {"history", "for_jobs"}, "saarang/server.py": {"snapshot"}}
+        selected = {path: sources[path] for path in complete if path in sources}
+        for path, names in producers.items():
+            if path in sources:
+                text = sources[path]
+                selected[path] = "\n\n".join(ast.get_source_segment(text, node) for node in ast.walk(ast.parse(text))
+                                                if isinstance(node, ast.FunctionDef) and node.name in names)
+        return {"approved_sources": selected, "approved_paths": sorted(sources),
+                "source_excerpts": sorted(producers.keys() & sources.keys())}
+
+    def export_context(self):
+        """Expose the active contract and configured gates before reading any repository files."""
+        if "export_contract" not in self.route["skills"]:
+            return {}
+        context = {"contract": self.grant("export_contract", "skill"),
+                   "approved_paths": sorted(self.policy["paths"])}
+        if "browser_checks" in self.route["skills"]:
+            context["browser_checks"] = self.grant("browser_checks", "skill")
+        for role, tool in (("developer", "dev_test"), ("tester", "qa_test")):
+            grants = policy.resolve(self.db, self.scope, self.job["repository"], agent=role)
+            settings = policy.require(grants, tool, "tool")
+            context[role] = {"protected_test": settings["test_file"], "browser": settings.get("browser")}
+        return context
+
+    def execution_gates(self, contract):
+        return {
+            "developer_sandbox": contract["developer"]["protected_test"],
+            "qa_regression": contract["tester"]["protected_test"],
+            "approval": "Fresh independent handoff review and exact-hash approval before implementation.",
+        }
 
     def review(self, state):
         handoff = bool(state.get("draft"))
@@ -142,28 +194,46 @@ class Planner:
         skill = self.grant(name, "skill")
         if handoff:
             skill += "\n" + self.instructions("review")
-        data = {"inputs": state["inputs"], "kind": self.request.kind}
+            skill += (" Return repair for issues the planner can resolve from the supplied evidence, "
+                      "including incorrect citations. Give precise correction instructions. Use clarify "
+                      "only when an owner decision is missing. The corrected draft must pass this review.")
+        data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
+        contract = self.export_context()
+        if contract:
+            data["registered_contract"] = contract
+            if handoff:
+                data["execution_gates"] = self.execution_gates(contract)
+            if not handoff:
+                skill += (" This is the intake stage before the repository read. Review the ticket and "
+                          "registered contract for consistency, scope and safety. The next stage reads "
+                          "the pinned files and checks the actual data producers. The build and QA stages "
+                          "verify the runtime and downloads. Ask for clarification on unresolved product "
+                          "decisions or conflicts. Keep implementation facts for verification against the "
+                          "sources during planning and the independent handoff review.")
         if handoff:
             data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
-                        approved_sources=state["sources"], task_order=state["task_order"])
+                        task_order=state["task_order"], **self.planning_sources(state))
         review = self.model_call(name, self.model.review, skill, data)
         if (review.status == "pass") != (not review.findings):
             raise ValueError("Invalid review decision")
         if review.status == "block":
             return {"review": "block", "result": {"status": "blocked", "findings": review.findings}}
+        if review.status == "repair":
+            if not handoff or state.get("review_repaired"):
+                return {"review": "block", "result": {"status": "blocked", "reason": "review_repair_limit",
+                                                     "findings": review.findings}}
+            return {"review": "repair", "review_repaired": True, "questions": [],
+                    "draft_error": "\n".join(review.findings)}
         return {"review": review.status, "questions": review.findings}
 
     def context(self, state):
-        from saarang import project
-
         with self.trace.step("repo_read", files=len(self.policy["paths"])) as step:
             options = self.grant("repo_read")
             self.event("repo_read")
             repository = self.job["repository"]
             git_image = self.policy["images"]["git"]
-            reader = images.git_reader(git_image, repository) if git_image else None
-            _, sha, sources = project.context(repository, self.policy["paths"], lambda: True,
-                                              max_bytes=options.get("max_bytes", 128000), reader=reader)
+            sha, sources = images.read_snapshot(repository, self.policy["paths"], options, git_image, lambda: True)
+            step.details["source"] = "local" if options.get("local") else "github"
             if sum(len(text.encode()) for text in sources.values()) > 512000:
                 raise ValueError("Select a smaller approved snapshot")
             step.details["commit"] = sha
@@ -199,12 +269,19 @@ class Planner:
         if "triage" in self.route["skipped_skills"]:
             return {"triage": {"status": "ready", "skipped": True}, "questions": [], "choices": []}
         instructions = self.instructions("triage")
-        outcome = self.model_call("triage", self.model.triage, instructions, {
+        context = {
             "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
-            "approved_sources": state["sources"],
-            "memory": state["memory"], "prior_episodes": state["episodes"], "feedback": state.get("feedback", []),
+            **self.planning_sources(state),
+            "memory": state["memory"], **self.recall_context(state), "feedback": state.get("feedback", []),
             "extension_results": state.get("extension_results", {})
-        })
+        }
+        contract = self.export_context()
+        if contract:
+            context["registered_contract"] = contract
+            instructions += (" The registered contract supplies the exact checks and approved paths. "
+                             "The current read-only call evaluates feasibility. The host runs implementation "
+                             "and tests separately after approval using the scoped profiles.")
+        outcome = self.model_call("triage", self.model.triage, instructions, context)
         choices = outcome.frontier(self.nodes(state), state["memory"])
         result = {"triage": outcome.model_dump(), "choices": choices,
                   "questions": [item["question"] for item in choices]}
@@ -261,13 +338,50 @@ class Planner:
         skills.append(self.instructions("draft"))
         context = {
             "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
-            "approved_sources": state["sources"],
+            **self.planning_sources(state),
             "triage": state["triage"],
             "extension_results": state.get("extension_results", {}),
             "review_feedback": state.get("feedback", []),
-            "memory": state["memory"], "prior_episodes": state["episodes"],
+            "memory": state["memory"], **self.recall_context(state),
             "research": state.get("research"), "layer": state.get("layer")
         }
+        if "export_contract" in self.route["skills"]:
+            contract = self.export_context()
+            context["registered_contract"] = contract
+            context["execution_gates"] = self.execution_gates(contract)
+            context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
+                                         "decision_source": ("prior_approved_plan" if state.get("approved_plan")
+                                                             else "description"),
+                                         "boundary": "Verify a newly filed Store job at attempt zero, "
+                                                     "including its queued outcome, identity and absence "
+                                                     "of invented evidence."}
+            skills.append("Use the host's standalone serializeJobExport(snapshot, jobId) interface. "
+                          "Include the distinct developer_unit name and boundary in the task steps. "
+                          "For that decision use developer_unit.decision_source or an actual Store graph node. "
+                          "The developer_unit field is host guidance and cannot serve as a source ID. "
+                          "Cite execution_gates for the configured protected test decision. Cite "
+                          "registered_contract for the active acceptance boundary. Describe both "
+                          "runs in ordinary language in the task steps. The developer sandbox and QA "
+                          "regression each automatically run their configured protected suite separately "
+                          "from the named acceptance cases. Both runs must pass without skips. "
+                          "State the fresh review and exact-hash approval boundary before implementation. "
+                          "Keep all nine assigned tests and the protected suite. The existing Job "
+                          "card must remain reachable when its job ID is missing for the A05 alert.")
+            if state.get("approved_plan"):
+                skills.append("Cite prior_approved_plan for decisions carried forward, including the "
+                              "standalone serializer and attempt-zero unit. Preserve each prior task "
+                              "boundary. A09 independently calls the serializer for unsafe_stage and "
+                              "unsafe_status without Playwright. Keep its recursive privacy assertions. "
+                              "A05 alone covers both corresponding browser alerts and zero downloads. "
+                              "Reject every unapproved stage or status. Keep exact registered text and "
+                              "Python-only discovery usable without browser dependencies. When the previous "
+                              "plan specifies all assigned cases and the extra unit must run without skips "
+                              "in developer and QA, cite prior_approved_plan for that decision. Cite "
+                              "execution_gates separately for the fresh review, approval and protected suite. "
+                              "For the ticket to request ID mapping cite the actual for_jobs "
+                              "node. Cite the current Job timeline graph node for rendering and the "
+                              "trace history node for stored history. Keep the requirement sources "
+                              "exactly as registered.")
         if state.get("draft_error"):
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
         draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)
@@ -327,7 +441,10 @@ class Planner:
             if any(not covered.intersection(task.checks) for task in draft.tasks):
                 raise ValueError("Every feature task needs a linked end-to-end scenario")
         nodes = {node["id"]: node["source_file"] for node in state["graph"]["nodes"]}
-        return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]))
+        sources = {"prior_approved_plan"} if state.get("approved_plan") else set()
+        if "export_contract" in self.route["skills"]:
+            sources.update(("execution_gates", "registered_contract"))
+        return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]), decision_sources=sources)
 
     def validate(self, state):
         self.grant("dispatch", "script")
@@ -341,6 +458,7 @@ class Planner:
             execution = dispatch.schedule(draft, state["graph"])
             execution["developer_image"] = self.policy["images"]["developer"]
             developer = policy.resolve(self.db, self.scope, self.job["repository"], agent="developer")
+            routing = developer["grants"].get("dev_router", {}).get("settings") or {}
             execution["developer_policy_hash"] = policy.digest(developer)
             execution["delivery_policy_hash"] = policy.digest(
                 policy.resolve(self.db, self.scope, self.job["repository"], agent="delivery"))
@@ -350,20 +468,33 @@ class Planner:
             }
             for number, wave in enumerate(execution["waves"], 1):
                 for handoff in wave["handoffs"]:
+                    if routing.get("issue_retries") and self.grant("repo_read").get("local"):
+                        # An explicit local policy can budget independent acceptance failures.
+                        handoff["issue_retries"] = routing["issue_retries"]
+                        handoff["max_attempts"] = (len(handoff["checks"]) + 1) * (1 + routing["issue_retries"])
+                        handoff["pattern"] = "bounded_loop"
+                        handoff["stop"].append("same issue after approved corrections")
                     with self.trace.step("handoff", task_id=handoff["task"], wave=number,
                                          developer=handoff["developer"], checks=len(handoff["checks"]),
                                          max_attempts=handoff["max_attempts"], pattern=handoff["pattern"],
                                          depends_on=handoff["depends_on"]) as task:
                         handoff["developer_image"] = execution["developer_image"]
+                        task.details.update(handoff_digest=policy.digest(handoff),
+                                            check_ids=[c["id"] for c in handoff["checks"]],
+                                            requirements=[r["id"] for r in handoff["requirements"]],
+                                            steps=len(handoff["steps"]), read_paths=handoff["read_paths"],
+                                            write_paths=handoff["write_paths"])
                         task.finish("scheduled", "awaiting_approval")
             step.details.update(waves=len(execution["waves"]), developers=execution["developer_count"])
             self.event("dispatch", "scheduled")
         result = {
-            "version": 4, "request": self.job, "kind": self.request.kind, "model": self.model.name,
+            "version": 4, "source": "local" if self.grant("repo_read").get("local") else "github",
+            "request": self.job, "kind": self.request.kind, "model": self.model.name,
             "developer_context": {"api": self.request.api, "security": self.request.security or
                                   self.request.kind == "security", "complex": self.request.complex},
             "metrics": [metric.model_dump() for metric in self.request.metrics],
-            "github_issue": self.request.github_issue,
+            "github_issue": self.request.github_issue, "hawkeye_script": self.request.hawkeye_script,
+            "hawkeye_public_key": self.request.hawkeye_public_key,
             "recalled_episode_ids": [row["id"] for row in state["episodes"]],
             "execution": execution,
             "git_image": self.policy["images"]["git"],
@@ -379,6 +510,11 @@ class Planner:
             "research": state.get("research"), "layer": state.get("layer"),
             "task_order": state["task_order"], **state["draft"]
         }
+        if state.get("approved_plan"):
+            result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
+        if "export_contract" in self.route["skills"]:
+            result["registered_contract"] = self.export_context()
+            result["execution_gates"] = self.execution_gates(result["registered_contract"])
         self.check()
         checksum = policy.digest(result)
         updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
@@ -391,6 +527,7 @@ class Planner:
     def node(self, name, action):
         @wraps(action)
         def run(state):
+            check_pause(self.db, self.id)
             with self.trace.step(name) as step:
                 result = action(state)
                 outcome = result.get("result", {})
@@ -405,12 +542,17 @@ class Planner:
                     step.finish("skipped", "inactive_skill")
                 elif name == "recall":
                     step.details["episode_ids"] = [row["id"] for row in result["episodes"]]
+                    if result["approved_plan"]:
+                        step.details["approved_run_id"] = result["approved_plan"]["run_id"]
+                        step.details["approved_spec_hash"] = result["approved_plan"]["spec_hash"]
                 elif name == "prepare":
                     step.details["snapshot"] = "reuse" if "graph" in state else "fresh"
                 elif name == "research":
                     step.details.update(kind=result["research"]["kind"], sources=len(result["research"]["sources"]))
                 elif name == "draft":
                     step.details.update(tasks=len(result["draft"]["tasks"]), requirements=len(result["draft"]["requirements"]))
+                elif name == "handoff_review" and result.get("review") == "repair":
+                    step.details["decision"] = "repair"
                 elif result.get("draft_error"):
                     step.finish("failed", "draft_repair_required")
                     step.details["issue"] = result["draft_error"]
@@ -475,7 +617,7 @@ class Planner:
             targets.append("research")
         flow.add_conditional_edges("triage", next_stage, targets)
         flow.add_conditional_edges("handoff_review", lambda s: s["review"],
-                                   {"pass": "validate", "block": END, "clarify": "clarify"})
+                                   {"pass": "validate", "block": END, "clarify": "clarify", "repair": "draft"})
         if self.request.layer:
             flow.add_conditional_edges("assess", lambda s: "clarify" if s["questions"] else "draft",
                                        ["clarify", "draft"])

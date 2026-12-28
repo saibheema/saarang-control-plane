@@ -8,6 +8,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import runtime
+
 TASK = "Normalize labels by trimming whitespace and ignoring case"
 BEFORE = "def normalize(label):\n    return label\n"
 AFTER = "def normalize(label):\n    return label.strip().casefold()\n"
@@ -45,9 +47,12 @@ def verify(source, lock_fd=None, active=None, track=None):
         root = Path(directory)
         (root / "labels.py").write_text(source, encoding="utf-8")
         (root / "acceptance.py").write_text(TEST, encoding="utf-8")
-        result = subprocess.run([sys.executable, "-E", "-s", "-B", "acceptance.py"],
-                                cwd=root, capture_output=True, text=True, timeout=5,
-                                pass_fds=() if lock_fd is None else (lock_fd,))
+        with runtime.inherit(lock_fd) as (_, options):
+            # The desktop runner reads its parent-lifetime pipe on a separate thread.
+            # The fixture takes no input and must never share that pipe.
+            result = subprocess.run([sys.executable, "-E", "-s", "-B", "acceptance.py"],
+                                    cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=10, **options)
         try:
             checks = json.loads(result.stdout)
         except ValueError:

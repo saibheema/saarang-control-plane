@@ -4,6 +4,15 @@ import os
 import sys
 import threading
 import urllib.request
+if __package__:
+    from . import runtime
+else:
+    # The isolated helper runs with -I and has no package search path.
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import runtime
+    sys.path.pop(0)
+
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -32,7 +41,7 @@ def watch_host(descriptor):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=watch_host, args=(int(sys.argv[1]),), daemon=True).start()
+    threading.Thread(target=watch_host, args=(runtime.pipe_fd(sys.argv[1]),), daemon=True).start()
     try:
         sys.stdout.buffer.write(exchange(*json.load(sys.stdin)))
     except (OSError, ValueError):

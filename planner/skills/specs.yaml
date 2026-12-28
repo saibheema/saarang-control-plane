@@ -4,3 +4,5 @@ instructions: >-
   and measurable outcomes. Trace every requirement to an intake statement or owner answer. Ask
   a specific blocking question for any missing decision, conflict or unverifiable assumption.
   For bugs distinguish reproduction, expected behavior and regression coverage.
+  Give each acceptance ID a concrete input, public action and independently observable result.
+  Include relevant boundaries, rejection behavior and isolation between otherwise similar records.

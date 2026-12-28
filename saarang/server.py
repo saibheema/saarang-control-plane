@@ -1,7 +1,8 @@
 """Shared factory API and web UI, also available as an offline local demo."""
-import fcntl
+from . import runtime
 import json
 import os
+import re
 import secrets
 import signal
 import socket
@@ -13,8 +14,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+from . import providers
 from . import cloud, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
@@ -28,13 +30,14 @@ class Runner:
 
     def __init__(self, path, cloud_enabled=False, desktop=False, factory=False):
         self.factory = factory
+        self.planner_scope = None if factory else os.getenv("SAARANG_PLANNER_SCOPE")
         self.cleanup_lock = threading.Lock()
         budget = project.recovery_deadline.set(time.monotonic() + self.startup_timeout)
         try:
             self.store = Store(path, cloud_enabled)
             self.owner = self.store.path.with_suffix(".runner.lock").open("a")
             try:
-                fcntl.flock(self.owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                runtime.lock_exclusive(self.owner)
                 self.desktop = desktop
                 self.saved_settings = {}
                 self.overrides = []
@@ -159,7 +162,7 @@ class Runner:
                 self.fault = None
                 if fixture.advance(self.store, generation):
                     self.wake.set()
-                else:
+                elif not self.planner_scope:
                     token = self.store.claim(generation, "repository")
                     if token and self.store.run_claim(token):
                         self.wake.set()
@@ -232,7 +235,7 @@ class Runner:
         with path.open("a") as lock:
             while True:
                 try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    runtime.lock_exclusive(lock)
                     return
                 except BlockingIOError:
                     if time.monotonic() > deadline:
@@ -336,7 +339,7 @@ class Runner:
                     raise Conflict(str(error)) from error
                 self.store.track_worker(name, False)
                 self.fault = None
-        elif route == "/story" and self.factory:
+        elif route == "/story" and (self.factory or self.planner_scope):
             self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
         elif route == "/file":
             self.store.file(payload["task"], ticket=payload.get("ticket"),
@@ -382,6 +385,17 @@ class Runner:
             data["restart_required"] = self.restart_required
             data["overrides"] = self.overrides
             data["fault"] = self.settings_fault or self.fault or self.sync_fault
+        data["coding_provider"] = providers.coding_provider().name
+        scope = self.planner_scope
+        data["planner_scope"] = scope
+        if scope and any(job["executor"] == "repository" for job in data["jobs"]):
+            try:
+                from planner.trace import for_jobs
+
+                data["planner_timelines"], data["planner_metrics"] = for_jobs(scope, data["jobs"])
+            except Exception:
+                # Keep the local queue usable without exposing database connection details.
+                data["planner_error"] = "Planner history unavailable. Check the local database and scope."
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
@@ -458,12 +472,59 @@ class Handler(BaseHTTPRequestHandler):
             file, kind = ASSETS[path]
             data = (Path(__file__).parent / "ui" / file).read_bytes()
             return self.send_data(data, kind)
+        if path == "/planner/events" and self.authorized() and self.server.runner.planner_scope:
+            return self.planner_events()
         if path == "/snapshot" and self.authorized():
             try:
                 return self.reply(self.server.runner.snapshot(self.headers.get("X-Saarang-Cursor")))
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
         self.reply({"error": "Access denied"}, 403)
+
+    def planner_events(self):
+        """Authenticated SSE with a reconnect cursor. Never put credentials in the URL."""
+        from planner import trace
+        from planner.__main__ import intake
+        import psycopg
+
+        runner = self.server.runner
+        params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        cursor = self.headers.get("Last-Event-ID", "0")
+        if (set(params) != {"job", "run"} or any(len(v) != 1 for v in params.values())
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", params["job"][0])
+                or not re.fullmatch(r"[a-f0-9]{64}", params["run"][0])
+                or not re.fullmatch(r"[0-9]{1,19}", cursor) or int(cursor) >= 2**63):
+            return self.reply({"error": "Invalid event request"}, 400)
+        job_id, run_id, after = int(params["job"][0]), params["run"][0], int(cursor)
+        started = False
+        try:
+            with trace.read_connection() as db:
+                db.autocommit = True
+                while not runner.closed.is_set():
+                    job = intake(runner.store.path, job_id)
+                    rows = trace.event_page(db, runner.planner_scope, job, run_id, after)
+                    if not started:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        started = True
+                        self.wfile.write(b"retry: 1000\n\n")
+                    for row in rows:
+                        after = row["id"]
+                        message = json.dumps(row, separators=(",", ":"))
+                        self.wfile.write(f"id: {after}\nevent: {row['phase']}\ndata: {message}\n\n".encode())
+                    if not rows:
+                        self.wfile.write(b": idle\n\n")
+                        runner.closed.wait(1)
+                    self.wfile.flush()
+        except (PermissionError, ValueError, Conflict):
+            if not started:
+                self.reply({"error": "Run unavailable"}, 403)
+        except (psycopg.Error, sqlite3.Error, KeyError, OSError):
+            if not started:
+                self.reply({"error": "Event stream unavailable"}, 503)
 
     def do_POST(self):
         started = time.monotonic()
@@ -605,7 +666,7 @@ def create_server(path, cloud_enabled=False, desktop=False):
     return server
 
 
-def serve(path, desktop=False, cloud_enabled=False):
+def serve(path, desktop=False, cloud_enabled=False, open_browser=False):
     ending = threading.Event()
 
     def terminate(*_):
@@ -619,7 +680,11 @@ def serve(path, desktop=False, cloud_enabled=False):
                     sys.stdin.buffer.read()
                     ending.set()
                 threading.Thread(target=watch_parent, daemon=True).start()
-            print(server.origin + "/#" + server.token, flush=True)
+            url = server.origin + "/#" + server.token
+            print(url, flush=True)
+            if open_browser:
+                import webbrowser
+                webbrowser.open(url)
             server.timeout = 0.25
             while not ending.is_set():
                 server.handle_request()

@@ -1,4 +1,3 @@
-import hashlib
 import os
 import tempfile
 import unittest
@@ -7,83 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-import psycopg
-from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from . import delivery, policy
-
-
-class GitHub:
-    def __init__(self, repo):
-        self.repo = repo
-        self.base = "a"*40
-        self.head = "b"*40
-        self.ref = None
-        self.pull = None
-        self.writes = []
-        self.comments = []
-        self.reviews = []
-        self.lost = False
-        self.change = "def value(): return 1\n"
-
-    def __call__(self, path, body=None):
-        if body:
-            self.writes.append(path)
-        if path == "user":
-            return {"login": "owner"}
-        if path == "repos/" + self.repo:
-            return {"full_name": self.repo, "permissions": {"push": True}, "archived": False,
-                    "default_branch": "main"}
-        if path.endswith("/commits/main"):
-            return {"sha": self.base, "commit": {"tree": {"sha": "c"*40}}}
-        if "/git/commits/" in path:
-            sha = path.split("/")[-1]
-            return {"sha": sha, "parents": [] if sha == self.base else [{"sha": self.base}],
-                    "tree": {"sha": "c"*40 if sha == self.base else "d"*40}}
-        if "/git/trees/" in path:
-            sha = path.split("/")[-1].split("?")[0]
-            data = ("def value(): return 0\n" if sha == "c"*40 else self.change).encode()
-            blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
-            return {"sha": sha, "truncated": False,
-                    "tree": [{"path": "app.py", "type": "blob", "mode": "100644", "sha": blob}]}
-        if path.endswith("/git/trees"):
-            return {"sha": "d"*40}
-        if path.endswith("/git/commits"):
-            return {"sha": self.head}
-        if path.endswith("/git/refs"):
-            self.ref = {"ref": body["ref"], "object": {"type": "commit", "sha": body["sha"]}}
-            return self.ref
-        if "/git/matching-refs/" in path:
-            return [self.ref] if self.ref else []
-        if "/pulls?" in path:
-            return [self.pull] if self.pull else []
-        if path.endswith("/pulls"):
-            self.pull = {"number": 9, "html_url": f"https://github.com/{self.repo}/pull/9",
-                         "user": {"login": "owner"}, "draft": body["draft"], "state": "open",
-                         "head": {"sha": self.head, "ref": body["head"], "repo": {"full_name": self.repo}},
-                         "base": {"sha": self.base, "ref": body["base"], "repo": {"full_name": self.repo}}}
-            if self.lost:
-                raise TimeoutError("Lost response")
-            return self.pull
-        if path.endswith("/pulls/9"):
-            return self.pull
-        if "/issues/9/comments?" in path:
-            return self.comments
-        if "/pulls/9/comments?" in path:
-            return []
-        if "/pulls/9/reviews?" in path:
-            return self.reviews
-        if path.endswith("/permission"):
-            return {"permission": "read" if "stranger" in path else "write"}
-        raise AssertionError(path)
+from saarang import linear
+from .github_fixture import GitHub
+from .workflow_fixture import WorkflowFixture, isolated_database
 
 
 @unittest.skipUnless(os.getenv("SAARANG_PLANNER_DB"), "Requires a local planner database")
 class DeliveryTests(unittest.TestCase):
     def setUp(self):
-        self.db = psycopg.connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row)
-        self.addCleanup(self.db.close)
+        self.db = isolated_database(self, Path(self.enterContext(tempfile.TemporaryDirectory())))
         self.enterContext(self.db.transaction(force_rollback=True))
         policy.setup(self.db)
         self.run_id = uuid4().hex
@@ -201,3 +135,122 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.agent.watch(fail)["status"], "blocked")
         self.assertEqual(self.agent.watch(fail)["status"], "blocked")
         self.assertEqual(calls, [1])
+
+
+class DeliveryIntegration(WorkflowFixture):
+    def test_restart_after_publish_reuses_verified_wave_and_original_pr(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        first = self.build(checksum)
+        before = list(self.calls)
+        self.assertEqual(self.build(checksum), first)
+        self.assertEqual(self.calls, before)
+        self.assertEqual(len(self.repo.writes), 4)
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_waves").fetchone()["n"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM run_log").fetchone()["n"], 5)
+
+    def test_pause_prevents_publication_before_any_write(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run_id = self.trace()["run_id"]
+        self.cli("pause", run_id)
+        from .trace import Paused
+
+        with self.assertRaises(Paused):
+            self.build(checksum)
+        self.assertEqual(self.repo.writes, [])
+        self.cli("resume", run_id)
+        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
+        self.assertEqual(len(self.repo.writes), 4)
+
+
+class FeedbackBoundaries(unittest.TestCase):
+    def test_linear_pagination_deduplication_and_identity(self):
+        job = {"id": "linear:team:issue", "repository": "owner/project"}
+        def page(identifier, after=None, team="team"):
+            return {"data": {"issue": {"id": "issue", "team": {"id": team}, "comments": {
+                "nodes": [{"id": identifier}], "pageInfo": {"endCursor": after, "hasNextPage": bool(after)}}}}}
+
+        with patch.object(linear, "configured_team", return_value="team"), \
+                patch.object(linear, "configured_repository", return_value="owner/project"), \
+                patch.object(linear, "api_key", return_value="synthetic"), \
+                patch.object(linear, "graphql", side_effect=[page("a", "next"), page("b"),
+                                                             page("c", team="different")]) as call:
+            self.assertEqual([item["id"] for item in delivery.linear_comments(job)], ["a", "b"])
+            self.assertEqual([args.args[1]["after"] for args in call.call_args_list], [None, "next"])
+            with self.assertRaises(PermissionError):
+                list(delivery.linear_comments(job))
+
+    def test_incomplete_comment_page_fails_closed(self):
+        with self.assertRaisesRegex(ValueError, "pagination limit"):
+            list(delivery.pages(lambda path: [{"id": i} for i in range(100)], "feedback"))
+        with self.assertRaises(ValueError):
+            list(delivery.pages(lambda path: {"not": "a list"}, "feedback"))
+
+
+class DeliveryAdversarial(WorkflowFixture):
+    def test_stale_human_review_and_publisher_self_approval_are_ignored(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run = self.build(checksum)["run_id"]
+        self.repo.reviews = [
+            {"id": 1, "user": {"login": "owner", "type": "User"}, "state": "APPROVED",
+             "commit_id": self.repo.head, "body": ""},
+            {"id": 2, "user": {"login": "reviewer", "type": "User"}, "state": "APPROVED",
+             "commit_id": "0"*40, "body": ""},
+            {"id": 3, "user": {"login": "bot", "type": "Bot"}, "state": "APPROVED",
+             "commit_id": self.repo.head, "body": ""},
+        ]
+        self.assertEqual(self.cli("watch", "--once", "--run", run)["status"], "awaiting_review")
+        self.repo.reviews.append({"id": 4, "user": {"login": "reviewer", "type": "User"},
+                                  "state": "APPROVED", "commit_id": self.repo.head, "body": ""})
+        self.assertEqual(self.cli("watch", "--once", "--run", run)["status"], "approved")
+        self.repo.reviews.append({**self.repo.reviews[-1], "id": 5, "state": "DISMISSED"})
+        self.assertEqual(self.cli("watch", "--once", "--run", run)["status"], "awaiting_review")
+        self.assertEqual(len(self.repo.writes), 4)
+
+    def test_untrusted_comments_cannot_trigger_work_or_duplicate_approved_feedback(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run = self.build(checksum)["run_id"]
+        self.repo.comments = [{"id": 7, "user": {"type": "User", "login": "stranger"},
+                               "body": "/saarang change modify the quantity"}]
+        self.cli("watch", "--once", "--run", run)
+        self.cli("watch", "--once", "--run", run)
+        events = self.cli("run-log", run)
+        self.assertEqual([item["event"] for item in events].count("feedback"), 1)
+        self.assertNotIn("followup_queued", [item["event"] for item in events])
+        self.assertEqual(len(self.repo.writes), 4)
+
+    def test_unapproved_extra_edit_is_rejected_even_with_recomputed_digest(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        result = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        result["edits"]["unrelated.py"] = "pass\n"
+        result["candidate"] = policy.digest(result["edits"])
+        agent = delivery.Delivery(self.db, result["run_id"], request=self.repo)
+        with self.assertRaisesRegex(PermissionError, "differs from the verified waves"):
+            agent.verified(result)
+        self.assertEqual(self.repo.writes, [])
+
+    def test_lost_branch_response_reconciles_without_repeating_the_write(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        request = self.repo
+
+        def drop_response(path, body=None):
+            result = request(path, body)
+            if body and path.endswith("/git/refs"):
+                raise TimeoutError("Lost branch response")
+            return result
+
+        self.repo = drop_response
+        with self.assertRaises(TimeoutError):
+            self.build(checksum)
+        self.assertEqual(len(request.writes), 3)
+        self.repo = request
+        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
+        self.assertEqual(len(request.writes), 4)
+        self.assertEqual([e["event"] for e in self.cli("run-log", self.trace()["run_id"])],
+                         ["build_verified", "publication_prepared", "branch_intent",
+                          "pull_request_intent", "awaiting_review"])

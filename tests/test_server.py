@@ -572,7 +572,7 @@ class Desktop(unittest.TestCase):
         response = {"data": {"team": {"id": ticket.team, "issues": issues}}}
         with patch.dict("os.environ", LINEAR_TEAM_ID=ticket.team), \
                 patch.object(linear, "run_preview", linear.read_issues), \
-                patch("subprocess.check_output", return_value="private-key"), \
+                patch.object(linear, "api_key", return_value="private-key"), \
                 patch("urllib.request.build_opener") as opener:
             for headers in ({"Authorization": ""}, {"Authorization": "Bearer bad"},
                             {"Origin": "https://other.example"}, {"Host": "other"}):

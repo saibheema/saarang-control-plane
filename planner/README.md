@@ -1,12 +1,14 @@
 # Saarang planner pilot
 
+**Codex CLI is the only supported coding agent.** Start with the [offline quickstart](../QUICKSTART.md) or use a separate, dedicated PostgreSQL database for this optional live workflow.
+
 The planner reads an existing story or Linear ticket revision from the Saarang SQLite journal in read-only mode. It stores policy, checkpoints, research, specs and approvals in a dedicated PostgreSQL database. The build command consumes an approved spec and can publish a verified candidate for human review. Use a disposable journal with the runner Off for the pilot.
 
 ## Local setup
 
-Use Python 3.11+, Docker, PostgreSQL, and GitHub CLI with read access. The Docker image runs Graphify without network access. The Python process acts as the trusted host. The planning model receives only the supplied context and has no direct tools. The separate research call can search the public web when granted.
+Use Python 3.11+, Docker, PostgreSQL, and GitHub CLI with read access. The Docker image runs Graphify without network access. The Python process acts as the trusted host. The planning model receives only the supplied context and has no direct tools. For research, provide a reviewed evidence bundle.
 
-From the repository root, install the isolated dependencies and build the indexer.
+From the repository root, install the isolated dependencies and build the indexer. The [testing guide](../TESTING.md#independent-agent-suites) lists the individual agent commands, global integration suite and expected results.
 
 ```sh
 python -m pip install -r planner/requirements.txt
@@ -15,9 +17,15 @@ docker build -t saarang-planner-index:local planner
 docker image inspect saarang-planner-index:local --format '{{.Id}}'
 ```
 
-Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved model supporting JSON mode and web search. Set `OPENAI_API_KEY` for live planning. The route preview needs only the database. The current intake module uses Unix file locking, so use WSL for a Windows host.
+Set `SAARANG_GRAPHIFY_IMAGE` to that image ID and `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string. The planner defaults to GPT-6.1 Terra. Set `SAARANG_PLANNER_MODEL` to override that default. The route preview needs only the database. To plan from a specific review branch, register a `repo_read` tool release with `{"commit":"FULL_40_CHARACTER_SHA"}` in a dedicated planner database. The planner and build read that immutable commit. Publication still checks the target branch head before writing.
 
-Alternatively set `SAARANG_PLANNER_PROVIDER=codex` and use the signed-in Codex CLI. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
+For an unpublished local revision, run the planner from the exact checkout being planned.
+Register `repo_read` with `{"commit":"FULL_40_CHARACTER_SHA","local":true}` in a dedicated scope.
+This mode checks the local origin mapping and HEAD, reads only the approved regular Git blobs,
+and checks HEAD again. It requires Git with `--no-lazy-fetch` support. It rejects a configured
+organization intake image and blocks publication. Plan and build must use the same checkout.
+
+Use the signed-in Codex CLI. The default provider is Codex. Set `SAARANG_CODING_PROVIDER=codex` to select it explicitly. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
 
 Initialize a fresh hierarchy once. The four scope names must be globally unique. Select only files approved for model input. The optional `--research` grants public research for this repo.
 
@@ -86,6 +94,30 @@ an executed test. A stop in the planner does not cancel work in other services.
 
 ## Shared task memory
 
+The planner reads a single matching approved plan for the same ticket, repository, scope
+and revision. It carries the reviewed decisions and task steps into intake, triage, drafting
+and handoff review. When an earlier plan lives in a separate schema, use
+`plan ... --recall-plan SCHEMA RUN HASH` to select it explicitly. The host verifies the
+approval step, plan digest and exact intake content. It records the prior run and hash in
+the trace and new spec. Draft decisions may cite `prior_approved_plan` when supplied.
+Handoff review can request one automatic correction from the existing evidence, then
+reviews the revised draft. The new plan requires its own review and approval.
+
+The host records step starts and finishes in PostgreSQL `agent_events`. The JSONB payload
+holds the validated reply, input field names, request digest and recalled event IDs. Model
+calls use the run’s ordered history, including earlier attempts. The host supplies the
+approved task, resolves references and avoids resending identical content already present
+in the request. The tester can inspect all tasks in its wave. Other task agents receive
+only their own task’s replies and shared planning decisions. Developer feedback uses
+validated review fields. The database contains structured work products, so protect it
+with the same access and retention rules as the source repository.
+
+For live progress, send an authenticated GET to `/planner/events?job=42&run=<run-id>`
+with the same Bearer header as `/snapshot`. Each SSE frame has an event ID, a `started`
+or `finished` phase and JSON progress metadata. Reconnect with `Last-Event-ID` to receive
+only later events. The server checks the current job revision, repository, scope and
+cursor on every page. The stream carries references and status without model replies.
+
 Run `python -m planner install-skills <repo-scope>` to install the SQL schema and planner grants.
 The planner recalls prior episodes for the same repository and request after preflight, before
 the first model call. Recall excludes the current run and future revisions. The spec records
@@ -104,7 +136,19 @@ from planner.memory import Memory
 memory = Memory(db, run_id, "developer", task_id="T1")
 prior = memory.recall()
 episode_id = memory.record("test-1", "unit_test", "failed", evidence_ref="receipt-1")
+new_events = memory.recall(after_id=episode_id)
 ```
+
+The host verifies the scheduled handoff digest against the approved task before supplying a
+task feed. The feed links the run, task, plan hash, handoff step and recent episode IDs. The
+developer refreshes it for each UI, test and correction call. Review and QA use the same
+task scope. The host supplies the approved contract and relevant evidence alongside the IDs.
+An isolated Codex call cannot dereference database IDs directly. After a restart, the build
+recovers bounded review findings for the exact rejected candidate. A rejected checkpoint
+cannot be used as an approved result.
+
+For incremental reads, use the last returned episode ID as the cursor. Pages after a cursor
+are ordered oldest first. Reads without a cursor return the most recent episodes first.
 
 The event key is local to the run, agent and task. Replaying the same outcome returns its
 original ID. Reusing the key for a different result raises an error. Use a new key for a
@@ -212,7 +256,7 @@ python -m planner trace repo 42 --db journal.sqlite
 
 The host verifies the current intake, approval, policy, pinned Git head and image. The
 LangGraph loop runs each wave's developers concurrently. Each gets its own model call, scoped
-source, memory and isolated Docker test. The model can return only replacement text for
+source, memory and isolated Docker test. The model can return only anchored edits for
 approved files. Failed checks can trigger a bounded retry. Repeated candidates stop the task.
 The integration gate applies the disjoint changes together and reruns the protected suite,
 developer unit tests and every named acceptance check through this wave. Only passing waves are recorded in
@@ -285,18 +329,160 @@ regression checks. Review the actual assertions and the candidate before using i
 
 ### Role graphs and exit conditions
 
+After approval, the tester designs independent input and expected-output fixtures for each task
+in the next wave. The reviewer checks coverage, expected outcomes and negative controls before
+the first developer call. The host validates data-only fixtures for approved Python functions
+or the configured browser profile. It binds the reviewed suite to the run, spec and handoff
+in the task event log. Each fixture includes the predicted output of a specific faulty behavior.
+The same comparator must reject that output before a reviewer evaluates the example. An
+actionable rejection allows one revised design and a new review before development. Repeating a
+rejected design or receiving a second rejection stops the task.
+
+Each of the two test design stages can correct one invalid response per task, including
+after a restart. An invalid reply never qualifies as a design or review. The step records
+bounded validation feedback and a diagnostic filename. Only the private local file in
+`SAARANG_ARTIFACT_DIR/diagnostics` retains the full error and rejected reply when available.
+For JSON export, test design, review and development share an example snapshot, the output
+field layout and the stage names from the pinned history producer. The tester derives the
+expected values independently and can require absent fields or exact document equality.
+Fixtures can also accept a missing or null field and reject privacy markers recursively.
+The serializer driver detects changes to the input snapshot and distinguishes a thrown
+rejection from a returned error document. A fixture can select a newly filed job or a
+job waiting for review from a temporary offline Store in the existing sandbox.
+
+The developer receives a read-only copy of those fixtures. The host runs them in separate
+containers with the candidate's product files, comparing results against the original expected
+values outside the container. A failure identifies the check and fixture for correction within
+the approved attempt limit. Each acceptance receipt references the execution step. The trace
+links the requirement IDs and changed files to named tests and fixtures. It records the expected
+and observed value or a bounded summary and the first mismatched field. The developer receives
+the same failed candidate on retry and restart. The host retains untouched files and rejects
+changes to passing test methods and shared test helpers during these corrections.
+
 The developer graph routes the model, proposes scoped replacements and runs unit and
-acceptance tests. Invalid model output, an invalid unit manifest or a failed check returns to routing within
+acceptance tests. Invalid model output, missing tests or a failed check returns to routing within
 the approved attempt limit. Repeated candidates, denied access and exhaustion stop work.
 Every attempt is counted in PostgreSQL across restarts.
 
+Failed sandbox receipts retain the process exit code and up to four typed failure records.
+A zero-based test index refers to the handoff checks followed by the developer unit manifest.
+The runner can also report the test line and a subprocess exit code. The next attempt verifies
+the stored record against the run, task, sandbox attempt, candidate and output digest. The
+retry receives those facts and the approved source. The sandbox diagnostic excludes raw output
+and exception messages. Missing or malformed reports are recorded as failures.
+The original attempt limit still applies.
+
+Each developer request includes the exact writable paths and assigned acceptance methods.
+The response has one field, `edits`, mapping paths to arrays of unique, non-overlapping
+`before` and `after` fragments. The host computes the snapshot and patch digests. It
+discovers one to thirty distinct new unit methods in the edited test files, ordered by
+path and source line, excluding existing methods and assigned acceptance cases.
+The sandbox checks the named methods actually run once. Each proposal counts as one
+attempt. A rejection records up to four codes with a field, anchor, check or JSON position.
+The next attempt receives these codes and any preceding sandbox failure. Transport
+failures stop the run. For an unambiguous failing assertion the host derives its ordinal,
+kind and digest from the candidate. A failed browser check can trigger an offline
+diagnostic probe. Its stage helps the developer retry within the same budget.
+Structured output is validated locally against the response schema and the approved handoff.
+The host applies anchors against the original snapshot. Omitted text is preserved. Before
+sandbox execution the host rejects missing JavaScript entry points and changed existing tests.
+A reviewer rejection invalidates the provisional checkpoint. A new candidate can be proposed
+only within the original task budget, and must pass the sandbox and review again.
+
+The `qa_test` profile `"browser":"job_export"` requires independent Chromium downloads.
+The active export contract and test profiles reach intake before any repository read. The
+independent handoff review receives the pinned snapshot and ticket-to-timeline mapping.
+For the nine-check Job export contract the developer produces the UI sections and Python
+methods in two bounded responses within one attempt. The host supplies the standalone
+browser and serializer test drivers, anchors the edits and verifies the combined candidate.
+Both calls receive the approved steps, deliverable, task-specific graph references and
+the snapshot, verification and timeline functions available within the task's read paths.
+The Python driver passes the snapshot and selected job ID to the JavaScript serializer.
+Ordinary discovery skips only the generated Export class when Node, Playwright or Chromium
+is unavailable. Sandbox and QA reject any skip and require all nine cases and the extra unit.
+For a local build, a developer router with `issue_retries` set to 1 or 2 enables a
+per-issue correction limit. The approved schedule allows one initial proposal and the
+specified corrections for each acceptance method and the extra unit. A recurring failure
+on the same method counts against its own limit, even across proposals. Repeated review
+findings count once per candidate by check, issue, file and condition, including on resume.
+A06 failures
+trigger one fresh sandbox execution of the same candidate before developer feedback.
+The trace records that execution separately from a new proposal. The protected suite
+and independent review still require the full candidate to pass.
+The host binds the additional unit to the name in the approved steps when supplied.
+The Python response schema requires each assigned ID and the extra unit by name. A focused
+correction requires only its requested IDs. The host retains partial responses provisionally
+and checks complete coverage before any tests can run.
+
+For a local nine-check Job export build, pass `--reuse-candidate DIR DIGEST` to `planner build`
+with the saved files under their original paths and the candidate digest. The host checks the
+digest, baseline and test inventory, preserves the UI, and asks the developer to append focused
+subtests to A04, A07 and A09. The result runs through the same browser, sandbox, review, scan
+and QA gates. A resumed build must use the same candidate. Publication is unavailable in this mode.
+For the rejected export containing a terminal phase_order subtest, use `--repair-candidate DIR DIGEST`
+with a fresh approved local plan. The developer may change the verification and planner sections of
+the serializer, correct that subtest and add A07 and A09 coverage. The host independently checks
+reversed verdicts and the pinned planner stages before the ordinary verification gates.
+The developer checks JavaScript syntax, the serializer and real Chromium downloads before
+the test-writing call. The host binds test bodies to the approved names, compiles each method
+and runs them in order, stopping on the first failure. Each stage permits one focused correction
+within the same proposal. The complete protected sandbox, browser gate, review and independent
+QA still apply. The planner, router and developer record the same handoff digest. The trace
+records input and instruction digests, assigned checks and graph counts for each developer call.
+For an incomplete method response the host records the requested, received and missing IDs.
+It retains the submitted bodies provisionally and asks for the missing methods before running
+the assembled suite. Unexpected keys cannot overwrite retained methods. Missing methods count
+against the same per-issue correction budget as failing methods.
+Repeated identical errors from named subtests occupy one diagnostic entry. Distinct
+failed methods can then receive feedback in the same correction. The browser rejection
+helper returns a list of alerts and an integer download count for each input. The control
+helper returns the parsed document directly.
+When a method fails twice, the next attempt in the same build receives the failed case,
+the previous bodies and the bounded observation. Browser errors carry the zero-based input
+index and failure category. A stalled renderer can restart once before any UI interaction.
+The Job export UI preflight checks an absent job ID, a nonexistent build and a foreign
+build through the actual button. The developer can edit the navigation declaration to
+preserve an undefined Job ID. Rejection batches reuse a Chromium page, navigate to a
+fresh document with empty storage for each input and isolate the request and event handlers.
+Startup recovery resumes at the first unfinished input. The independent download gate,
+protected suite, named acceptance methods and fresh QA still run on the assembled candidate.
+The developer receives the preceding UI and test sections in memory within the same task.
+Failed code stays out of persisted diagnostics. Python syntax failures include the line,
+column and a bounded category. Model usage counts the two responses individually. The runner records elapsed milliseconds per
+assigned check and unit, a bounded subprocess category and the failing browser stage.
+A timeout can use the remaining attempts. Restart reads
+the last matching failure for the same run and task.
+
+Both developer and QA run the protected suite for this profile. After the sandbox passes,
+the host runs Chromium in a fresh offline workspace and parses completed, held and
+missing-planner-ID downloads. A failed download or source-only browser assertion consumes
+the current proposal and prevents review. Restoring a checkpoint requires the matching
+browser receipt. QA repeats the downloads after review and records candidate, asset,
+harness and file digests. The independent scenario
+suite can import the observed summaries from the temporary `saarang_browser.downloads`
+fixture. Only a matching QA browser receipt permits integration or a restored wave.
+Diagnostic probes cannot satisfy this gate.
+
+For an explicitly authorized local infrastructure retry, use the ordinary exact-hash
+`approve` command with `--continuation SCHEMA RUN_ID OLD_HASH --repair-proof FILE`.
+Both histories must be in the same PostgreSQL database. The operator supplies the current
+owner decision. The old label alone cannot authenticate anyone or approve a new run.
+The command checks the original approval and failure, current review, unchanged task and
+permissions, and a verified local repair. It records a single-use decision in the same
+transaction as the new approval. This path grants no publication or final acceptance.
+
 The reviewer graph first checks for changed existing tests and missing assertions. It then
 reviews the exact tested candidate against the task, source and requirements. Findings must
-identify a changed file and line. A finding blocks the wave. The reviewer cannot edit files.
+identify a changed file and line. The reviewer has one opportunity to correct invalid
+locations on the same candidate. A second invalid response stops the build. For browser
+tasks each finding must identify an approved check and a specific issue. The developer
+receives the location, issue type and approved expected behavior for each finding.
+A finding blocks the wave. The reviewer cannot edit files.
 
 The tester graph starts each wave with Safe-anything, then uses the read-only QA profile
 to rerun all completed tasks' named checks,
-extra units and the protected regression suite. At the final wave it designs separate
+extra units and the protected regression suite. It then replays the frozen fixtures for every
+completed task against the combined snapshot. At the final wave it designs separate
 scenarios from the approved contracts and public signatures, executes them in a fresh
 container and measures any numeric targets. A malformed scenario design gets one retry.
 The scenario module stays in the sandbox.
@@ -327,17 +513,17 @@ other role capabilities. Replan after changing a pinned release.
 
 ### Model routing and skills
 
-The developer router uses the approved handoff and task history. On Codex, a bounded first
-attempt uses GPT-6 Luna at low effort. Security work, an explicitly complex request, a retry,
-more than two writable files, more than five acceptance checks or over 32,000 bytes of source
-select GPT Reserve at medium effort. The reviewer and tester default to Luna at low effort.
+The planner, developer, reviewer and tester default to GPT-6.1 Terra. The developer router
+uses low effort for a bounded first attempt. Security work, an explicitly complex request,
+a retry, more than two writable files, more than five acceptance checks or over 32,000 bytes
+of source select the advanced tier at medium effort. Explicit model grants and router
+settings still apply. The reviewer and tester can raise effort on a retry.
 The `implement` trace records the model, reason, tier,
 effort and selected skill versions. The developer model grant must allow the selected name.
-For other providers, register supported model IDs in the router profile. The effort setting
-applies to Codex calls.
+Register model IDs available to your Codex account in the router profile. The effort setting applies to Codex calls.
 
 ```sh
-python -m planner register-tool dev_router --settings '{"standard":"gpt-6-luna","advanced":"gpt-reserve","max_checks":5}'
+python -m planner register-tool dev_router --settings '{"standard":"gpt-6.1-terra","advanced":"gpt-6.1-terra","max_checks":5}'
 ```
 
 Use the same role at organization, division, project or repository level. A denial wins at
@@ -506,7 +692,7 @@ An in-flight run stops when its effective policy changes. Start a new plan again
 intake revision to use the new policy.
 
 Register settings for the configurable tools using `register-tool NAME --settings JSON`.
-Available fields are `model.name`, `repo_read.max_bytes`, `memory_read.limit`,
+Available fields are `model.name`, `repo_read.max_bytes`, `repo_read.commit`, `memory_read.limit`,
 `graphify.image` (a local image ID), `public_search.max_output_tokens` and
 `public_evidence.min_sources`. An empty object selects the built-in defaults.
 
@@ -560,3 +746,35 @@ COMMIT;
 ```
 
 The pilot sends selected issue text, approved source files, graph metadata and approved memory to the configured model. The code snapshot is stored in checkpoints. Restrict access to the dedicated database. Research receives the public topic, the selected research skill and any approved source bundle. Keep credentials and private details out of public topics and research instructions. Graphify indexes only approved paths, so dependency coverage is limited to that snapshot.
+
+## Local execution, recovery and evidence
+
+To file a story from the local browser, set `SAARANG_PLANNER_SCOPE` to the initialized repository scope and `SAARANG_REPOSITORY` to its repository. Start `python -m saarang serve --open-browser` from the planner environment. The local UI submits stories to SQLite and displays the current revision's PostgreSQL trace. Use the planner CLI to execute those stories. The local runner leaves repository jobs for the planner when this setting is present.
+
+```sh
+python -m planner trace repo 1 --db PATH
+python -m planner pause RUN_ID
+python -m planner resume RUN_ID
+python -m planner build repo 1 APPROVED_HASH --db PATH
+python -m planner build-batch repo --db PATH --workers 2 --job 1 HASH_1 --job 2 HASH_2
+```
+
+Pause is cooperative. A model or sandbox already in progress can finish before the next checkpoint. Resume clears the pause, then rerun the original plan or build command. The build verifies its approved inputs again. It restores a tested task for review, a reviewed task for integration, or an integrated wave for the next wave. A failed review requires another review of the same candidate. To change the candidate, revise the story and approve a new plan. Batch builds accept up to 32 distinct jobs and 1–4 concurrent tickets. Each ticket retains the per-wave developer limit. Publication is an individual opt-in command.
+
+Execution shows the latest stage and progress. Open the job to see its timeline. Benchmarks uses the currently selected run per job. It counts distinct attempted tasks, integrated tasks with acceptance evidence, observed model calls, token totals, and recorded interventions. Elapsed time spans the first and last recorded event, including waiting. Missing usage or pricing is unknown.
+
+### Optional Hawkeye evidence gate
+
+Pin both `hawkeye_script` (approved workflow ID) and `hawkeye_public_key` (32 raw Ed25519 public-key bytes in lowercase hexadecimal) in the request before planning. The approved plan binds both values. Earlier plans with a script but no key require a fresh plan and approval. The verifier's private key stays outside Saarang.
+
+After the build, run `python -m planner hawkeye-manifest RUN_ID`. The independent verifier runs the approved checks on the candidate and signs the result. Import the signed export using `python -m planner hawkeye-verify RUN_ID result.json`. The local verifier adapter must sign the report. The Hawkeye API's ordinary completion response does not include an Ed25519 signature.
+
+The export contains `id`, `scriptId`, `status` equal to `success`, `completedAt` in epoch milliseconds, `evidence` and `signature`. The evidence object has `manifest_digest` and `checks`, keyed by every original acceptance ID. Each check contains `passed: true` and a 64-character lowercase SHA-256 `observation_digest`. The manifest binds the script, approval, revision, commit, candidate, snapshot and exact acceptance conditions. The signature is the lowercase hex encoding of the Ed25519 signature over `planner.hawkeye.signed_bytes(report)`, which serializes the five signed fields as sorted compact ASCII JSON.
+
+Saarang verifies the signature during import and again before publication. A missing, changed, stale or unsigned verdict holds delivery. A repeated import of the same signed result is idempotent. The CLI never publishes based on a successful Hawkeye result alone. The operator approval and human PR review remain in force.
+
+For a separate local integration check, install the dependencies in the personal Hawkeye checkout, set `SAARANG_PLANNER_DB` to a disposable loopback PostgreSQL instance with permission to create a database, and run `python -m planner.hawkeye_smoke PATH_TO_HAWKEYE`. This runs the actual Fastify API in-process with a temporary synthetic account and minimal test schema. Its independent fixture checks the cart result on a fresh snapshot and signs the Hawkeye result with an ephemeral key. It then exercises Saarang's publication gate using the in-memory GitHub fixture.
+
+### Synthetic comparison
+
+Run `python -m planner.benchmark` with `SAARANG_PLANNER_DB` pointing to a disposable local PostgreSQL database. It creates a temporary schema, replays deterministic Codex CLI responses for both arms and runs the identical independent acceptance suite in fresh directories. It reports measured local execution time, synthetic token counts and unknown cost. This is a harness check, with no live model quality or price measurement.

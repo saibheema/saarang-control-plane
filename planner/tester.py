@@ -1,14 +1,445 @@
 """Independent acceptance checks in disposable Docker workspaces."""
 import ast
-from typing import TypedDict
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from saarang import project
 
-from . import developer, policy, tools
+from . import developer, policy, tools, versions
+from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
+
+
+class AcceptanceCase(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    check_id: str
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
+    driver: Literal["python", "serializer", "download", "reject"]
+    inputs: dict[str, JsonValue]
+    expected: JsonValue
+    exact: bool = False
+    absent: list[str] = Field(default_factory=list, max_length=24)
+    absent_or_null: list[str] = Field(default_factory=list, max_length=24)
+    forbidden_text: list[str] = Field(default_factory=list, max_length=40)
+    defect: str = Field(min_length=8, max_length=300)
+    wrong_output: JsonValue
+
+
+class AcceptancePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    cases: list[AcceptanceCase] = Field(min_length=1, max_length=80)
+
+
+class AcceptanceReview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    status: Literal["pass", "block"]
+    checks: list[str]
+    findings: list[str] = Field(max_length=10)
+
+
+def accepts(case, actual):
+    if case.absent and (not isinstance(actual, dict) or any(k in actual for k in case.absent)):
+        return False
+    if case.absent_or_null:
+        if not isinstance(actual, dict) or any(actual.get(k) is not None for k in case.absent_or_null):
+            return False
+        actual = {k: v for k, v in actual.items() if k not in case.absent_or_null}
+    if case.forbidden_text and contains_marker(actual, case.forbidden_text):
+        return False
+    if case.driver == "python" or case.exact:
+        return policy.digest(actual) == policy.digest(case.expected)
+    return matches_fields(actual, case.expected)
+
+
+def contains_marker(value, markers):
+    if isinstance(value, str):
+        return any(marker in value for marker in markers)
+    if isinstance(value, dict):
+        return any(contains_marker(k, markers) or contains_marker(v, markers) for k, v in value.items())
+    return isinstance(value, list) and any(contains_marker(item, markers) for item in value)
+
+
+def validate_acceptance(plan, handoff, browser):
+    """Only inert fixtures for approved public interfaces are allowed in the independent suite."""
+    checks = {c["id"] for c in handoff["checks"]}
+    if (len(checks) != len(handoff["checks"]) or {c.check_id for c in plan.cases} != checks
+            or len({c.name for c in plan.cases}) != len(plan.cases)):
+        raise ValueError("Require distinct fixtures covering every assigned check")
+    if len(json.dumps(plan.model_dump(), allow_nan=False).encode()) > 128000:
+        raise ValueError("Acceptance fixtures exceed the size limit")
+    test_paths = {c["test_file"] for c in handoff["checks"]}
+    for case in plan.cases:
+        inputs = case.inputs
+        omitted = case.absent + case.absent_or_null
+        if omitted and (case.driver not in ("serializer", "download") or not isinstance(case.expected, dict)
+                        or set(omitted).intersection(case.expected) or len(set(omitted)) != len(omitted)):
+            raise ValueError("Only omitted document fields can be listed as absent")
+        if case.forbidden_text and (case.driver not in ("serializer", "download")
+                                    or not all(case.forbidden_text) or contains_marker(case.expected, case.forbidden_text)):
+            raise ValueError("Use nonempty privacy markers outside the expected result")
+        if case.driver == "python":
+            if set(inputs) != {"module", "function", "args", "kwargs"}:
+                raise ValueError("Require a public Python call with arguments")
+            module, name = inputs["module"], inputs["function"]
+            if (not isinstance(module, str) or not isinstance(name, str)
+                    or not all(part.isidentifier() for part in module.split("."))
+                    or not name.isidentifier() or name.startswith("_")
+                    or module.replace(".", "/") + ".py" not in set(handoff["read_paths"]) - test_paths
+                    or not isinstance(inputs["args"], list) or not isinstance(inputs["kwargs"], dict)):
+                raise ValueError("Invalid Python acceptance interface")
+        else:
+            if browser != "job_export" or "saarang/ui/app.js" not in handoff["read_paths"]:
+                raise PermissionError("Unapproved browser or serializer driver")
+            if "store_fixture" in inputs:
+                if (case.driver != "serializer" or set(inputs) != {"store_fixture"}
+                        or inputs["store_fixture"] not in ("filed", "review")):
+                    raise ValueError("Store input must select only filed or review for the serializer")
+                required = {"saarang/store.py", "saarang/fixture.py"}
+                if not required <= set(handoff["read_paths"]) - set(handoff["write_paths"]):
+                    raise PermissionError("Store fixture requires pinned read-only dependencies")
+            elif (not isinstance(inputs.get("jobs"), list) or not inputs["jobs"] or
+                    not isinstance(inputs["jobs"][0], dict) or not isinstance(inputs.get("events"), list)):
+                raise ValueError("Require a synthetic snapshot with jobs and events")
+            if not isinstance(case.expected, dict) or not case.expected:
+                raise ValueError("Require concrete observable fields")
+            if case.driver == "reject" and case.expected != {"alerts": 1, "downloads": 0}:
+                raise ValueError("Require exactly one alert and no download")
+            if case.driver in ("download", "reject") and "saarang/ui/index.html" not in handoff["read_paths"]:
+                raise PermissionError("Browser fixture requires the approved page")
+            if not isinstance(case.wrong_output, dict):
+                raise ValueError("Require a synthetic incorrect document or rejection observation")
+        if not case.defect.strip() or accepts(case, case.wrong_output):
+            raise ValueError("Independent fixture accepts its negative control: " + case.name)
+
+
+def export_contract():
+    """Share the planned wire format, never a candidate's output, with design, review and implementation."""
+    job = dict(id=41, revision=2, attempt=1, state="complete", ticket="story:example",
+               story=True, executor="repository", task="Example task", approval=None,
+               plan={"commit": "a"*40, "checks": ["left", "right"]},
+               evidence={"candidate": "c"*64, "base": "b"*40, "suite": "d"*64,
+                         "before": {"exit": 1, "checks": {"left": False, "right": True}},
+                         "after": {"exit": 0, "checks": {"left": True, "right": True}}})
+    build = dict(id=7, job=41, revision=2, attempt=1, run_id="a"*64, created=1700000007,
+                 kind="building", stage="developer", status="running", detail={})
+    check = dict(build, id=8, created=1700000008, kind="verification check", stage="tester", status="failed",
+                 detail=dict(build=7, revision=2, attempt=1, phase="baseline", case="left", passed=False))
+    entry = dict(request_id=job["ticket"], revision=2, run_id="b"*64, stage="test_plan",
+                 status="passed", attempt=1, timestamp="2026-01-01 00:00:00+00")
+    return {
+        "snapshot_example": dict(mode="off", runner=True, generation=1, desktop=True, sample="Example",
+                                 repository="owner/project", pending_creations=[], linear_retries=[],
+                                 jobs=[job], events=[check, build], planner_timelines={"41": [entry]}),
+        "output_fields": {
+            "job_id": "job.id", "revision": "job.revision", "run_id": "matching journal run_id",
+            "outcome": "job.state", "requirements": ["job_id", "revision"],
+            "events": ["id", "stage", "status", "created", "attempt"],
+            "approvals": ["id", "kind", "action"], "planned_checks": "zero-based numeric positions",
+            "verification_history": ["position", "attempt", "build", "phase", "passed"],
+            "evidence": {"candidate": "digest", "base": "digest", "suite": "digest",
+                         "before": {"exit": "integer", "checks": "boolean array"},
+                         "after": {"exit": "integer", "checks": "boolean array"}},
+            "planner": {"run_id": "independent ID", "timeline": ["stage", "status", "attempt", "timestamp"]}},
+        "rules": [
+            "Use the first job for the fixture driver. Include complete display fields on each event.",
+            "requirements is an object. events, approvals, verification_history and planner.timeline are "
+            "arrays of objects with the indicated keys. Do not export arbitrary labels or map keys.",
+            "Sort by numeric event id. Pair approved/approve and complete/accept_story using detail.action.",
+            "For verification check use detail.case identity within revision, attempt, build and phase. "
+            "Position follows first occurrence in that group. Preserve null starts and true/false verdicts.",
+            "Preserve ordered boolean arrays or map values independently for before and after. "
+            "Fixture plans can have four checks and five recorded verdicts. Never infer evidence.base from plan.commit.",
+            "Use planner_stages for valid stages. Match request_id to ticket and revision, order by timestamp. "
+            "Omit planner for invalid identity. Missing evidence can be omitted or null.",
+        ],
+        "driver_observations": {
+            "download": "Real Chromium opens the Job timeline, clicks one button and parses the download. "
+                        "The driver fails on page errors, alerts, side effects or a download count other than one.",
+            "reject": "The browser driver observes alerts and downloads. Expected counts are 1 and 0.",
+            "serializer": "The host checks the entire source snapshot for mutation including array order. "
+                          "Only a thrown rejection produces the driver's {error:true} observation. "
+                          "Returning an error document fails.",
+            "store_inputs": "Use serializer inputs {store_fixture:'filed'} for the extra queued attempt-zero "
+                            "boundary and {store_fixture:'review'} for the A03 actual offline Store. The driver "
+                            "files fixture.TASK, and for review advances, approves and advances again. "
+                            "Both select job 1 revision 1. Assert deterministic fields only, excluding timestamps. "
+                            "Use separate synthetic snapshots for repository maps and recovery actions.",
+            "comparison": "absent forbids a field. absent_or_null accepts omission or null. Keep these keys "
+                          "outside expected. forbidden_text rejects each synthetic sentinel recursively in all "
+                          "keys and string values. exact checks the whole remaining document recursively."}}
+
+
+def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
+    """Resolve the reviewed, run-bound fixtures from durable events, never from candidate files."""
+    task = handoff["task"]
+    rows = db.execute("""
+        SELECT s.id, s.step, s.status, s.reason, s.details, e.agent, e.payload, e.digest, r.spec_hash, r.approved_by
+        FROM planner_steps s JOIN planner_runs r ON r.id=s.run_id
+        JOIN agent_events e ON e.run_id=s.run_id AND e.step_id=s.id AND e.task_id=s.task_id AND e.phase='finished'
+        WHERE s.run_id=%s AND s.task_id=%s AND s.step IN ('test_plan','test_plan_review')
+          AND s.status NOT IN ('waiting','stopped')
+        ORDER BY s.id
+    """, (run_id, task)).fetchall()
+    if not rows:
+        return None
+    if not db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND step='approve'
+                         AND status='passed' AND id<%s""", (run_id, rows[0]["id"])).fetchone():
+        raise PermissionError("Independent tests require prior plan approval")
+    # Invalid replies have no fixtures or review authority. Only a validated replacement counts.
+    for stage in ("test_plan", "test_plan_review"):
+        invalid = [r for r in rows if r["step"] == stage and r["reason"] == "invalid_test_response"]
+        if not invalid:
+            continue
+        if len(invalid) > 1:
+            raise ValueError("Independent test response correction limit reached")
+        bad = invalid[0]
+        if (bad["status"] != "failed" or bad["payload"].get("reason") != bad["reason"]
+                or policy.digest(bad["payload"]) != bad["digest"]
+                or bad["details"].get("spec_hash") != bad["spec_hash"]
+                or bad["details"].get("handoff_digest") != policy.digest(handoff)):
+            raise PermissionError("Invalid test correction history")
+        replacement = next((r for r in rows if r["id"] > bad["id"]), None)
+        if replacement and (replacement["step"] != stage or replacement["details"].get("corrects") != bad["id"]):
+            raise PermissionError("Unlinked test response correction")
+        rows.remove(bad)
+    if not rows:
+        return None
+    if len(rows) > 4:
+        raise PermissionError("Ambiguous independent test review")
+    first = reviewed_design(rows[:2], run_id, handoff, browser)
+    if first.get("rejected"):
+        if len(rows) == 2:
+            if allow_pending:
+                return first
+            raise PermissionError("Independent test design is still rejected")
+        current = reviewed_design(rows[2:], run_id, handoff, browser)
+        if (rows[2]["details"].get("revises") != rows[1]["id"] or current["digest"] == first["digest"]
+                or current.get("rejected")):
+            raise PermissionError("Independent test design correction failed")
+    elif len(rows) > 2:
+        raise PermissionError("Cannot replace an approved independent test design")
+    else:
+        current = first
+    if current.get("pending") and not allow_pending:
+        raise PermissionError("Independent test review incomplete")
+    if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
+                     AND step='implement' AND id<%s""", (run_id, task, rows[-1]["id"])).fetchone():
+        raise PermissionError("Independent tests must precede implementation")
+    return current
+
+
+def reviewed_design(rows, run_id, handoff, browser):
+    stages = [row["step"] for row in rows]
+    if stages not in (["test_plan", "test_plan_review"], ["test_plan"]):
+        raise PermissionError("Missing or ambiguous independent test review")
+    for row, role, schema in zip(rows, ("tester", "reviewer"), ("AcceptancePlan", "AcceptanceReview")):
+        if (row["status"] not in (("passed", "blocked") if role == "reviewer" else ("passed",))
+                or not row["approved_by"] or policy.digest(row["payload"]) != row["digest"]
+                or row["payload"]["status"] != row["status"] or
+                row["details"].get("handoff_digest") != policy.digest(handoff) or
+                row["details"].get("spec_hash") != row["spec_hash"]):
+            raise PermissionError("Unverified independent test evidence")
+        turn = row["payload"].get("turn", {})
+        if (row["agent"] != role or row["payload"].get("step") != row["step"] or
+                turn.get("schema") != schema or policy.digest(turn.get("reply")) != row["details"].get("reply_digest")):
+            raise PermissionError("Changed independent test reply")
+    design = rows[0]
+    plan = AcceptancePlan.model_validate(design["payload"]["turn"]["reply"])
+    if browser == "job_export":
+        plan.cases.extend(export_controls(handoff, design["details"]["planner_stages"]))
+    validate_acceptance(plan, handoff, browser)
+    digest = policy.digest([run_id, design["spec_hash"], handoff, plan.model_dump()])
+    if design["details"].get("rejected_controls") != [case.name for case in plan.cases]:
+        raise PermissionError("Missing independent negative-control evidence")
+    if any(row["details"].get("suite_digest") != digest or row["payload"].get("suite_digest") != digest
+           for row in rows):
+        raise PermissionError("Independent test review does not match the approved suite")
+    if len(rows) == 1:
+        return {"digest": digest, "cases": plan.model_dump()["cases"], "pending": True,
+                "revises": design["details"].get("revises")}
+    review = rows[1]
+    verdict = AcceptanceReview.model_validate(review["payload"]["turn"]["reply"])
+    checks = [c["id"] for c in handoff["checks"]]
+    if review["status"] == "blocked" and verdict.status == "block" and verdict.findings:
+        return {"digest": digest, "rejected": review["id"], "findings": verdict.findings,
+                "cases": design["payload"]["turn"]["reply"]["cases"]}
+    if review["status"] != "passed" or verdict.status != "pass" or verdict.findings or verdict.checks != checks:
+        raise PermissionError("Independent test review does not match the approved suite")
+    return {"digest": digest, "cases": plan.model_dump()["cases"], "design_step": design["id"]}
+
+
+class InvalidFixture(ValueError):
+    """A model-authored fixture violated the data contract."""
+
+
+@contextmanager
+def capture_invalid_response(step, run_id, task, stage):
+    try:
+        yield
+    except (ValidationError, project.InvalidModelOutput, InvalidFixture) as error:
+        reply = (step.turn or {}).get("reply", getattr(error, "model_response", None))
+        step.turn = None
+        step.details.pop("reply_digest", None)
+        record = {"run": run_id, "task": task, "step": step.step_id, "stage": stage,
+                  "response": reply, "error": str(error)}
+        if isinstance(error, ValidationError):
+            record["errors"] = error.errors(include_url=False)
+            fields = {"checks", "findings", "status", "cases", "error", *AcceptanceCase.model_fields}
+            failures = [{"code": item["type"], "path": [
+                part if type(part) is int or part in fields else "field" for part in item["loc"][:5]]}
+                for item in record["errors"][:8]]
+        elif isinstance(error, project.InvalidModelOutput):
+            if isinstance(error.__context__, json.JSONDecodeError):
+                record["response"] = error.__context__.doc
+            failures = [{"code": error.code, "line": error.line, "column": error.column}]
+        else:
+            failures = [{"code": "invalid_fixture", "issue": str(error)}]
+        folder = versions.root() / "diagnostics"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".json", delete=False) as output:
+            json.dump(record, output, default=str)
+        step.details.update(validation=failures, diagnostic_file=Path(output.name).name)
+        step.finish("failed", "invalid_test_response")
+
+
+def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check):
+    """Design tests from the approved contract, then review them under the separate reviewer grant."""
+    browser = policy.require(quality["tester"], "qa_test", "tool").get("browser")
+    saved = acceptance_snapshot(db, run_id, handoff, browser, allow_pending=True)
+    if saved and not saved.get("pending") and not saved.get("rejected"):
+        return saved
+    task = handoff["task"]
+    if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
+                     AND step='implement'""", (run_id, task)).fetchone():
+        raise PermissionError("Missing independent tests for an existing implementation")
+    details = {"spec_hash": spec_hash, "handoff_digest": policy.digest(handoff)}
+    test_paths = {c["test_file"] for c in handoff["checks"]}
+    interfaces = {path: [node.name + "(" + ast.unparse(node.args) + ")" for node in ast.parse(source[path]).body
+                         if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")]
+                  for path in handoff["read_paths"] if path.endswith(".py") and path not in test_paths}
+    data = {"handoff": handoff, "public_interfaces": interfaces, "browser_profile": browser}
+    if browser == "job_export":
+        data["planner_stages"] = planner_stages(source)
+        data["export_contract"] = export_contract()
+    trace = Trace(db, run_id)
+    if saved and saved.get("rejected"):
+        details["revises"] = saved["rejected"]
+        data["correction"] = {"findings": saved["findings"], "previous_cases": saved["cases"]}
+    elif saved:
+        data["fixtures"] = {"cases": saved["cases"]}
+        details["suite_digest"] = saved["digest"]
+        if saved.get("revises"):
+            details["revises"] = saved["revises"]
+    for role, stage in (("tester", "test_plan"), ("reviewer", "test_plan_review")):
+        if saved and saved.get("pending") and role == "tester":
+            continue
+        check()
+        grants = quality[role]
+        policy.require(grants, "qa_read" if role == "tester" else "review_read", "tool")
+        model = tools.Model(policy.require(grants, "model", "tool"))
+        trace.memory = Memory(db, run_id, role, task_id=task)
+        skill, versions = instructions[role]
+        previous = db.execute("""SELECT id,reason,details FROM planner_steps WHERE run_id=%s
+            AND task_id=%s AND step=%s AND status NOT IN ('waiting','stopped') ORDER BY id DESC LIMIT 1""",
+            (run_id, task, stage)).fetchone()
+        retry = previous and previous["reason"] == "invalid_test_response"
+        with trace.step(stage, task_id=task, model=model.name, skills=versions, **details) as step, \
+                capture_invalid_response(step, run_id, task, stage):
+            context = {**data, "task_feed": trace.memory.task_feed(handoff)}
+            if retry:
+                step.details["corrects"] = previous["id"]
+                context["invalid_response"] = {
+                    "validation": previous["details"]["validation"],
+                    "instruction": "Correct the indicated fields and return the entire required JSON object. "
+                                   "Use the supplied public contract and independent synthetic examples. "
+                                   "Do not return an error field, a question or prose."}
+            if role == "tester":
+                plan = model.structured(AcceptancePlan, skill + """
+This is test_plan. Return AcceptancePlan data only, never source or an executable script.
+Design independent, executable data fixtures before implementation. Cover every check ID. Use
+distinct names, concrete inputs and expected output values derived from the approved criteria.
+Include meaningful edge cases and negative controls. No code or developer tests. A python case
+uses inputs {module,function,args,kwargs} for a public function in an approved Python file and
+expected is the exact JSON return value. For the job_export profile use a complete synthetic snapshot
+as inputs. Use download for a real button click, reject for an alert and no download with expected
+{alerts:1,downloads:0}, or serializer for the production serializer independently of Playwright.
+For download and serializer expected is a nonempty subset of JSON fields with full ordered lists.
+Use absent for top-level fields that must be omitted, or exact=true to forbid extra fields recursively.
+For job_export use export_contract.snapshot_example as the input layout and output_fields as the
+wire format. Derive concrete expected values from your synthetic inputs. Never request a real job
+or candidate code. For A01, A02 and A08 use download. Use reject for invalid browser inputs.
+Use export_contract.driver_observations for executable assertions, including both Store inputs.
+For Store cases the entire inputs object is {"store_fixture":"filed"} or {"store_fixture":"review"}.
+For other cases use compact complete snapshots. Enumerate each check's named variants before
+returning. Give each isolated mutation, control and recovery action its own case. Do not substitute
+one negative scenario for another. On correction keep existing case names, fix their assertions and
+add the missing variants as new cases under the original check ID.
+Use serializer for independent structural and privacy fixtures. The developer separately tests the
+actual Store, all named variants and patch download. The host adds phase_local_verdicts and
+all_planner_stages after your reply. Do not reuse these names. Still supply every assigned ID.
+Use {error:true} for a serializer rejection. Use the actual history stage names. Include reversed
+check order with distinct verdicts and a valid multi-stage planner timeline when applicable.
+For EVERY case, describe one plausible implementation defect in defect. Supply wrong_output,
+the concrete synthetic JSON result that defect would produce on these exact inputs. Keep
+unrelated values correct. It must fail the same comparison as the actual result would.
+For browser or serializer cases use an object. Include kind on every displayed journal event.
+On correction, resolve each review finding and retain valid fixtures. Return the complete revised set.
+""", context, effort="high")
+                try:
+                    validate_acceptance(plan, handoff, browser)
+                    if browser == "job_export":
+                        step.details["planner_stages"] = data["planner_stages"]
+                        plan.cases.extend(export_controls(handoff, data["planner_stages"]))
+                        validate_acceptance(plan, handoff, browser)
+                except ValueError as error:
+                    raise InvalidFixture(str(error)) from error
+                data["fixtures"] = plan.model_dump()
+                details["suite_digest"] = policy.digest([run_id, spec_hash, handoff, data["fixtures"]])
+                if saved and saved["digest"] == details["suite_digest"]:
+                    raise ValueError("Independent test design repeated a rejected suite")
+                names = [case.name for case in plan.cases]
+                step.details.update(suite_digest=details["suite_digest"], case_ids=names, rejected_controls=names)
+            else:
+                review = model.structured(AcceptanceReview, skill + """
+This is test_plan_review. There is no candidate yet. Give actionable findings by fixture and
+check ID, with a concrete counterexample and expected result, without file or line references.
+Review the proposed fixtures before implementation. Compare every check with its approved
+given, when and expect. Check exact values, isolation, failure cases, public interfaces and
+the export_contract when supplied. Document expectations match object subsets and full ordered
+lists. Inspect driver_observations for checks made by the host on every execution. Verify that
+the selected driver covers each such assertion. exact requires the entire document. A reject
+observation counts alerts and downloads. The host separately checks real download bytes,
+browser side effects and patch compatibility. Check the independent data fixtures for
+whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
+unexecutable fixtures. For each case verify that the stated defect realistically produces
+wrong_output on the same inputs and differs on the required behavior. Reject unrelated
+or arbitrary differences. Return checks in handoff order. Pass only with an empty findings list.
+""", context, effort="high")
+                if review.status == "block" and review.findings:
+                    step.details["finding_count"] = len(review.findings)
+                    step.finish("blocked", "test_quality")
+                elif review.status == "pass" and not review.findings and review.checks == [c["id"] for c in handoff["checks"]]:
+                    step.details["decision"] = "pass"
+                else:
+                    raise InvalidFixture("Return ordered assigned IDs and no findings for pass, or actionable findings for block")
+            check()
+        if step.reason == "invalid_test_response":
+            check()
+            return design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check)
+        if step.status == "blocked":
+            if review.status == "block" and review.findings and "revises" not in details:
+                return design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check)
+            raise ValueError("Independent test design requires correction before implementation")
+    return acceptance_snapshot(db, run_id, handoff, browser)
 
 
 class Scenarios(BaseModel):
@@ -38,12 +469,11 @@ def validate_scenarios(scenarios, tasks):
             len(names) > 100 or len(names) != len(set(names))):
         raise ValueError("Require distinct independent scenarios for every task")
     tree = ast.parse(scenarios.source)
-    methods = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-    for name in names:
-        if not name.startswith("test_") or name not in methods or not any(
-                isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
-                and child.func.attr.startswith("assert") for child in ast.walk(methods[name])):
-            raise ValueError("Require an executable unittest method with an assertion")
+    methods = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
+    if (len(methods) != len(names) or {method.name for method in methods} != set(names)
+            or any(not name.startswith("test_") for name in names)
+            or any(not has_assertion(method) for method in methods)):
+        raise ValueError("Require an executable unittest method with an assertion")
 
 
 def scan(grants, files):
@@ -76,6 +506,860 @@ print(report.stdout.decode())
             "passed": all(levels.index(item["severity"]) < levels.index(threshold) for item in findings)}
 
 
+EXPORT_CASES = {"A01": "test_export_completed_browser_download", "A02": "test_export_held_browser_download",
+                "A08": "test_export_missing_first_planner_id_browser"}
+
+
+# This script is part of the versioned tester, independent of candidate-authored tests.
+# Only the approved UI assets are copied into the browser sandbox.
+EXPORT_BROWSER = r"""
+const {chromium} = require("playwright");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const root = "http://127.0.0.1";
+const hash = x => crypto.createHash("sha256").update(x).digest("hex");
+const marker = "PRIVATE_SYNTHETIC_";
+const jobs = [
+  {id: 41, revision: 2, state: "complete", attempt: 1, ticket: "story:" + marker + "FIRST",
+   task: "Normalize a label", story: true, executor: "repository", approval: marker + "APPROVED",
+   plan: {commit: "a".repeat(40), branch: "fixture", files: ["app.py"], scope: ["app.py"],
+          expected_checks: ["case"], checks: ["check"], test_command: "python check.py"},
+   evidence: {before:{checks:{[marker+"CASE"]:false},exit:1}, after:{checks:{case:true},exit:0},
+              diff: marker+"DIFF", review: marker+"REVIEW", candidate:"c".repeat(64), passed:true}},
+  {id: 77, revision: 3, state: "held", attempt: 0, ticket: "story:" + marker + "SECOND",
+   task: "Hold a label", story: true, executor: "repository", approval: marker + "HELD",
+   plan: null, evidence: null}
+];
+const events = [];
+function event(job, id, kind, stage, status, action) {
+  events.push({id,job:job.id,revision:job.revision,attempt:kind==="filed"?0:job.attempt,
+    created:1700000000+id,run_id:hash(job.ticket+job.revision),kind,stage,status,
+    detail:{action,approval:marker+"TOKEN",prompt:marker+"PROMPT"}});
+}
+event(jobs[0],1,"filed","intake","accepted");
+event(jobs[1],2,"filed","intake","accepted");
+event(jobs[0],3,"planning","planner","running");
+event(jobs[1],4,"held","approval","held","takeover");
+event(jobs[0],5,"design","approval","waiting");
+event(jobs[0],6,"approved","approval","approved","approve");
+event(jobs[0],7,"building","developer","running");
+event(jobs[0],8,"review","approval","waiting");
+event(jobs[0],9,"complete","delivery","complete","accept_story");
+const snapshot = {mode:"off",runner:true,generation:1,desktop:true,jobs,events:[...events].reverse(),
+  sample:"Sample",repository:"owner/project",coding_provider:"codex",pending_creations:[],linear_retries:{}};
+const results = [];
+let stage = "browser_launch";
+async function download(page, label) {
+  const pending = page.waitForEvent("download",{timeout:5000});
+  await page.getByRole("button",{name:label,exact:true}).click();
+  const file = await pending;
+  assert.equal(await file.failure(),null);
+  const path = await file.path();
+  assert.ok(fs.statSync(path).size <= 262144);
+  return {name:file.suggestedFilename(),bytes:fs.readFileSync(path)};
+}
+async function launch() {
+  return chromium.launch({args:["--disable-gpu","--disable-software-rasterizer",
+    "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
+}
+async function check(session, job, missingPlanner, input=snapshot, reject=false, control=false) {
+  return withPage(session, page=>exercise(page,job,missingPlanner,input,reject,control));
+}
+async function withPage(session, run) {
+  // Chromium can stall while allocating its first renderer. Recover only before
+  // any page interaction, using a new context with no inherited storage.
+  for(let attempt=0; attempt<2; attempt++){
+    stage="browser_launch";
+    const context=await session.browser.newContext({acceptDownloads:true});
+    let timer;
+    try {
+      const page=await Promise.race([context.newPage(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error("renderer_startup")),4000);
+      })]);
+      clearTimeout(timer);
+      return await run(page);
+    } catch(error) {
+      if(attempt || !["renderer_startup","navigation_startup"].includes(error.message)) throw error;
+    } finally {
+      clearTimeout(timer);
+      await context.close();
+    }
+    await session.browser.close();
+    session.browser=await launch();
+  }
+}
+// Keep one browser and bound consecutive navigations on each page.
+async function rejectBatch(session, inputs) {
+  // A renderer crashed as early as the seventh load in the verification batch.
+  const batchSize=6;
+  while(results.length<inputs.length) {
+    const end=Math.min(results.length+batchSize,inputs.length);
+    await withPage(session, async page=>{
+      const first=results.length;
+      for (let index=first; index<end; index++) {
+        caseIndex=index;
+        const input=inputs[index];
+        const outcome=await exercise(page,input.jobs[0],false,input,true,false,index,index===first);
+        results.push(outcome);
+      }
+    });
+  }
+}
+async function exercise(page, job, missingPlanner, input, reject, control, index=null, first=true) {
+  page.setDefaultTimeout(5000);
+  // The parent may kill Node before its error handler can report the active case.
+  const mark = name => {
+    stage=name;
+    if(reject) process.stderr.write(stage+":"+index+":active\n");
+  };
+  let writes=0, errors=0, exports=0;
+  let pageError;
+  page.on("pageerror",error=>{
+    errors++;
+    pageError ??= error;
+  });
+  page.on("download",()=>exports++);
+  const sample={...input};
+  const alerts=[];
+  page.on("dialog",async dialog=>{alerts.push(dialog.message());await dialog.dismiss();});
+  // Keep the application's periodic refresh out of the export observation window.
+  if(first) await page.addInitScript(()=>{
+    window.setInterval=()=>0;
+    if(location.origin==="http://127.0.0.1") {
+      sessionStorage.clear();
+      localStorage.clear();
+    }
+  });
+  let snapshots=0;
+  if(missingPlanner) sample.planner_timelines={[job.id]:[
+    {id:"first",stage:"context",status:"passed",revision:job.revision,request_id:job.ticket,
+     timestamp:"2026-01-01T00:00:00Z"},
+    {id:"second",stage:"validate",status:"passed",revision:job.revision,request_id:job.ticket,
+     timestamp:"2026-01-01T00:01:00Z",run_id:"d".repeat(64)}]};
+  try {
+    await page.route("**/*",async route=>{
+      const req=route.request(),url=new URL(req.url());
+      if(url.origin!==root) {errors++;return route.abort();}
+      const path=url.pathname;
+      if(path==="/") return route.fulfill({contentType:"text/html",body:fs.readFileSync("saarang/ui/index.html")});
+      if(path==="/app.js") return route.fulfill({contentType:"text/javascript",body:fs.readFileSync("saarang/ui/app.js")});
+      if(path==="/app.css") return route.fulfill({contentType:"text/css",body:""});
+      if(path==="/snapshot" && req.method()==="GET") {
+        snapshots++;
+        return route.fulfill({json:sample});
+      }
+      if(path==="/story/patch" && req.method()==="POST"){
+        writes++;
+        const data=req.postDataJSON();
+        if(data.id!==job.id || data.approval!==job.approval) errors++;
+        return route.fulfill({json:{patch:"synthetic patch"}});
+      }
+      errors++;
+      return route.abort();
+    });
+    mark("page_load");
+    // The deferred application script is ready at DOMContentLoaded. Wait for the
+    // actual snapshot and rendered controls rather than unrelated load events.
+    try {
+      await Promise.all([
+        page.waitForResponse(response => response.url() === root+"/snapshot" && response.ok()),
+        page.goto(root+"/?case="+(index ?? 0)+"#synthetic-local-fixture", {waitUntil:"domcontentloaded"})
+      ]);
+    } catch(error) {
+      if(error.name==="TimeoutError" && !errors && !snapshots && !writes && !exports)
+        throw new Error("navigation_startup");
+      throw error;
+    }
+    mark("job_navigation");
+    // Wait for the Job card after the snapshot has been applied by the app.
+    await page.getByRole("button",{name:"Jobs",exact:true}).click();
+    stage=control ? "control_navigation" : missingPlanner ? "missing_planner_navigation" : "job_navigation";
+    await page.locator(".card").filter({hasText:job.task}).click();
+    if(pageError) throw pageError;
+    if(await page.locator("#title").textContent()==="Jobs") throw new Error("selection_lost");
+    await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
+    const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
+    const requests=snapshots;
+    mark("download");
+    assert.equal(await page.getByRole("button",{name:"Export JSON",exact:true}).count(),1);
+    if(reject){
+      await page.getByRole("button",{name:"Export JSON",exact:true}).click();
+      await page.waitForTimeout(80);
+      assert.equal(errors,0);
+      assert.equal(writes,0);
+      assert.equal(snapshots,requests);
+      assert.deepEqual(await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]),before);
+      return {alerts,downloads:exports};
+    }
+    const file=await download(page,"Export JSON");
+    stage="side_effects";
+    assert.equal(exports,1);
+    assert.equal(writes,0);
+    assert.equal(snapshots,requests);
+    assert.deepEqual(await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]),before);
+    assert.match(file.name,/^[a-zA-Z0-9_.-]+\.json$/);
+    stage="parse";
+    const raw=file.bytes.toString("utf8"), parsed=JSON.parse(raw);
+    if(control){
+      assert.equal(exports,1);
+      assert.equal(alerts.length,0);
+      assert.equal(errors,0);
+      return parsed;
+    }
+    stage="privacy";
+    assert.ok(!raw.includes(marker) && !file.name.includes(marker));
+    const ids=events.filter(e=>e.job===job.id);
+    const other=events.find(e=>e.job!==job.id);
+    assert.ok(!raw.includes(other.run_id));
+    assert.ok(!raw.includes("synthetic patch"));
+    stage="identity";
+    const record=parsed.job || parsed;
+    assert.equal(record.job_id ?? record.id ?? parsed.job_id,job.id);
+    assert.equal(record.revision ?? parsed.revision,job.revision);
+    assert.equal(record.run_id ?? parsed.run_id,ids[0].run_id);
+    assert.equal(parsed.outcome ?? parsed.state ?? record.state,job.state);
+    stage="timeline";
+    const history=parsed.events ?? parsed.stages ?? parsed.timeline ?? parsed.journal?.events;
+    assert.ok(Array.isArray(history));
+    assert.deepEqual(history.map(e=>[e.id??e.event_id,e.stage,e.status,e.created??e.timestamp]),
+                     ids.map(e=>[e.id,e.stage,e.status,e.created]));
+    stage="planner_identity";
+    if(missingPlanner) assert.ok(parsed.planner==null && parsed.planner_history==null && !raw.includes("d".repeat(64)));
+    stage="held_isolation";
+    if(job.state==="held"){
+      assert.ok(parsed.evidence==null && !raw.includes("c".repeat(64)));
+      assert.ok(!raw.includes("complete") && !raw.includes("approved"));
+      assert.ok(!parsed.approvals || parsed.approvals.length===0);
+      await page.getByRole("button",{name:"Hand back",exact:true}).waitFor();
+    } else if(!missingPlanner){
+      stage="completed_evidence";
+      assert.ok(raw.includes("c".repeat(64)));
+      assert.equal(parsed.approvals?.length,2);
+      stage="patch_control";
+      const patch=await download(page,"Download patch");
+      assert.equal(patch.bytes.toString(),"synthetic patch");
+      assert.equal(writes,1);
+    }
+    stage="page_errors";
+    assert.equal(errors,0);
+    const summary={id:job.id,revision:job.revision,run_id:ids[0].run_id,outcome:job.state,
+                  events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length};
+    if(typeof inspectFields !== "undefined" && job.state==="complete" && !missingPlanner){
+      // Only report presence, never values or arbitrary keys from a candidate download.
+      summary.fields={
+        planned_commit:Object.hasOwn(job.plan,"commit"),
+        input_base:Object.hasOwn(job.evidence,"base"),
+        output_base:Object.hasOwn(parsed.evidence??{},"base"),
+        output_candidate:Object.hasOwn(parsed.evidence??{},"candidate")
+      };
+    }
+    if (typeof collectBytes !== "undefined") summary.raw=raw;
+    results.push(summary);
+  } catch(error) {
+    // A rendering exception can prevent the next locator from ever appearing.
+    throw pageError ?? error;
+  } finally {
+    if(index===null) await page.close();
+    else {
+      await page.unrouteAll({behavior:"wait"});
+      page.removeAllListeners("pageerror");
+      page.removeAllListeners("dialog");
+      page.removeAllListeners("download");
+    }
+  }
+}
+(async()=>{
+  const session={browser:await launch()};
+  try {await check(session,jobs[0],false);await check(session,jobs[1],false);await check(session,jobs[0],true);}
+  finally {await session.browser.close();}
+  process.stdout.write(JSON.stringify(results));
+})().catch(()=>{process.stdout.write(JSON.stringify({failure:stage}));process.exitCode=1});
+"""
+
+
+class BrowserFailure(RuntimeError):
+    def __init__(self, code):
+        super().__init__("Independent browser download verification failed at " + code)
+        self.code = code
+
+
+def source_only_checks(checks, edits):
+    """Identify direct source inspections in browser cases, including local helper calls."""
+    failures = []
+    for check in checks:
+        if check["test_case"] not in EXPORT_CASES.values():
+            continue
+        tree = ast.parse(edits[check["test_file"]])
+        methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        pending = [check["test_case"]]
+        visited = set()
+        reads_source = runs_process = False
+        while pending:
+            name = pending.pop()
+            if name in visited or name not in methods:
+                continue
+            visited.add(name)
+            for node in ast.walk(methods[name]):
+                if not isinstance(node, ast.Call):
+                    continue
+                target = node.func
+                if isinstance(target, ast.Name):
+                    pending.append(target.id)
+                elif isinstance(target, ast.Attribute):
+                    pending.append(target.attr)
+                    reads_source |= target.attr in {"read_text", "read_bytes"}
+                    runs_process |= target.attr in {"run", "check_output", "Popen", "launch"}
+        if reads_source and not runs_process:
+            failures.append(check["id"])
+    return failures
+
+
+def browser_guidance():
+    """Keep the model's context small. The host owns the actual browser driver."""
+    return {
+        "required": "Chromium independently checks a completed job, a held job and missing first "
+                    "planner ID. Expect job_id, revision, run_id, outcome, events in numeric ID order, "
+                    "approvals, evidence.candidate and separate positional before and after results. "
+                    "Keep Download patch and Hand back functional. Omit invalid planner history.",
+        "tests": "Exercise actual downloads and the production serializer. Use independent expected "
+                 "values, named subtests and the actual fixture Store. Source text checks are invalid."
+    }
+
+
+def export_preflight(grants, files, code):
+    """Check the assembled UI and pure serializer in the pinned offline developer image."""
+    policy.require(grants, "dev_test", "tool")
+    policy.require(grants, "dev_read", "tool")
+    policy.require(grants, "dev_write", "tool")
+    path = "saarang/ui/app.js"
+    if path not in grants["paths"]:
+        raise PermissionError("Missing export UI permission")
+    probe = EXPORT_BROWSER.split("const results = [];")[0] + "\n" + code + """
+const selected = jobs[0];
+const copy = JSON.stringify(snapshot);
+const doc = serializeJobExport(snapshot, selected.id);
+assert.equal(doc.job_id, selected.id);
+assert.equal(doc.revision, selected.revision);
+assert.equal(doc.run_id, events[0].run_id);
+assert.deepEqual(doc.events.map(e=>e.id), [1,3,5,6,7,8,9]);
+assert.equal(JSON.stringify(snapshot), copy);
+assert.throws(()=>serializeJobExport({...snapshot, events:[]}, selected.id));
+"""
+    runner = developer.WORKSPACE + """
+import subprocess
+for stage, args in [("javascript_syntax", ["--check", "saarang/ui/app.js"]),
+                    ("serializer", ["-e", data["probe"]])]:
+    result = subprocess.run(["node", *args], capture_output=True, timeout=10)
+    if result.returncode:
+        print(stage)
+        sys.exit(1)
+print("ok")
+"""
+    result = developer.sandbox(grants["images"]["developer"]["image"],
+                               {"files": {path: files[path]}, "probe": probe}, runner)
+    stage = result.stdout.strip()
+    if result.returncode == 0 and stage == "ok":
+        return None
+    if result.returncode == 1 and stage in ("javascript_syntax", "serializer"):
+        return stage
+    raise RuntimeError("Export preflight unavailable")
+
+
+def planner_stages(source):
+    """Derive stage names from the pinned history producer, including the two run-log stages."""
+    tree = ast.parse(source["planner/trace.py"])
+    exits = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "EXITS" for t in node.targets))
+    return sorted(set(ast.literal_eval(exits)) | {"control", "delivery"})
+
+
+def export_controls(handoff, stages):
+    """Add known regression examples to the agent fixtures for the matching public contracts."""
+    checks = {c["test_case"]: c["id"] for c in handoff["checks"]}
+    job = dict(id=41, revision=2, state="complete", attempt=1, ticket="story:fixture")
+    build = dict(id=7, job=41, revision=2, attempt=1, kind="building", stage="developer",
+                 status="running", run_id="a"*64, created=1700000007)
+    cases = []
+    if check := checks.get("test_export_revision_and_attempt_isolation"):
+        events = [build]
+        history = []
+        for phase, results in (("baseline", [("A", False), ("B", True)]),
+                               ("candidate", [("B", True), ("A", False)])):
+            for position, (label, verdict) in enumerate(results):
+                for passed in (None, verdict):
+                    status = "running" if passed is None else "passed" if passed else "failed"
+                    detail = dict(revision=2, attempt=1, build=7, phase=phase, case=label, passed=passed)
+                    events.append(dict(build, id=7 + len(events), kind="verification check",
+                                       stage="tester", status=status, detail=detail))
+                    history.append(dict(position=position, attempt=1, build=7, phase=phase, passed=passed))
+        evidence = {"before": {"checks": {"A": False, "B": True}}, "after": {"checks": {"B": True, "A": False}}}
+        expected = {"verification_history": history, "evidence": {"before": {"checks": [False, True]},
+                                                                   "after": {"checks": [True, False]}}}
+        swapped = [dict(row, position=1-row["position"]) if row["phase"] == "candidate" else row for row in history]
+        cases.append(AcceptanceCase(check_id=check, name="phase_local_verdicts", driver="serializer",
+                                    inputs={"jobs": [dict(job, evidence=evidence)], "events": events},
+                                    expected=expected, defect="Reuse the baseline positions after reversing case order.",
+                                    wrong_output=dict(expected, verification_history=swapped)))
+    if check := checks.get("test_export_planner_identity_subtests"):
+        if not stages:
+            raise ValueError("Missing planner history stages")
+        timeline = [dict(stage=stage, status="passed", attempt=1,
+                         timestamp=f"2026-01-01 00:00:00.{index * 1000:06d}+00")
+                    for index, stage in enumerate(stages)]
+        entries = [dict(row, request_id=job["ticket"], revision=2, run_id="b"*64) for row in reversed(timeline)]
+        planner = {"run_id": "b"*64, "timeline": timeline}
+        cases.append(AcceptanceCase(check_id=check, name="all_planner_stages", driver="serializer",
+                                    inputs={"jobs": [job], "events": [build], "planner_timelines": {"41": entries}},
+                                    expected={"planner": planner}, defect="Drop a valid stage from an outdated list.",
+                                    wrong_output={"planner": dict(planner, timeline=timeline[:-1])}))
+    return cases
+
+
+def export_regression_probe(grants, source, code):
+    """Independent, deterministic checks for phase ordering and complete planner history."""
+    policy.require(grants, "dev_test", "tool")
+    policy.require(grants, "dev_read", "tool")
+    stages = planner_stages(source)
+    probe = EXPORT_BROWSER.split("const results = [];")[0] + "\n" + code + """
+const selected = jobs[0], build = events.find(event => event.kind === "building");
+const input = {jobs:[selected], events:[build]};
+selected.evidence.before.checks = {A:false,B:true};
+selected.evidence.after.checks = {B:true,A:false};
+for (const [phase, verdicts] of [["baseline", selected.evidence.before.checks],
+                                 ["candidate", selected.evidence.after.checks]]) {
+  for (const [label, verdict] of Object.entries(verdicts)) {
+    for (const passed of [null, verdict]) {
+      input.events.push({...build,id:build.id+input.events.length,kind:"verification check",
+        stage:"tester",status:passed === null ? "running" : passed ? "passed" : "failed",
+        detail:{revision:build.revision,attempt:build.attempt,build:build.id,phase,case:label,passed}});
+    }
+  }
+}
+const stages = JSON.parse(fs.readFileSync(0,"utf8"));
+const entries = stages.map((stage,index)=>({stage,request_id:selected.ticket,revision:selected.revision,
+  run_id:build.run_id,status:"passed",attempt:1,timestamp:"2026-01-01 00:00:00."+String(index*10000).padStart(6,"0")+"+00"}));
+input.planner_timelines = {[selected.id]: [...entries].reverse()};
+const before = JSON.stringify(input);
+const doc = serializeJobExport(input,selected.id);
+assert.equal(JSON.stringify(input),before);
+const rows = doc.verification_history.filter(row=>row.phase==="candidate");
+const positions = rows.map(row=>row.position);
+const verdicts = rows.filter(row=>row.passed!==null).map(row=>doc.evidence.after.checks[row.position]);
+const history = doc.planner?.timeline || [];
+const a04 = JSON.stringify(positions)==="[0,0,1,1]" && JSON.stringify(verdicts)==="[true,false]";
+const a07 = history.length===entries.length && history.every((row,i)=>row.stage===entries[i].stage &&
+  row.status===entries[i].status && row.timestamp===entries[i].timestamp);
+console.log(JSON.stringify({A04:a04,A07:a07,positions,verdicts,planner_entries:history.length}));
+"""
+    runner = developer.WORKSPACE + """
+import subprocess
+subprocess.run(["node","-e",data["probe"]],input=json.dumps(data["stages"]),text=True,check=True,timeout=10)
+"""
+    result = developer.sandbox(grants["images"]["developer"]["image"],
+                               {"files": {}, "probe": probe, "stages": stages}, runner)
+    if result.returncode or len(result.stdout) > 1024:
+        raise ValueError("Export regression probe failed to execute")
+    report = json.loads(result.stdout)
+    report["passed"] = report["A04"] is True and report["A07"] is True
+    report["expected_entries"] = len(stages)
+    return report
+
+
+def export_rejection_probe(grants, files):
+    """Click on real Job cards for malformed identity and cross-build negative controls."""
+    profile = policy.require(grants, "qa_test", "tool")
+    paths = ("saarang/ui/app.js", "saarang/ui/index.html")
+    if profile.get("browser") != "job_export" or not set(paths) <= set(grants["paths"]):
+        raise PermissionError("Require approved browser assets")
+    job = dict(id=41, revision=2, task="Control", state="held", attempt=1, ticket="story:fixture",
+               executor="repository", story=True, approval="synthetic")
+    base = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
+                sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
+    missing = {**job}
+    del missing["id"]
+    event = dict(job=41, revision=2, attempt=1, run_id="a"*64, created=1700000001)
+    build = dict(event, id=2, kind="building", stage="developer", status="running")
+    verdict = dict(event, id=3, kind="verification check", stage="tester", status="passed",
+                   detail=dict(revision=2, attempt=1, build=2, passed=True, phase="candidate", case="test"))
+    cases = [dict(base, jobs=[missing], events=[dict(event, id=1, kind="filed", stage="intake", status="accepted")]),
+             dict(base, events=[build, dict(verdict, detail={**verdict["detail"], "build": 99})]),
+             dict(base, events=[dict(build, job=77), verdict])]
+    data = {"files": {key: files[key] for key in paths}, "inputs": cases, "browser": export_runner()}
+    result = developer.sandbox(grants["images"]["developer"]["image"], data, developer.WORKSPACE + """
+import subprocess
+result = subprocess.run(["node", "--v8-pool-size=1", "-e", data["browser"]], input=json.dumps(data["inputs"]),
+                        capture_output=True, text=True, timeout=25)
+if result.returncode:
+    print(result.stderr.rsplit("\\n", 1)[-1][:100])
+    sys.exit(1)
+print(result.stdout[:4096])
+""")
+    if result.returncode:
+        match = re.fullmatch(r"(browser_launch|page_load|job_navigation|download|side_effects):([0-2]):"
+                             r"(selection_lost|timeout|renderer_startup|navigation_startup|assertion|other)",
+                             result.stdout.strip())
+        if match:
+            return {"stage": match[1], "case": int(match[2]), "kind": match[3]}
+        return {"stage": "rejection_probe"}
+    rows = json.loads(result.stdout)
+    if not isinstance(rows, list) or len(rows) != len(cases):
+        raise ValueError("Missing browser rejection results")
+    for index, row in enumerate(rows):
+        if (row.get("downloads") != 0 or len(row.get("alerts", [])) != 1 or
+                not row["alerts"][0].strip() or "synthetic" in row["alerts"][0].lower()):
+            return {"stage": "rejection", "case": index}
+    return None
+
+
+def export_runner():
+    browser, _ = EXPORT_BROWSER.rsplit("(async()=>{", 1)
+    runner = "const collectBytes=true;\n" + browser + """
+let caseIndex=0;
+(async()=>{
+  const inputs=JSON.parse(fs.readFileSync(0,"utf8"));
+  const session={browser:await launch()};
+  try {
+    if (inputs === null) {
+      await check(session,jobs[0],false);
+      await check(session,jobs[1],false);
+      await check(session,jobs[0],true);
+    } else if (!Array.isArray(inputs)) {
+      results.push(await check(session,inputs.jobs[0],false,inputs,false,true));
+    } else {
+      await rejectBatch(session,inputs);
+    }
+  } finally {await session.browser.close();}
+  process.stdout.write(JSON.stringify(results));
+})().catch(error=>{
+  const message=String(error.message);
+  const kind=error.name==="TimeoutError" ? "timeout" :
+    error.name==="AssertionError" ? "assertion" :
+    message.includes("ERR_ABORTED") ? "aborted" :
+    message.includes("ERR_FAILED") ? "request_failed" :
+    message.includes("ERR_INSUFFICIENT_RESOURCES") ? "resources" :
+    message.includes("closed") ? "closed" :
+    message.includes("crashed") ? "crashed" :
+    error.name==="TypeError" ? "type_error" :
+    error.message==="renderer_startup" ? "renderer_startup" :
+    error.message==="navigation_startup" ? "navigation_startup" :
+    error.message==="selection_lost" ? "selection_lost" : "other";
+  process.stderr.write(stage+":"+caseIndex+":"+kind);
+  process.exitCode=1;
+});
+"""
+    return runner
+
+
+def export_support():
+    """Standalone local test drivers for the assigned Python file. No product logic."""
+    runner = export_runner()
+    return '''
+import functools
+import shutil
+
+def _export_ready():
+    if not shutil.which("node"):
+        return False
+    probe = """
+try { require.resolve("playwright"); }
+catch (error) {
+  if (error.code === "MODULE_NOT_FOUND") process.exit(2);
+  throw error;
+}
+require("playwright").chromium.launch({timeout: 5000}).then(browser => browser.close()).catch(error => {
+  if (error.message.includes("Executable doesn't exist at")) process.exit(2);
+  throw error;
+});
+"""
+    result = subprocess.run(["node", "-e", probe], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, timeout=10)
+    if result.returncode == 2:
+        return False
+    result.check_returncode()
+    return True
+
+def _export_node(script, data):
+    result = subprocess.run(["node", "--v8-pool-size=1", "-e", script], input=json.dumps(data), capture_output=True,
+                            text=True, cwd=Path(__file__).resolve().parents[1], timeout=25)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, "node", stderr=result.stderr[-4096:])
+    return json.loads(result.stdout)
+
+@functools.lru_cache(maxsize=1)
+def _export_downloads():
+    return [json.loads(record["raw"]) for record in _export_node(_EXPORT_BROWSER, None)]
+
+def _export_rejections(snapshots):
+    return _export_node(_EXPORT_BROWSER, snapshots)
+
+def _export_control(snapshot):
+    return _export_node(_EXPORT_BROWSER, snapshot)[0]
+
+def _export_serialize(snapshot, job):
+    text = (Path(__file__).resolve().parents[1] / "saarang/ui/app.js").read_text()
+    block = text.split("// BEGIN JOB EXPORT\\n")[1].split("// END JOB EXPORT")[0]
+    return _export_node(block + _EXPORT_SERIALIZER, [snapshot, job])
+
+_EXPORT_SERIALIZER = r"""
+const [snapshot,job] = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+process.stdout.write(JSON.stringify(serializeJobExport(snapshot, job.id)));
+"""
+_EXPORT_BROWSER = ''' + repr(runner) + "\n"
+
+
+def browser_evidence(grants, files, checks, *, inspect_fields=False):
+    """The browser owns the download event. Candidate files cannot supply QA receipts."""
+    profile = policy.require(grants, "qa_test", "tool")
+    assigned = {c["id"]: c["test_case"] for c in checks}
+    required = bool(set(assigned.values()) & set(EXPORT_CASES.values()))
+    if not required and not profile.get("browser"):
+        return None
+    if profile.get("browser") != "job_export" or any(assigned.get(k) != v for k, v in EXPORT_CASES.items()):
+        raise PermissionError("Require the approved browser profile and its three named checks")
+    paths = ("saarang/ui/app.js", "saarang/ui/index.html")
+    if not set(paths) <= set(grants["paths"]) or not set(paths) <= files.keys():
+        raise PermissionError("Missing approved browser assets")
+    assets = {k: files[k] for k in paths}
+    runner = developer.WORKSPACE + """
+import subprocess
+result = subprocess.run(["node", "--v8-pool-size=1", "-e", data["browser"]], capture_output=True, timeout=45)
+if len(result.stdout) > 4096:
+    sys.exit(1)
+sys.stdout.buffer.write(result.stdout)
+sys.exit(result.returncode)
+"""
+    image = grants["images"]["developer"]["image"]
+    try:
+        script = "const inspectFields=true;\n" + EXPORT_BROWSER if inspect_fields else EXPORT_BROWSER
+        result = developer.sandbox(image, {"files": assets, "browser": script}, runner)
+        if len(result.stdout) > 4096:
+            raise ValueError("Browser verification failed")
+        records = json.loads(result.stdout)
+        if result.returncode is None:
+            raise ValueError("Browser verification did not finish")
+        if result.returncode:
+            allowed = {"browser_launch", "page_load", "job_navigation", "missing_planner_navigation", "download", "side_effects",
+                       "parse", "privacy", "identity", "timeline", "planner_identity", "held_isolation",
+                       "completed_evidence", "patch_control", "page_errors"}
+            code = records.get("failure") if isinstance(records, dict) else None
+            if isinstance(code, str) and code in allowed:
+                raise BrowserFailure(code)
+            raise ValueError("Browser verification failed")
+        if not isinstance(records, list) or len(records) != 3:
+            raise ValueError("Missing download records")
+        fields = None
+        if inspect_fields:
+            fields = records[0].pop("fields", None) if isinstance(records[0], dict) else None
+            if (not isinstance(fields, dict) or set(fields) != {"planned_commit", "input_base", "output_base",
+                                                                 "output_candidate"}
+                    or not all(type(value) is bool for value in fields.values())):
+                raise ValueError("Invalid field observations")
+        for item, expected in zip(records, [(41, 2, "complete", 7), (77, 3, "held", 2), (41, 2, "complete", 7)]):
+            if (not isinstance(item, dict) or set(item) != {"id", "revision", "run_id", "outcome", "events", "digest", "bytes"}
+                    or (item["id"], item["revision"], item["outcome"], item["events"]) != expected
+                    or not all(type(item[k]) is int for k in ("id", "revision", "events", "bytes"))
+                    or not 1 <= item["bytes"] <= 262144
+                    or not all(re.fullmatch("[a-f0-9]{64}", item[k]) for k in ("run_id", "digest"))):
+                raise ValueError("Invalid download record")
+        first = hashlib.sha256(b"story:PRIVATE_SYNTHETIC_FIRST2").hexdigest()
+        second = hashlib.sha256(b"story:PRIVATE_SYNTHETIC_SECOND3").hexdigest()
+        if ([item["run_id"] for item in records] != [first, second, first]
+                or records[0]["digest"] == records[1]["digest"]):
+            raise ValueError("Download identity mismatch")
+    except (ValueError, TypeError, OSError, TimeoutError, subprocess.TimeoutExpired):
+        raise ValueError("Independent browser download verification failed") from None
+    receipt = {"profile": "job_export", "candidate": policy.digest(files), "checks": list(EXPORT_CASES),
+               "assets": policy.digest(assets), "downloads": records,
+               "harness": hashlib.sha256(script.encode()).hexdigest()}
+    if inspect_fields:
+        receipt["fields"] = fields
+    return receipt
+
+
+def matches_fields(actual, expected):
+    """Check selected object fields, ordered collection length and exact scalar types."""
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and matches_fields(actual[key], value) for key, value in expected.items())
+    if isinstance(expected, list):
+        return isinstance(actual, list) and len(actual) == len(expected) and all(
+            matches_fields(a, b) for a, b in zip(actual, expected))
+    return type(actual) is type(expected) and actual == expected
+
+
+STORE_INPUT = """
+from saarang import fixture
+from saarang.store import Store
+store = Store(pathlib.Path("fixture.sqlite"))
+job_id = store.file(fixture.TASK, ticket="ABC-1")
+if data["inputs"]["store_fixture"] == "review":
+    generation = store.power("on")
+    fixture.advance(store, generation)
+    store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"])
+    fixture.advance(store, generation)
+data["inputs"] = store.snapshot()
+"""
+
+
+def observe_acceptance(grants, handoff, files, case):
+    """Supply only the fixture inputs to a fresh sandbox. Compare outputs on the host."""
+    paths = set(handoff["read_paths"]) - {c["test_file"] for c in handoff["checks"]}
+    if not paths <= files.keys() or not paths <= set(grants["paths"]):
+        raise PermissionError("Acceptance inputs exceed approved paths")
+    assets = {key: files[key] for key in paths}
+    data = {"files": assets, "inputs": case.inputs}
+    if case.driver == "python":
+        runner = developer.WORKSPACE + """
+import importlib
+spec = data["inputs"]
+function = getattr(importlib.import_module(spec["module"]), spec["function"])
+value = function(*spec["args"], **spec["kwargs"])
+print(json.dumps(value, allow_nan=False))
+"""
+    else:
+        if case.driver == "serializer":
+            code = assets["saarang/ui/app.js"].split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0]
+            data["driver"] = code + """
+const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const original = JSON.stringify(input);
+let value, threw = false;
+try { value = serializeJobExport(input, input.jobs[0].id); }
+catch (error) { threw = true; value = {error:true}; }
+if (JSON.stringify(input) !== original || (!threw && value?.error === true)) process.exit(1);
+process.stdout.write(JSON.stringify([value]));
+"""
+        else:
+            data["driver"] = export_runner()
+            if case.driver == "reject":
+                data["inputs"] = [case.inputs]
+        setup = STORE_INPUT if case.driver == "serializer" and "store_fixture" in case.inputs else ""
+        runner = developer.WORKSPACE + setup + """
+import subprocess
+result = subprocess.run(["node", "--v8-pool-size=1", "-e", data["driver"]], input=json.dumps(data["inputs"]),
+                        capture_output=True, text=True, timeout=30)
+if result.returncode:
+    print(result.stderr[-100:])
+    sys.exit(1)
+rows = json.loads(result.stdout)
+if len(rows) != 1:
+    raise ValueError("Require one browser or serializer observation")
+print(json.dumps(rows[0]))
+"""
+    result = developer.sandbox(grants["images"]["developer"]["image"], data, runner)
+    if result.returncode and case.driver in ("download", "reject"):
+        failure = re.fullmatch(r"(browser_launch|page_load|job_navigation|control_navigation|download|"
+                               r"side_effects|parse):\d+:(timeout|type_error|assertion|selection_lost|"
+                               r"renderer_startup|navigation_startup|other)", result.stdout.strip())
+        if failure:
+            raise BrowserFailure("_".join(failure.groups()))
+    if result.returncode != 0 or len(result.stdout) > 262144:
+        raise ValueError("Acceptance fixture did not complete")
+    observed = json.loads(result.stdout)
+    if case.driver == "reject":
+        alerts = observed["alerts"]
+        if not isinstance(alerts, list) or any(not isinstance(alert, str) or not alert.strip() for alert in alerts):
+            raise ValueError("Missing rejection alert")
+        return {"alerts": len(alerts), "downloads": observed["downloads"]}
+    return observed
+
+
+def observation(value):
+    """Bound trace values. Only numeric, boolean and null results are safe to echo verbatim."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return {"value": value}
+    return {"type": type(value).__name__, "length": len(value), "digest": policy.digest(value)}
+
+
+def difference(expected, actual, path=()):
+    """Report one concrete discrepancy, using only field names from the reviewed expectation."""
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in sorted(expected):
+            if key not in actual:
+                return {"path": [*path, key], "expected": observation(expected[key]), "observed": {"missing": True}}
+            if not matches_fields(actual[key], expected[key]):
+                return difference(expected[key], actual[key], (*path, key))
+    if isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
+        for index, (want, got) in enumerate(zip(expected, actual)):
+            if not matches_fields(got, want):
+                return difference(want, got, (*path, index))
+    return {"path": list(path), "expected": observation(expected), "observed": observation(actual)}
+
+
+def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, status):
+    """Validate the specific execution, including every reviewed fixture, across restarts."""
+    row = db.execute("""
+        SELECT s.details, e.payload, e.digest FROM planner_steps s JOIN agent_events e
+          ON e.step_id=s.id AND e.run_id=s.run_id AND e.task_id=s.task_id
+        WHERE s.run_id=%s AND s.task_id=%s AND s.id=%s AND s.step='test_acceptance'
+          AND s.status=%s AND e.phase='finished' AND e.agent='tester'
+    """, (run_id, handoff["task"], step_id, status)).fetchone()
+    if not row or not suite:
+        raise PermissionError("Missing independent acceptance evidence")
+    details = row["details"]
+    results = details.get("results", [])
+    digest = policy.digest([step_id, gate, candidate, suite["digest"], results])
+    if (details.get("gate") != gate or details.get("candidate") != candidate
+            or details.get("suite_digest") != suite["digest"] or details.get("results_digest") != digest
+            or row["payload"].get("results_digest") != digest or policy.digest(row["payload"]) != row["digest"]
+            or row["payload"]["status"] != status or len(results) != len(suite["cases"])):
+        raise PermissionError("Changed independent acceptance evidence")
+    if (details.get("case_ids") != [case["name"] for case in suite["cases"]]
+            or details.get("design_step") != suite["design_step"]
+            or (status == "passed" and details.get("acceptance_ids") != [c["id"] for c in handoff["checks"]])):
+        raise PermissionError("Incomplete independent acceptance coverage")
+    for result, case in zip(results, suite["cases"]):
+        if (result.get("case") != case["name"] or result.get("check_id") != case["check_id"]
+                or result.get("fixture_digest") != policy.digest(case) or "observed" not in result
+                or result.get("expected") != observation(case["expected"])
+                or (result.get("passed") is not True and status == "passed")):
+            raise PermissionError("Missing or mismatched independent fixture result")
+    return results
+
+
+def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
+    """Replay the same independently reviewed fixtures at the task and integrated QA gates."""
+    policy.require(grants, "qa_read", "tool")
+    profile = policy.require(grants, "qa_test", "tool")
+    suite = acceptance_snapshot(db, run_id, handoff, profile.get("browser"))
+    if not suite:
+        raise PermissionError("Missing reviewed independent tests")
+    trace = Trace(db, run_id)
+    trace.memory = Memory(db, run_id, "tester", task_id=handoff["task"])
+    with trace.step("test_acceptance", task_id=handoff["task"], gate=stage, candidate=candidate,
+                    suite_digest=suite["digest"], case_ids=[c["name"] for c in suite["cases"]]) as step:
+        results = []
+        for raw in suite["cases"]:
+            case = AcceptanceCase.model_validate(raw)
+            result = {"check_id": case.check_id, "case": case.name, "driver": case.driver,
+                      "fixture_digest": policy.digest(raw),
+                      "expected": observation(case.expected)}
+            try:
+                actual = observe_acceptance(grants, handoff, files, case)
+                result.update(observed=observation(actual), passed=accepts(case, actual))
+                if not result["passed"]:
+                    result.update(issue="incorrect_result", difference=difference(case.expected, actual))
+            except BrowserFailure as error:
+                result.update(passed=False, issue=error.code, observed={"error": error.code})
+            except (ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+                result.update(passed=False, issue="execution_failed", observed={"error": "execution_failed"})
+            results.append(result)
+        digest = policy.digest([step.step_id, stage, candidate, suite["digest"], results])
+        step.details.update(results=results, results_digest=digest, design_step=suite["design_step"])
+        failures = [item for item in results if not item["passed"]]
+        if failures:
+            step.details["failed_check_ids"] = sorted({f["check_id"] for f in failures})
+            step.finish("failed", "independent_acceptance_failed")
+        else:
+            covered = {item["check_id"] for item in results}
+            if covered != {check["id"] for check in handoff["checks"]}:
+                raise PermissionError("Incomplete independent acceptance coverage")
+            step.details["acceptance_ids"] = [c["id"] for c in handoff["checks"] if c["id"] in covered]
+        return {"suite_digest": suite["digest"], "candidate": candidate, "gate": stage, "step_id": step.step_id,
+                "results_digest": digest, "results": results,
+                "case_ids": step.details["case_ids"], "passed": not failures, "failures": failures}
+
+
 def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets, final):
     """Use the immutable candidate and independently authorized test profile."""
     policy.require(grants, "qa_read", "tool")
@@ -84,6 +1368,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     settings = policy.require(grants, "model", "tool")
     trace = Trace(db, run_id)
     tasks = [task["task"] for task in handoffs]
+    memories = {task: Memory(db, run_id, "tester", task_id=task) for task in tasks}
     candidate = policy.digest(files)
     checks = [check for task in handoffs for check in task["checks"]]
     test = profile["test_file"]
@@ -93,6 +1378,8 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         raise PermissionError("Tester image changed")
     gate = {"task": "integration", "developer": "tester", "base_commit": handoffs[0]["base_commit"],
             "checks": checks, "unit_tests": units}
+    if len(handoffs) == 1 and handoffs[0].get("issue_retries"):
+        gate["issue_retries"] = handoffs[0]["issue_retries"]
 
     def security(state):
         with trace.step("security_scan", candidate=candidate, tasks=tasks) as step:
@@ -107,27 +1394,66 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         with trace.step("test_wave", candidate=candidate, tasks=tasks, skills=versions) as step:
             receipt = developer.run_suite(grants, gate, files, {}, test, ("qa_read", "qa_test"))
             receipt["candidate"] = candidate
-            step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"])
-            if not receipt["passed"]:
+            if "browser_replay" in receipt:
+                step.details["browser_replay"] = receipt["browser_replay"]
+            step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"],
+                                test_timings=receipt["test_timings"])
+            if receipt["passed"] is not True:
+                step.details["diagnostic"] = receipt["diagnostic"]
+                step.details["failed_check_ids"] = [
+                    checks[item["index"]]["id"] for item in receipt["diagnostic"]["failures"]
+                    if item.get("index") is not None and item["index"] < len(checks)]
                 raise ValueError("Independent regression or acceptance checks failed")
+            independent = [run_acceptance(db, run_id, grants, task, files, candidate, "qa")
+                           for task in handoffs]
+            if not all(item["passed"] for item in independent):
+                raise ValueError("Independent acceptance failed in QA")
+            receipt["independent_acceptance"] = independent
             return {"receipt": {**state["receipt"], **receipt}}
+
+    def browser(state):
+        with trace.step("test_browser", candidate=candidate, tasks=tasks) as step:
+            try:
+                evidence = browser_evidence(grants, files, checks)
+            except BrowserFailure as error:
+                step.details.update(failure=error.code)
+                raise
+            if not evidence:
+                raise ValueError("Missing independent browser evidence")
+            step.details.update(evidence)
+            return {"receipt": {**state["receipt"], "browser": evidence}}
 
     def design(state):
         retry = state.get("retry", False)
-        model = tools.Model({"name": settings.get("name", "gpt-reserve" if retry else "gpt-6-luna")})
+        model = tools.Model({"name": settings.get("name", tools.DEFAULT_MODEL)})
         with trace.step("test_design", candidate=candidate, model=model.name, skills=versions) as step:
+            step.reader = memories[tasks[0]]
             contracts = [{key: task[key] for key in ("task", "action", "requirements", "checks", "read_paths")}
                          for task in handoffs]
+            feeds = [memories[task["task"]].task_feed(task) for task in handoffs]
+            step.details["episode_ids"] = {feed["task_id"]: [item["id"] for item in feed["episodes"]]
+                                           for feed in feeds}
             interfaces = {path: [node.name + "(" + ast.unparse(node.args) + ")"
                                  for node in ast.parse(files[path]).body if isinstance(node, ast.FunctionDef)]
                           for path in {p for task in handoffs for p in task["write_paths"]}
                           if path.endswith(".py") and path not in {c["test_file"] for c in checks}}
+            if "browser" in state["receipt"]:
+                interfaces["saarang_browser.py"] = [
+                    "Use 'from saarang_browser import downloads' in independent unittest methods. "
+                    "This public test fixture contains actual parsed Chromium download summaries from "
+                    "the completed job (41, revision 2, 7 events), held job (77, revision 3, 2 events), "
+                    "then job 41 with a missing first planner ID. Each dict has id: int, revision: int, "
+                    "run_id: str, outcome: str, events: int, digest: str, bytes: int. Events and bytes "
+                    "are integer counts. Compare events directly to the expected integer, for example "
+                    "self.assertEqual(downloads[0]['events'], 7). Do not call len() on either count. "
+                    "Test the observations directly. No product Python export API is assumed."
+                ]
             try:
                 result = model.structured(Scenarios, skill + " Map each task ID to an array of bare method names "
                                           "in cases, for example T1 maps to [test_price]. Define each named "
                                           "method inside a unittest.TestCase class and call self.assertEqual "
                                           "directly inside each method. Return the complete module in source.",
-                                          {"contracts": contracts, "interfaces": interfaces,
+                                          {"contracts": contracts, "task_feeds": feeds, "interfaces": interfaces,
                                            "feedback": state.get("issue"),
                                            "metrics": [metric.model_dump() for metric in targets]},
                                           effort="medium" if retry else "low")
@@ -148,10 +1474,17 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         suite = {**gate, "checks": [{"test_file": path, "test_case": name}
                                      for assigned in cases.values() for name in assigned],
                  "unit_tests": [], "task_checks_only": True}
+        modules = {path: state["scenarios"]["source"]}
+        if "browser" in state["receipt"]:
+            if "saarang_browser.py" in files:
+                raise PermissionError("Browser fixture filename collides with the repository")
+            modules["saarang_browser.py"] = "downloads = " + repr(state["receipt"]["browser"]["downloads"])
         with trace.step("test_scenarios", candidate=candidate, cases=cases) as step:
-            result = developer.run_suite(grants, suite, files, {path: state["scenarios"]["source"]},
+            result = developer.run_suite(grants, suite, files, modules,
                                          test, ("qa_read", "qa_test"))
-            if not result["passed"]:
+            if result["passed"] is not True:
+                step.details["diagnostic"] = result["diagnostic"]
+                step.finish("failed", "independent_scenario_failure")
                 raise ValueError("Independent scenarios failed")
             step.details["output_digest"] = result["output_digest"]
             return {"receipt": {**state["receipt"], "independent_cases": cases,
@@ -161,7 +1494,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         with trace.step("measure", candidate=candidate) as step:
             values = developer.measure(grants, files, targets, capability="qa_test")
             step.details["metrics"] = values
-            if not all(item["passed"] for item in values):
+            if len(values) != len(targets) or not all(item["passed"] is True for item in values):
                 raise ValueError("Approved metric threshold failed")
             return {"receipt": {**state["receipt"], "metrics": values}}
 
@@ -174,7 +1507,12 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     if final:
         graph.add_node("design", design)
         graph.add_node("scenarios", scenarios)
-        graph.add_edge("regression", "design")
+        if profile.get("browser") or set(EXPORT_CASES.values()) & {c["test_case"] for c in checks}:
+            graph.add_node("browser", browser)
+            graph.add_edge("regression", "browser")
+            graph.add_edge("browser", "design")
+        else:
+            graph.add_edge("regression", "design")
         graph.add_conditional_edges("design", lambda s: "design" if s["retry"] else "scenarios",
                                     ["design", "scenarios"])
         if targets:
@@ -186,9 +1524,14 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     else:
         graph.add_edge("regression", END)
     # The outer graph counts waves. This graph needs up to six steps, including a design retry.
-    result = graph.compile().invoke({}, {"recursion_limit": 7})["receipt"]
-    for task in tasks:
-        memory = Memory(db, run_id, "tester", task_id=task)
-        memory.record("qa:" + candidate, "test_wave", "passed" if result["passed"] else "blocked",
-                      evidence_ref=candidate)
+    try:
+        result = graph.compile().invoke({}, {"recursion_limit": 8})["receipt"]
+    except Exception:
+        for memory in memories.values():
+            memory.record("qa:blocked:" + candidate, "test_wave", "blocked", evidence_ref=candidate)
+        raise
+    for memory in memories.values():
+        outcome = "passed" if result["passed"] else "blocked"
+        key = "qa:" + candidate if result["passed"] else "qa:blocked:" + candidate
+        memory.record(key, "test_wave", outcome, evidence_ref=candidate)
     return result

@@ -62,7 +62,7 @@ class Draft(Record):
 
 
 class Review(Record):
-    status: Literal["pass", "clarify", "block"]
+    status: Literal["pass", "clarify", "block", "repair"]
     findings: list[Text]
 
 
@@ -194,14 +194,15 @@ def decision(criteria, assessments, node_ids):
     return "neither_satisfies_requirements"
 
 
-def validate(draft, inputs, nodes, paths):
+def validate(draft, inputs, nodes, paths, *, decision_sources=()):
     if draft.questions:
         raise ValueError("Resolve open questions before handoff")
     requirements = {item.id for item in draft.requirements}
     tasks = {task.id: task.depends_on for task in draft.tasks}
     checks = {item.id: item for item in draft.acceptance}
     if isinstance(draft, NativeDraft):
-        if any(item.source not in inputs and item.source not in nodes for item in draft.decisions):
+        if any(item.source not in inputs and item.source not in nodes and item.source not in decision_sources
+               for item in draft.decisions):
             raise ValueError("Unknown decision source")
         if any(item.actor not in draft.actors or set(item.checks) - checks.keys()
                for item in draft.scenarios):

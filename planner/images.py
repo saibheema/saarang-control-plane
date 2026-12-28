@@ -1,5 +1,7 @@
 """Versioned image bindings. Organization and repository images have disjoint roles."""
+import hashlib
 import os
+import subprocess
 import re
 from pathlib import Path
 
@@ -77,3 +79,66 @@ def git_reader(binding, repository):
         return project.read_json(result.stdout)
 
     return read
+
+
+def read_snapshot(repository, paths, options, git_image, active):
+    """Read a pinned GitHub snapshot or the explicitly authorized local checkout."""
+    from saarang import project
+
+    if options.get("local"):
+        if git_image:
+            raise PermissionError("Local reads cannot override an organization intake image")
+        return local_snapshot(repository, paths, options["commit"], options.get("max_bytes", 128000), active)
+    reader = git_reader(git_image, repository) if git_image else None
+    _, commit, files = project.context(repository, paths, active, max_bytes=options.get("max_bytes", 128000),
+                                       reader=reader, commit_sha=options.get("commit"))
+    return commit, files
+
+
+def local_snapshot(repository, paths, commit, limit, active):
+    """Read only regular blobs from this checkout's pinned HEAD, with no network fallback."""
+    from saarang import project, runtime
+
+    root = Path(__file__).resolve().parents[1]
+    git = runtime.executable("git")
+    if not git or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise PermissionError("Require a local Git checkout and pinned commit")
+
+    def read(*args):
+        project.require_active(active)
+        command = [git, "--no-lazy-fetch", "--no-replace-objects", "--literal-pathspecs", *args]
+        result = subprocess.run(command, cwd=root, env=runtime.environment(), stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=15)
+        if result.returncode:
+            raise PermissionError("Unable to verify pinned local repository")
+        return result.stdout
+
+    origin = read("config", "--local", "--get", "remote.origin.url").decode().strip()
+    if origin not in (f"https://github.com/{repository}.git", f"https://github.com/{repository}",
+                      f"git@github.com:{repository}.git"):
+        raise PermissionError("Local repository does not match the approved mapping")
+    if Path(read("rev-parse", "--show-toplevel").decode().strip()).resolve() != root:
+        raise PermissionError("Require the planner's own checkout root")
+    if read("rev-parse", "--verify", "HEAD").decode().strip() != commit:
+        raise PermissionError("Local HEAD changed. Replan before execution.")
+    if not paths or any(not re.fullmatch(r"[a-zA-Z0-9_./-]+", path)
+                        or set(path.split("/")) & {"", ".", "..", ".git"} for path in paths):
+        raise PermissionError("Require approved repository paths")
+    files = {}
+    for entry in read("ls-tree", "-z", "-l", "--full-tree", commit, "--", *paths).split(b"\0"):
+        if not entry:
+            continue
+        header, name = entry.split(b"\t", 1)
+        mode, kind, blob, size = header.split()
+        path = name.decode()
+        if (path not in paths or mode != b"100644" or kind != b"blob" or not size.isdigit()
+                or int(size) > limit or not re.fullmatch(rb"[0-9a-f]{40}", blob)):
+            raise PermissionError("Require approved, bounded regular files")
+        data = read("cat-file", "blob", blob.decode())
+        if (len(data) != int(size) or b"\0" in data
+                or hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest().encode() != blob):
+            raise PermissionError("Invalid pinned local blob")
+        files[path] = data.decode()
+    if set(files) != set(paths) or read("rev-parse", "--verify", "HEAD").decode().strip() != commit:
+        raise PermissionError("Incomplete or changed local snapshot")
+    return commit, files

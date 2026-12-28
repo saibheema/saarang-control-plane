@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS planner_runs (
     CHECK ((spec IS NULL) = (spec_hash IS NULL))
 );
 
+ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false;
+
 -- A stretch proposal can accompany a normal plan for the same intake revision.
 ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'plan'
     CHECK (mode IN ('plan','be-delusional'));
@@ -115,6 +117,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS planner_runs_policy_key
     ON planner_runs(scope,request_id,revision,mode,policy_hash);
 DROP INDEX IF EXISTS planner_runs_mode_key;
 ALTER TABLE planner_runs DROP CONSTRAINT IF EXISTS planner_runs_scope_request_id_revision_key;
+
+-- A continuity decision records an explicit owner authorization for one new hash.
+-- It is never an approval credential and cannot be spent a second time.
+CREATE TABLE IF NOT EXISTS approval_continuity (
+    source_run text PRIMARY KEY,
+    target_run text UNIQUE NOT NULL REFERENCES planner_runs(id),
+    owner text NOT NULL,
+    decision jsonb NOT NULL,
+    digest text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (source_run<>target_run)
+);
 
 CREATE TABLE IF NOT EXISTS planner_events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -141,6 +155,21 @@ CREATE TABLE IF NOT EXISTS planner_steps (
     CHECK ((status = 'running') = (finished_at IS NULL))
 );
 CREATE INDEX IF NOT EXISTS planner_steps_run_order ON planner_steps(run_id,id);
+
+-- A step's progress and its validated model reply share a single durable event stream.
+CREATE TABLE IF NOT EXISTS agent_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id text NOT NULL REFERENCES planner_runs(id),
+    step_id bigint NOT NULL REFERENCES planner_steps(id),
+    phase text NOT NULL CHECK (phase IN ('started','finished')),
+    agent text NOT NULL,
+    task_id text,
+    payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+    digest text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (step_id, phase)
+);
+CREATE INDEX IF NOT EXISTS agent_events_run_order ON agent_events(run_id,id);
 
 -- The run supplies repository, request and revision. Keep the episode small and
 -- reference the original step instead of copying its details or model inputs.
@@ -170,6 +199,23 @@ CREATE TABLE IF NOT EXISTS build_waves (
     receipts jsonb NOT NULL CHECK (jsonb_typeof(receipts) = 'array'),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (run_id,wave)
+);
+
+-- A verified task survives a crash before its entire wave is integrated.
+CREATE TABLE IF NOT EXISTS build_checkpoints (
+    run_id text NOT NULL REFERENCES planner_runs(id),
+    task_id text NOT NULL,
+    payload jsonb NOT NULL,
+    digest text NOT NULL,
+    PRIMARY KEY (run_id,task_id)
+);
+
+CREATE TABLE IF NOT EXISTS hawkeye_verdicts (
+    run_id text PRIMARY KEY REFERENCES planner_runs(id),
+    external_run text NOT NULL UNIQUE,
+    receipt jsonb NOT NULL,
+    digest text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
 -- One delivery per approved run. External writes are preceded by a durable intent.

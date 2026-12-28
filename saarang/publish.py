@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode, quote
 
+from . import runtime
 from .project import read_json, suite_digest, unified_patch
 
 
@@ -29,12 +30,14 @@ def app_jwt():
     try:
         if os.environ.get("SAARANG_GITHUB_JWT_FILE"):
             token = Path(os.environ["SAARANG_GITHUB_JWT_FILE"]).read_text().strip()
+        elif sys.platform != "darwin":
+            raise OSError("Configure the credential file for this host")
         else:
             token = subprocess.check_output(
                 ["/usr/bin/security", "find-generic-password", "-s", "Saarang GitHub App", "-a", "jwt", "-w"],
                 text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
     except (OSError, subprocess.SubprocessError) as error:
-        raise PublicationError("Provide a short-lived GitHub App JWT in Keychain") from error
+        raise PublicationError("Provide a short-lived GitHub App JWT via SAARANG_GITHUB_JWT_FILE or Keychain") from error
     if not token or not token.isascii() or not token.isprintable():
         raise PublicationError("Invalid GitHub App JWT")
     return token
@@ -43,10 +46,11 @@ def app_jwt():
 def api(token, path, body=None):
     # A socket timeout cannot bound a slow stream. The parent owns the full deadline.
     reader, writer = os.pipe()
-    command = [sys.executable, "-I", str(Path(__file__).with_name("github_http.py")), str(reader)]
     try:
-        result = subprocess.run(command, input=json.dumps([token, path, body]).encode(), pass_fds=(reader,),
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True)
+        with runtime.inherit(reader) as (descriptor, options):
+            command = [sys.executable, "-I", str(Path(__file__).with_name("github_http.py")), descriptor]
+            result = subprocess.run(command, input=json.dumps([token, path, body]).encode(), **options,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6, check=True)
         return read_json(result.stdout)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise PublicationError("GitHub request unconfirmed. Reconcile before retrying.") from error

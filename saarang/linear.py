@@ -3,7 +3,6 @@ import http.client
 import json
 import os
 import re
-import select
 import hashlib
 import subprocess
 import sys
@@ -16,6 +15,15 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 from uuid import UUID
+if __package__:
+    from . import runtime
+else:
+    # The isolated helper runs with -I and has no package search path.
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import runtime
+    sys.path.pop(0)
+
 
 FIELDS = """
     id identifier title description url updatedAt archivedAt
@@ -125,12 +133,14 @@ def api_key(writer=False):
     try:
         if path:
             key = Path(path).read_text().strip()
+        elif sys.platform != "darwin":
+            raise OSError("Configure the credential file for this host")
         else:
             key = subprocess.check_output(
                 ["/usr/bin/security", "find-generic-password", "-s", service, "-a", "api", "-w"],
                 timeout=5, stderr=subprocess.DEVNULL, text=True).strip()
     except (OSError, UnicodeError, subprocess.SubprocessError) as error:
-        raise IntakeError("Add the Linear API key to macOS Keychain as " + service) from error
+        raise IntakeError("Configure a Linear key file or use macOS Keychain as " + service) from error
     if not key or len(key) > 1024 or not key.isascii() or not key.isprintable():
         raise IntakeError("Invalid Linear API key")
     return key
@@ -163,9 +173,10 @@ def comment_lookup(team, issue, identifier):
     """Run the read-only lookup under the same host lifetime guard as issue reads."""
     reader, writer = os.pipe()
     try:
-        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), "--comment-lookup"]
-        result = subprocess.run(command, input=json.dumps([issue, identifier]).encode(), pass_fds=(reader,),
-                                capture_output=True, timeout=10, check=True)
+        with runtime.inherit(reader) as (descriptor, options):
+            command = [sys.executable, "-I", str(Path(__file__).resolve()), team, descriptor, "--comment-lookup"]
+            result = subprocess.run(command, input=json.dumps([issue, identifier]).encode(), **options,
+                                    capture_output=True, timeout=10, check=True)
         return read_json(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         raise IntakeError("Linear comment lookup failed. Check the issue before taking another action.") from error
@@ -260,40 +271,41 @@ def run_preview(team, issue_id=None, active=None, absence=False):
     """Bound the entire HTTP exchange, including DNS and slowly streamed responses."""
     reader, writer = os.pipe()
     try:
-        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader)]
-        if issue_id:
-            command.append(issue_id)
-        if absence:
-            command.append("--absence")
-        if active is None:
-            result = subprocess.run(command, pass_fds=(reader,), capture_output=True, timeout=27, check=True)
-            output = result.stdout
-        else:
-            deadline = time.monotonic() + 27
-            with subprocess.Popen(command, pass_fds=(reader,), stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL) as process:
-                try:
-                    while active():
-                        if time.monotonic() >= deadline:
-                            raise IntakeError("Linear refresh timed out")
-                        try:
-                            output, _ = process.communicate(timeout=0.25)
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                    else:
-                        raise IntakeError("Linear refresh cancelled")
-                    if process.returncode:
-                        raise IntakeError("Linear refresh failed")
-                finally:
-                    if process.poll() is None:
-                        process.kill()
-        payload = read_json(output)
-        if "error" in payload:
-            raise IntakeError(payload["error"])
-        if absence:
-            return payload["absent"] is True
-        return [Ticket(**item) for item in payload["tickets"]]
+        with runtime.inherit(reader) as (descriptor, options):
+            command = [sys.executable, "-I", str(Path(__file__).resolve()), team, descriptor]
+            if issue_id:
+                command.append(issue_id)
+            if absence:
+                command.append("--absence")
+            if active is None:
+                result = subprocess.run(command, **options, capture_output=True, timeout=27, check=True)
+                output = result.stdout
+            else:
+                deadline = time.monotonic() + 27
+                with subprocess.Popen(command, **options, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL) as process:
+                    try:
+                        while active():
+                            if time.monotonic() >= deadline:
+                                raise IntakeError("Linear refresh timed out")
+                            try:
+                                output, _ = process.communicate(timeout=0.25)
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                        else:
+                            raise IntakeError("Linear refresh cancelled")
+                        if process.returncode:
+                            raise IntakeError("Linear refresh failed")
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+            payload = read_json(output)
+            if "error" in payload:
+                raise IntakeError(payload["error"])
+            if absence:
+                return payload["absent"] is True
+            return [Ticket(**item) for item in payload["tickets"]]
     except subprocess.TimeoutExpired as error:
         raise IntakeError("Linear preview timed out") from error
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
@@ -446,16 +458,17 @@ def run_writer(team, operation, fields, authorize):
     except OSError as error:
         raise PreflightError("Unable to start the Linear writer") from error
     try:
-        command = [sys.executable, "-I", str(Path(__file__).resolve()), team, str(reader), operation]
         try:
-            process = subprocess.Popen(command, pass_fds=(reader,), stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            with runtime.inherit(reader) as (descriptor, options):
+                command = [sys.executable, "-I", str(Path(__file__).resolve()), team, descriptor, operation]
+                process = subprocess.Popen(command, **options, stdin=subprocess.PIPE,
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as error:
             raise PreflightError("Unable to start the Linear writer") from error
         with process:
             try:
                 # The child can only mutate after mapping validation and a durable grant.
-                if not select.select([process.stdout], [], [], 12)[0]:
+                if not runtime.readable(process.stdout, 12):
                     raise PreflightError("Linear writer preflight timed out")
                 marker = os.read(process.stdout.fileno(), 1)
                 if marker != b"!":
@@ -518,7 +531,7 @@ def request_permission():
     payload = bytearray()
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([sys.stdin], [], [], remaining)[0]:
+        if remaining <= 0 or not runtime.readable(sys.stdin, remaining):
             raise PreflightError("The Linear writer authorization expired")
         chunk = os.read(sys.stdin.fileno(), 4096)
         if not chunk:
@@ -534,7 +547,7 @@ def request_permission():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=watch_host, args=(int(sys.argv[2]),), daemon=True).start()
+    threading.Thread(target=watch_host, args=(runtime.pipe_fd(sys.argv[2]),), daemon=True).start()
     try:
         if sys.argv[3:] == ["--comment"]:
             if not comments_enabled() or sys.argv[1] != configured_team():

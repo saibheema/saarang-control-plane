@@ -1,4 +1,6 @@
 const view = document.querySelector("#view");
+const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
+document.querySelector("#search").placeholder = "Find jobs  " + shortcut + "K";
 const search = document.querySelector("#search");
 const error = document.querySelector("#error");
 let secret = location.hash.slice(1) || sessionStorage.getItem("session");
@@ -102,7 +104,7 @@ function trim(text) {
 }
 
 function home() {
-  if (data.factory && data.repository) {
+  if ((data.factory || data.planner_scope) && data.repository) {
     if (view.querySelector(".composer")?.dataset.repository === data.repository) return;
     const title = element("input");
     title.setAttribute("aria-label", "Story title");
@@ -144,6 +146,7 @@ function home() {
     }, "primary");
     const actions = group("row", create, button("View jobs", () => navigate("Jobs")));
     if (data.linear_configured) actions.append(intake);
+    if (data.planner_scope) panel.append(element("small", "Plan this story with the planner CLI. Coding agent · Codex CLI only"));
     panel.append(actions);
     view.replaceChildren(element("h1", "What should Saarang build?"), panel);
     return;
@@ -185,7 +188,7 @@ function home() {
     task.focus();
   });
   view.replaceChildren(element("h1", "What should Saarang build?"), composer,
-    group("row space", sample, element("small", "⌘ Enter to create")));
+    group("row space", sample, element("small", shortcut + "Enter to create")));
 }
 
 function jobs() {
@@ -216,6 +219,55 @@ function jobs() {
   view.replaceChildren(controls, body);
 }
 
+function execution() {
+  const panel = group("execution");
+  if (data.planner_error) panel.append(element("p", data.planner_error, "warn"));
+  if (!data.jobs.length) panel.append(element("p", "Create a job to see its execution history."));
+  for (const job of data.jobs) {
+    const events = data.events.filter(event => event.job === job.id && event.revision === job.revision);
+    const trace = data.planner_timelines?.[job.id] || [];
+    const ends = new Set(trace.filter(entry => entry.id.endsWith(":end")).map(entry => entry.id));
+    const running = trace.filter(entry => entry.status === "running" &&
+      !ends.has(entry.id.replace(":start", ":end")));
+    const terminal = trace.findLast(entry => entry.stage === "delivery" &&
+      ["merged", "closed", "approved", "awaiting_review", "changes_requested", "blocked"].includes(entry.status));
+    const latest = running.at(-1) || (trace.at(-1)?.stage === "watch" ? terminal : null) || trace.at(-1);
+    const current = events[0];
+    const node = button("", () => openJob(job.id), "card execution-job");
+    node.dataset.job = job.id;
+    node.append(group("row", element("strong", "Job " + job.id + " · " + job.task),
+                      element("small", "Revision " + job.revision, "push")));
+    if (latest) {
+      const stage = latest.stage === "delivery" ? latest.status : latest.stage + " · " + latest.status;
+      node.append(group("row", element("span", latest.agent + " · " + stage),
+                        element("small", ends.size + " of " + trace.filter(e => e.status === "running").length +
+                                " started steps finished", "push")));
+      node.append(element("small", new Date(latest.timestamp).toLocaleString() +
+                          (latest.reason && latest.reason !== "complete" ? " · " + latest.reason : "")));
+      const live = running.map(entry => [entry.stage, entry.task_id, entry.attempt].filter(Boolean).join(" · "));
+      if (live.length > 1) node.append(element("p", live.join("  /  ")));
+    } else {
+      const stage = current?.stage || "worker";
+      const reason = current?.detail?.error || current?.detail?.question || "";
+      node.append(group("row", element("span", stage + " · " + states[job.state]),
+                        element("small", "Attempt " + job.attempt, "push")));
+      if (current) node.append(element("small", new Date(current.created * 1000).toLocaleString()));
+      if (reason) node.append(element("p", reason, "warn"));
+    }
+    const approved = trace.some(e => e.stage === "approve" && e.status === "passed") ||
+      events.some(e => e.kind === "approved");
+    const waiting = latest ? latest.status === "waiting" || latest.status === "scheduled" :
+      ["design", "review"].includes(job.state);
+    const gate = waiting ? "Waiting for you" : approved ? "Approved" : "";
+    if (gate) node.append(element("small", gate, waiting ? "warn" : "good"));
+    if (data.planner_metrics?.[job.id]?.hawkeye === "waiting") {
+      node.append(element("p", "Awaiting independent Hawkeye evidence", "warn"));
+    }
+    panel.append(node);
+  }
+  return panel;
+}
+
 function timeline(id) {
   const events = data.events.filter(event => id === null || event.job === id);
   // A revoked worker cannot write a final verdict. Follow the job transitions in reverse order.
@@ -231,9 +283,30 @@ function timeline(id) {
     }
     const label = new Date(event.created * 1000).toLocaleTimeString() + "  ·  " +
       (event.job ? "Job " + event.job + "  ·  " : "") + eventLabel(event, interrupted);
-    return event.job ? button(label, () => openJob(event.job)) : element("p", label, "muted");
+    const row = event.job ? button(label, () => openJob(event.job)) : element("p", label, "muted");
+    row.dataset.eventId = event.id;
+    row.dataset.kind = event.kind;
+    if (event.run_id) row.dataset.runId = event.run_id;
+    return row;
   });
-  return group("timeline", ...rows);
+  const journal = group("timeline", ...rows);
+  const planner = data.planner_timelines?.[id];
+  if (id === null || (!planner?.length && !data.planner_error)) return journal;
+  const history = group("timeline");
+  if (data.planner_error) history.append(element("p", data.planner_error));
+  if (planner?.length) {
+    history.append(element("h3", "Planner run " + planner[0].run_id.slice(0, 12)));
+    for (const entry of [...planner].reverse()) {
+      const label = [new Date(entry.timestamp).toLocaleTimeString(), entry.stage, entry.task_id,
+                     entry.attempt && "Attempt " + entry.attempt, entry.status].filter(Boolean).join("  ·  ");
+      const row = element("p", label);
+      if (entry.reason && entry.reason !== "complete") row.title = entry.reason;
+      row.dataset.traceId = entry.id;
+      row.dataset.runId = entry.run_id;
+      history.append(row);
+    }
+  }
+  return group("stack", history, journal);
 }
 
 function detail() {
@@ -501,7 +574,7 @@ function linearPreview() {
   view.replaceChildren(panel);
   if (!data.linear_configured) {
     panel.append(element("p", data.factory ? "Configure a Linear team and read key on the factory deployment." :
-      "Set LINEAR_TEAM_ID and save a read-only API key in macOS Keychain as Saarang Linear, account api."));
+      "Set LINEAR_TEAM_ID and SAARANG_LINEAR_READ_FILE. On macOS you can use the Saarang Linear Keychain item with account api."));
     return;
   }
   const results = group("timeline");
@@ -798,6 +871,25 @@ function render() {
   if (page === "Job") return detail();
   if (page === "Jobs" || page === "Inbox") return jobs();
   const report = {
+    Execution: execution,
+    Benchmarks: () => {
+      const panel = group("execution");
+      const summaries = Object.entries(data.planner_metrics || {});
+      if (!summaries.length) panel.append(element("p", data.planner_error || "No planner runs for these jobs."));
+      for (const [job, metrics] of summaries) {
+        const rate = metrics.success_rate === null ? "Unknown" : Math.round(metrics.success_rate * 100) + "%";
+        const card = group("card", element("strong", "Job " + job + " · Codex CLI"),
+          element("p", metrics.completed + " completed / " + metrics.attempted + " attempted · " +
+                  metrics.verified + " independently verified · " + rate),
+          element("p", (metrics.elapsed_ms / 1000).toFixed(2) + " s elapsed · " +
+                  metrics.interventions + " human interventions · " + metrics.calls + " model calls"),
+          element("p", (metrics.input_tokens ?? "Unknown") + " input tokens · " +
+                  (metrics.output_tokens ?? "Unknown") + " output tokens · Cost " + (metrics.cost ?? "unknown")),
+          element("small", metrics.models.join(" · ")));
+        panel.append(card);
+      }
+      return panel;
+    },
     Activity: () => timeline(null),
     Spend: () => {
       const usageByJob = new Map();
@@ -817,7 +909,7 @@ function render() {
       })) : element("p", "No recorded model calls.");
     },
     Health: () => {
-      const health = group("timeline", element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+      const health = group("timeline", element("p", "Coding agent · Codex CLI only"), element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
         (data.factory ? " · Factory service" : " · Local SQLite · " +
           (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
       for (const name of data.pending_workers || []) {

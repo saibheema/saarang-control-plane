@@ -1,6 +1,8 @@
 import io
 import json
 import subprocess
+import tempfile
+from pathlib import Path
 import sys
 import unittest
 from unittest.mock import patch
@@ -61,9 +63,17 @@ class Intake(unittest.TestCase):
             self.assertNotIsInstance(failure.exception, linear.PreflightError)
 
     def setUp(self):
+        # Exercise the Keychain adapter with a simulated Mac on every CI host.
+        host = patch.object(sys, "platform", "darwin")
+        host.start()
+        self.addCleanup(host.stop)
         keychain = patch("subprocess.check_output", return_value="test-key\n")
         self.keychain = keychain.start()
         self.addCleanup(keychain.stop)
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.key_file = Path(root.name) / "test.key"
+        self.key_file.write_text("private-key")
         self.worker = linear.run_preview
         provider = patch.object(linear, "run_preview", linear.read_issues)
         provider.start()
@@ -87,18 +97,20 @@ class Intake(unittest.TestCase):
         source = """import io, json, runpy, sys
 from unittest.mock import patch
 sys.argv = sys.argv[1:]
+import os
+os.environ["SAARANG_LINEAR_READ_FILE"] = os.environ["SAARANG_LINEAR_WRITE_FILE"] = KEY_FILE
 with patch("subprocess.check_output", return_value="private-key"), patch("urllib.request.build_opener") as opener:
     opener.return_value.open.side_effect = [io.BytesIO(json.dumps(item).encode()) for item in RESPONSES]
     runpy.run_path(sys.argv[0], run_name="__main__")
 """.replace("RESPONSES", repr([mapping, created]))
         launch = subprocess.Popen
         def worker(args, **kwargs):
-            return launch([sys.executable, "-c", source, *args[2:]], **kwargs)
+            return launch([sys.executable, "-c", source.replace("KEY_FILE", repr(str(self.key_file))), *args[2:]], **kwargs)
         grant = Mock()
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, LINEAR_STATE_ID=team, LINEAR_LABEL_ID=uid,
                         SAARANG_REPOSITORY="owner/project", SAARANG_LINEAR_WRITE="1"), \
                 patch.object(subprocess, "Popen", side_effect=worker):
-            with patch.object(linear.select, "select", return_value=([], [], [])):
+            with patch.object(linear.runtime, "readable", return_value=False):
                 with self.assertRaises(linear.PreflightError):
                     linear.write_issue(team, uid, node["title"], node["description"], grant)
                 grant.assert_not_called()
@@ -131,13 +143,15 @@ print(json.dumps({"preflight": "Expired"}))
         source = """import io, json, runpy, sys
 from unittest.mock import patch
 sys.argv = sys.argv[1:]
+import os
+os.environ["SAARANG_LINEAR_READ_FILE"] = os.environ["SAARANG_LINEAR_WRITE_FILE"] = KEY_FILE
 with patch("subprocess.check_output", return_value="test-key"), patch("urllib.request.build_opener") as opener:
     opener.return_value.open.return_value = io.BytesIO(json.dumps(RESPONSE).encode())
     runpy.run_path(sys.argv[0], run_name="__main__")
 """.replace("RESPONSE", repr(payload))
         launch = subprocess.Popen
         def worker(args, **kwargs):
-            return launch([sys.executable, "-c", source, *args[2:]], **kwargs)
+            return launch([sys.executable, "-c", source.replace("KEY_FILE", repr(str(self.key_file))), *args[2:]], **kwargs)
         with patch.dict("os.environ", LINEAR_TEAM_ID=team, SAARANG_LINEAR_COMMENTS="1"), \
                 patch.object(subprocess, "Popen", side_effect=worker):
             with self.assertRaisesRegex(ValueError, "revoked"):
@@ -264,6 +278,8 @@ with patch("subprocess.check_output", return_value="test-key"), patch("urllib.re
         command = """import io, json, runpy, sys
 from unittest.mock import patch
 sys.argv = sys.argv[1:]
+import os
+os.environ["SAARANG_LINEAR_READ_FILE"] = os.environ["SAARANG_LINEAR_WRITE_FILE"] = KEY_FILE
 with patch("subprocess.check_output", return_value="private-key"), \
         patch("urllib.request.build_opener") as opener:
     opener.return_value.open.return_value = io.BytesIO(json.dumps(RESPONSE).encode())
@@ -273,7 +289,7 @@ with patch("subprocess.check_output", return_value="private-key"), \
         command = command.replace("RESPONSE", repr(page([issue()])))
         run = subprocess.run
         def invoke(args, **kwargs):
-            return run([sys.executable, "-c", command, path, *args[3:]], **kwargs)
+            return run([sys.executable, "-c", command.replace("KEY_FILE", repr(str(self.key_file))), path, *args[3:]], **kwargs)
         with patch("subprocess.run", side_effect=invoke):
             self.assertEqual(self.worker("team")[0].identifier, "TEST-1")
 
