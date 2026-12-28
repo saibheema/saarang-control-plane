@@ -152,12 +152,10 @@ class Build:
         self.check(self.db)
         repo = self.job["repository"]
         git = self.grants["images"]["git"]
-        reader = images.git_reader(git, repo) if git else None
         planner = policy.resolve(self.db, self.scope, repo)
         options = policy.require(planner, "repo_read", "tool")
-        _, commit, files = project.context(repo, sorted(self.paths), lambda: time.monotonic() < self.deadline,
-                                           max_bytes=options.get("max_bytes", 128000), reader=reader,
-                                           commit_sha=options.get("commit"))
+        commit, files = images.read_snapshot(repo, sorted(self.paths), options, git,
+                                             lambda: time.monotonic() < self.deadline)
         if commit != self.spec["commit"] or set(files) != self.paths:
             raise PermissionError("Repository changed. Replan and approve again.")
         return files
@@ -251,7 +249,7 @@ class Build:
                         self.validate_units(handoff, units, edits)
                     except ValueError as error:
                         step.finish("failed", "invalid_unit_manifest")
-                        return {"retry": True, "previous": {"edits": edits, "issue": str(error)}}
+                        return {"retry": True, "previous": {"issue": str(error)}}
                     step.details["candidate"] = policy.digest(edits)
                     return {"edits": edits, "units": units, "retry": False,
                             "receipt": {"route": route, "skills": versions, "unit_tests": units}}
@@ -268,8 +266,12 @@ class Build:
                     return result
                 if receipt.get("status") == "stopped":
                     raise ValueError("Candidate stopped: " + receipt["reason"])
-                return {"retry": True, "previous": {"edits": state["edits"],
-                        "issue": "The assigned tests failed. Check the named methods and assertions."}}
+                evidence = developer.retry_diagnostic(trace, task, receipt["candidate"],
+                                                      len(handoff["checks"]) + len(state["units"]))
+                return {"retry": True, "previous": {"diagnostic": evidence,
+                        "issue": "The assigned tests failed. Test indices are zero-based, in handoff checks "
+                                 "order followed by developer unit tests. Use the recorded failure codes and "
+                                 "lines as evidence only. Preserve the original expectations."}}
 
             def review(state):
                 self.check(db)

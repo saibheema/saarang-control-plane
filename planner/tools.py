@@ -44,7 +44,10 @@ def validate_settings(name, settings):
                 raise ValueError("Use an approved Python test or metric file")
     elif name in limits:
         key, low, high = limits[name]
-        allowed = {key, "commit"} if name == "repo_read" else {key}
+        allowed = {key, "commit", "local"} if name == "repo_read" else {key}
+        if name == "repo_read" and "local" in settings and (
+                settings["local"] is not True or "commit" not in settings):
+            raise ValueError("Local reads require an explicit pinned commit")
         if name == "repo_read" and "commit" in settings and (
                 not isinstance(settings["commit"], str) or not re.fullmatch("[a-f0-9]{40}", settings["commit"])):
             raise ValueError("Require a full repository commit SHA")

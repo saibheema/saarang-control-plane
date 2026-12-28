@@ -6,9 +6,75 @@ import operator
 import re
 import subprocess
 import time
+from typing import Literal
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
 from . import images, policy
+
+
+class Failure(BaseModel):
+    """Only bounded codes and numeric references can cross the sandbox boundary."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["assertion", "exception", "import", "syntax", "missing_file", "subprocess",
+                  "timeout", "missing_test", "duplicate_test", "skipped", "expected_failure",
+                  "unexpected_success", "empty_suite", "configuration", "invalid_report", "process_exit"]
+    index: int | None = Field(default=None, ge=0, lt=4096)
+    line: int | None = Field(default=None, ge=1, le=1048576)
+    subprocess_exit: int | None = Field(default=None, ge=-255, le=255)
+
+
+class Diagnostic(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    exit_code: int | None = Field(ge=-255, le=255)
+    failures: list[Failure] = Field(min_length=1, max_length=4)
+
+
+def failure_report(result, count):
+    """Never forward a traceback, test name, exception text, stdout or stderr."""
+    code = result.returncode
+    if type(code) is not int or not -255 <= code <= 255:
+        code = None
+    if code != 1:
+        return {"exit_code": code, "failures": [{"kind": "process_exit" if code else "invalid_report"}]}
+    try:
+        last = result.stdout[-4096:].rstrip().rsplit("\n", 1)[-1]
+        payload = last.removeprefix("SAARANG_FAILURE ")
+        if payload == last:
+            raise ValueError("Missing report")
+        report = Diagnostic.model_validate_json(payload)
+        if report.exit_code != code or any(f.index is not None and f.index >= count for f in report.failures):
+            raise ValueError("Mismatched report")
+        return report.model_dump(exclude_unset=True)
+    except (ValidationError, ValueError):
+        return {"exit_code": code, "failures": [{"kind": "invalid_report"}]}
+
+
+def retry_diagnostic(trace, task, candidate, count):
+    """Read only the last failed sandbox for the same run, task and exact candidate."""
+    row = trace.db.execute("""
+        SELECT attempt,status,details FROM planner_steps
+        WHERE run_id=%s AND task_id=%s AND step='sandbox' ORDER BY id DESC LIMIT 1
+        """, (trace.run_id, task)).fetchone()
+    if (not row or row["status"] != "failed" or not isinstance(row["details"], dict)
+            or row["details"].get("candidate") != candidate):
+        raise PermissionError("No matching sandbox failure")
+    details = row["details"]
+    try:
+        report = Diagnostic.model_validate(details["diagnostic"])
+        if any(f.index is not None and f.index >= count for f in report.failures):
+            raise ValueError("Unknown test reference")
+        evidence = {"run_id": trace.run_id, "task_id": task, "attempt": row["attempt"],
+                    "candidate": candidate, "output_digest": details["output_digest"],
+                    "diagnostic": report.model_dump(exclude_unset=True)}
+        if not re.fullmatch(r"[0-9a-f]{64}", evidence["output_digest"]):
+            raise ValueError("Invalid output reference")
+        if policy.digest(evidence) != details["diagnostic_digest"]:
+            raise ValueError("Changed failure record")
+    except (KeyError, ValueError, TypeError):
+        raise PermissionError("Invalid sandbox failure record") from None
+    return evidence
 
 
 def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
@@ -20,7 +86,7 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
     with trace.step("sandbox", task_id=task_id, developer=handoff["developer"],
                     candidate=candidate, base=handoff["base_commit"]) as step:
         previous = trace.db.execute("""
-            SELECT status,details->>'candidate' AS candidate FROM planner_steps
+            SELECT attempt,status,details->>'candidate' AS candidate FROM planner_steps
             WHERE run_id=%s AND task_id=%s AND step='sandbox' AND status<>'running'
             ORDER BY id""", (trace.run_id, task_id)).fetchall()
         if any(row["status"] == "passed" for row in previous):
@@ -33,12 +99,23 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
             step.finish("stopped", "repeated_candidate")
         if step.status == "stopped":
             return {"task": task_id, "passed": False, "status": "stopped", "reason": step.reason}
-        receipt = _verify_candidate(grants, handoff, snapshot, edits)
+        try:
+            receipt = _verify_candidate(grants, handoff, snapshot, edits)
+        except (subprocess.TimeoutExpired, OSError, ValueError, PermissionError, RuntimeError) as error:
+            kind = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "configuration"
+            step.details["diagnostic"] = {"exit_code": None, "failures": [{"kind": kind}]}
+            raise
         step.details.update(test=receipt["test"], output_digest=receipt["output_digest"],
                             unit_count=receipt.get("unit_count", 0), acceptance_ids=receipt.get("acceptance_ids", []),
                             versions=receipt["tool_versions"])
         if not receipt["passed"]:
             step.finish("failed", "test_failed")
+            failure = {"run_id": trace.run_id, "task_id": task_id, "attempt": len(previous) + 1,
+                       "candidate": candidate, "output_digest": receipt["output_digest"],
+                       "diagnostic": receipt["diagnostic"]}
+            step.details.update(diagnostic=receipt["diagnostic"], diagnostic_digest=policy.digest(failure))
+            if receipt["diagnostic"]["exit_code"] not in (0, 1):
+                raise RuntimeError("Developer sandbox failed to run the approved suite")
         return receipt
 
 
@@ -82,36 +159,93 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities):
         raise ValueError("A task-only sandbox needs named checks")
     data = {"files": {**snapshot, **edits}, "test": None if task_only else test, "checks": checks + units}
     runner = WORKSPACE + """
+import subprocess
 import unittest
+
+failures = []
+indices = {tuple(check): index for index, check in enumerate(data["checks"])}
+
+def record(kind, index=None, line=None, subprocess_exit=None):
+    if len(failures) < 4:
+        failures.append({"kind": kind, "index": index, "line": line, "subprocess_exit": subprocess_exit})
 
 class Report(unittest.TextTestResult):
     def startTest(self, test):
         super().startTest(test)
         self.executed.append(test.id().split(".")[-1])
 
+    def problem(self, test, err):
+        kind = {AssertionError: "assertion", ImportError: "import", ModuleNotFoundError: "import",
+                SyntaxError: "syntax", FileNotFoundError: "missing_file", TimeoutError: "timeout",
+                subprocess.TimeoutExpired: "timeout", subprocess.CalledProcessError: "subprocess"}.get(
+                    err[0], "exception")
+        index = indices.get((self.path, test.id().split(".")[-1]))
+        line = None
+        frame = err[2]
+        while frame:
+            if frame.tb_frame.f_code.co_filename == str(pathlib.Path(self.path).absolute()):
+                line = frame.tb_lineno
+            frame = frame.tb_next
+        code = err[1].returncode if kind == "subprocess" else None
+        record(kind, index, line, code)
+
+    def addFailure(self, test, err):
+        self.problem(test, err)
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.problem(test, err)
+        super().addError(test, err)
+
+    def addSubTest(self, test, subtest, err):
+        if err:
+            self.problem(test, err)
+        super().addSubTest(test, subtest, err)
+
 def run_tests(path, names):
     test = pathlib.Path(path)
     suite = unittest.TestLoader().discover(str(test.parent), pattern=test.name)
     runner = unittest.TextTestRunner(resultclass=Report)
     Report.executed = []
+    Report.path = path
     result = runner.run(suite)
+    if not result.testsRun:
+        record("empty_suite")
+    for name in sorted(names):
+        count = Report.executed.count(name)
+        if count != 1:
+            record("missing_test" if not count else "duplicate_test", indices[path, name])
+    if result.skipped:
+        record("skipped")
+    if result.expectedFailures:
+        record("expected_failure")
+    if result.unexpectedSuccesses:
+        record("unexpected_success")
     return (result.testsRun and result.wasSuccessful() and not result.skipped and
             not result.expectedFailures and all(Report.executed.count(name) == 1 for name in names))
 
-if data["test"] and not run_tests(data["test"], set()):
+def stop():
+    print("SAARANG_FAILURE " + json.dumps({"exit_code": 1, "failures": failures}))
     sys.exit(1)
-for path in sorted({file for file, _ in data["checks"]}):
-    names = {name for file, name in data["checks"] if file == path}
-    if not run_tests(path, names):
-        sys.exit(1)
+
+try:
+    if data["test"] and not run_tests(data["test"], set()):
+        stop()
+    for path in sorted({file for file, _ in data["checks"]}):
+        names = {name for file, name in data["checks"] if file == path}
+        if not run_tests(path, names):
+            stop()
+except Exception:
+    record("configuration")
+    stop()
 print("SAARANG_CHECKS_PASSED")
 """
     started = time.monotonic()
     result = sandbox(image, data, runner)
-    if result.returncode not in (0, 1):
-        raise RuntimeError("Developer sandbox failed to run the approved suite")
-    passed = result.returncode == 0 and result.stdout.rstrip().endswith("SAARANG_CHECKS_PASSED")
+    passed = (result.returncode == 0 and result.stdout.rstrip().rsplit("\n", 1)[-1]
+              == "SAARANG_CHECKS_PASSED")
     return {"task": handoff["task"], "developer": handoff["developer"], "base": handoff["base_commit"],
+            **({} if passed else {"diagnostic": failure_report(result, len(checks) + len(units))}),
             "candidate": policy.digest(edits), "test": None if task_only else test,
             "checks": len(checks), "unit_count": len(units), "passed": passed,
             "acceptance_ids": [c["id"] for c in handoff.get("checks", []) if "id" in c] if passed else [],

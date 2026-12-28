@@ -1,6 +1,6 @@
 # Saarang testing readiness
 
-The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 451 distinct tests, including 333 application, 111 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
+The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 457 distinct tests, including 333 application, 117 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
 
 ## Coverage inventory
 
@@ -24,14 +24,14 @@ The original application inventory contained 324 tests across seven suites. The 
 
 ## Independent agent suites
 
-The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 39 tests, including six reviewer and nine Hawkeye tests. The 111 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
+The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 45 tests, including six reviewer and nine Hawkeye tests. The 117 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
 
 Run these commands from the root in a Python 3.11+ environment with `planner/requirements.txt` installed and `SAARANG_PLANNER_DB` pointing to a local PostgreSQL database. Each database test creates and drops a private schema and uses a temporary artifact directory. Use a role permitted to create schemas. A skipped database test is incomplete coverage.
 
 | Suite and exact command | Passed | Contract and negative cases |
 | --- | ---: | --- |
-| Planner and plan mode · `python -m unittest planner.test_planner -v` | 30 | Route preview does not invoke a model. A cyclic draft, invented research source, unsafe Unicode input and unresolved conflicting scope block approval. Defensive login requirements pass. Pinned review commits survive default branch changes and invalid or mismatched commits block handoff. |
-| Developer · `python -m unittest planner.test_developer -v` | 17 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. |
+| Planner and plan mode · `python -m unittest planner.test_planner -v` | 31 | Route preview does not invoke a model. A cyclic draft, invented research source, unsafe Unicode input and unresolved conflicting scope block approval. Defensive login requirements pass. Pinned review commits survive default branch changes and invalid or mismatched commits block handoff. Local pinned reads ignore uncommitted files and deny publication. |
+| Developer · `python -m unittest planner.test_developer -v` | 22 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. Synthetic sandbox failures exercise bounded diagnostics, privacy, attempt exhaustion, cross-run isolation and correction. |
 | Reviewer · `python -m unittest planner.test_reviewer -v` | 10 | Reject missing, unreachable, duplicate and self-comparing assertions. Test stale evidence, invalid findings, bounded retry and a simulated defect report after green tests. |
 | Tester · `python -m unittest planner.test_tester -v` | 13 | Exercise independent checks, protected regression, scenario filename collisions, invalid scanner output and metric failures. A real scanner checks a synthetic debug configuration. |
 | Delivery · `python -m unittest planner.test_delivery -v` | 14 | Reconcile lost branch and PR responses, check exact candidate edits, ignore self-approval and stale reviews, test dismissal and duplicate feedback, and verify Linear pagination and identity. |
@@ -89,7 +89,7 @@ For the intake suite, install `control-plane/requirements.txt` and `httpx2==2.18
 | macOS, Python 3.9 | 333 application tests passed. Native Swift client built and signature verified. |
 | Linux arm64 container, Python 3.12 | 333 application tests passed. |
 | macOS and Linux Chromium | Browser workflow and desktop controls passed. |
-| macOS, Python 3.11 and PostgreSQL 16 | 111 agent and integration tests passed through discovery with the three local agent images configured. Seven intake tests passed in a separate database. |
+| macOS, Python 3.11 and PostgreSQL 16 | 117 agent and integration tests passed through discovery with the three local agent images configured. Seven intake tests passed in a separate database. |
 | Real local container checks | All nine global lifecycle tests passed with the Graphify, developer and Safe-anything images configured. The actual scanner detected a synthetic debug setting and cleared its corrected version. The high-severity case uses a fixture. |
 | Compose, Docker Desktop on macOS | Fresh local clone with the working changes applied, healthy app and PostgreSQL, 20 planner tables. Browser created one demo draft. Stop and restart retained that draft. |
 | Windows | The prior review branch passed the nine portable tests, demo and Chromium smoke in Windows CI. The latest additions ran locally on macOS. Native Windows agent recovery remains unverified. |

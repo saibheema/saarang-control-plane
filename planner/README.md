@@ -19,6 +19,12 @@ docker image inspect saarang-planner-index:local --format '{{.Id}}'
 
 Set `SAARANG_GRAPHIFY_IMAGE` to that image ID, `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string and `SAARANG_PLANNER_MODEL` to an approved Codex model. The route preview needs only the database. To plan from a specific review branch, register a `repo_read` tool release with `{"commit":"FULL_40_CHARACTER_SHA"}` in a dedicated planner database. The planner and build read that immutable commit. Publication still checks the target branch head before writing.
 
+For an unpublished local revision, run the planner from the exact checkout being planned.
+Register `repo_read` with `{"commit":"FULL_40_CHARACTER_SHA","local":true}` in a dedicated scope.
+This mode checks the local origin mapping and HEAD, reads only the approved regular Git blobs,
+and checks HEAD again. It requires Git with `--no-lazy-fetch` support. It rejects a configured
+organization intake image and blocks publication. Plan and build must use the same checkout.
+
 Use the signed-in Codex CLI. The default provider is Codex. Set `SAARANG_CODING_PROVIDER=codex` to select it explicitly. The planner requests extra-high reasoning effort and disables tools for model calls. Supply a reviewed public research bundle using `--evidence sources.json` on each plan, resume and approval call. The bundle has a `topic` matching the request and a `sources` array of at least two distinct objects with `id`, `title`, `url` (HTTPS) and `summary`. The host checks references and format. The operator verifies source accuracy before use.
 
 Initialize a fresh hierarchy once. The four scope names must be globally unique. Select only files approved for model input. The optional `--research` grants public research for this repo.
@@ -291,6 +297,14 @@ The developer graph routes the model, proposes scoped replacements and runs unit
 acceptance tests. Invalid model output, an invalid unit manifest or a failed check returns to routing within
 the approved attempt limit. Repeated candidates, denied access and exhaustion stop work.
 Every attempt is counted in PostgreSQL across restarts.
+
+Failed sandbox receipts retain the process exit code and up to four typed failure records.
+A zero-based test index refers to the handoff checks followed by the developer unit manifest.
+The runner can also report the test line and a subprocess exit code. The next attempt verifies
+the stored record against the run, task, sandbox attempt, candidate and output digest. The
+retry receives those facts and the approved source. Raw output, exception messages and failed
+replacement text stay out of the retry. Missing or malformed reports are recorded as failures.
+The original attempt limit still applies.
 
 The reviewer graph first checks for changed existing tests and missing assertions. It then
 reviews the exact tested candidate against the task, source and requirements. Findings must

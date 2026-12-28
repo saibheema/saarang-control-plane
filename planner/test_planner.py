@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -413,6 +414,48 @@ class PlanMode(WorkflowFixture):
                                     "Never send passwords to an external mailbox. Send a password reset link.")
         self.assertGreater(job, self.job)
         self.assertEqual(self.calls, [])
+
+    def test_local_commit_plans_and_builds_without_github_or_publication(self):
+        from .workflow_fixture import SOURCE
+        root = self.journal.parent / "repo"
+        (root / "planner").mkdir(parents=True)
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/owner/project.git")
+        for path, text in SOURCE.items():
+            (root / path).write_text(text)
+        git("add", *SOURCE)
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
+        commit = git("rev-parse", "HEAD")
+        (root / "app.py").write_text("Uncommitted changes must never enter the snapshot.")
+        settings = {"local": True, "commit": commit}
+        self.cli("register-tool", "repo_read", "--settings", json.dumps(settings))
+        with patch.object(images, "__file__", str(root / "planner" / "images.py")), \
+                patch("saarang.runtime.executable", return_value="git"):
+            plan = self.plan()
+            self.assertEqual(plan["spec"]["commit"], commit)
+            self.assertEqual(plan["spec"]["source"], "local")
+            self.approve(plan["hash"])
+            with self.assertRaisesRegex(PermissionError, "GitHub source policy"):
+                self.build(plan["hash"])
+            built = self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+            self.assertEqual((built["base"], built["status"]), (commit, "verified"))
+            for repo, paths, sha in ((REPO, ["../app.py"], commit), ("other/project", ["app.py"], commit),
+                                     (REPO, ["app.py"], "b"*40), (REPO, ["absent.py"], commit)):
+                with self.subTest(repo=repo, paths=paths, sha=sha), self.assertRaises(PermissionError):
+                    images.local_snapshot(repo, paths, sha, 128000, lambda: True)
+            with self.assertRaises(PermissionError):
+                images.read_snapshot(REPO, ["app.py"], settings, {"image": "existing"}, lambda: True)
+        self.assertEqual(self.repo.writes, [])
+        self.assertEqual(next(s for s in self.trace()["steps"] if s["step"] == "repo_read")["details"]["source"],
+                         "local")
+        for invalid in ({"local": True}, {"local": 1, "commit": commit}, {"local": False, "commit": commit}):
+            with self.assertRaises(ValueError):
+                tools.validate_settings("repo_read", invalid)
 
     def test_plans_from_a_pinned_review_commit_even_when_default_branch_moves(self):
         commit = self.repo.base

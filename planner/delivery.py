@@ -103,6 +103,8 @@ class Delivery:
         grants = policy.resolve(self.db, self.plan["scope"], self.repo, agent="delivery")
         if policy.digest(grants) != self.spec["execution"].get("delivery_policy_hash"):
             raise PermissionError("Delivery policy changed")
+        if name == "github_publish" and self.spec.get("source") == "local":
+            raise PermissionError("Publication requires the current GitHub source policy")
         policy.require(grants, "delivery", "script")
         policy.require(grants, name, "tool")
         return grants

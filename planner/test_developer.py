@@ -1,3 +1,4 @@
+import json
 import subprocess
 import tempfile
 import unittest
@@ -111,6 +112,42 @@ class Builder(unittest.TestCase):
                 self.assertEqual(result["reason"], reason)
             sandbox.assert_not_called()
 
+    def test_malformed_or_untrusted_sandbox_report_is_never_forwarded(self):
+        for payload in (
+            {"exit_code": 1, "failures": [{"kind": "assertion", "message": "PRIVATE"}]},
+            {"exit_code": 1, "failures": [{"kind": "PRIVATE"}]},
+            {"exit_code": 1, "failures": [{"kind": "assertion", "index": 3}]},
+            {"exit_code": 1, "failures": [{"kind": "assertion"}] * 5},
+            {"exit_code": 0, "failures": [{"kind": "assertion"}]},
+        ):
+            result = subprocess.CompletedProcess([], 1, "SAARANG_FAILURE " + json.dumps(payload), "PRIVATE")
+            with self.subTest(payload=payload):
+                self.assertEqual(developer.failure_report(result, 1),
+                                 {"exit_code": 1, "failures": [{"kind": "invalid_report"}]})
+        result = subprocess.CompletedProcess([], 137, "SAARANG_CHECKS_PASSED", "PRIVATE")
+        self.assertEqual(developer.failure_report(result, 1),
+                         {"exit_code": 137, "failures": [{"kind": "process_exit"}]})
+
+    def test_retry_rejects_cross_run_task_attempt_and_candidate_evidence(self):
+        db = unittest.mock.MagicMock()
+        audit = trace.Trace(db, "run")
+        candidate = "a" * 64
+        report = {"exit_code": 1, "failures": [{"kind": "assertion", "index": 0}]}
+        expected = {"run_id": "run", "task_id": "T1", "attempt": 1, "candidate": candidate,
+                    "output_digest": "b" * 64, "diagnostic": report}
+        row = {"status": "failed", "attempt": 1, "details": {**expected,
+               "diagnostic_digest": policy.digest(expected)}}
+        db.execute.return_value.fetchone.return_value = row
+        self.assertEqual(developer.retry_diagnostic(audit, "T1", candidate, 1), expected)
+        for run, task, attempt, digest in (("other", "T1", 1, candidate), ("run", "T2", 1, candidate),
+                                           ("run", "T1", 2, candidate), ("run", "T1", 1, "c"*64)):
+            row["attempt"] = attempt
+            with self.subTest(run=run, task=task, attempt=attempt, digest=digest), self.assertRaises(PermissionError):
+                developer.retry_diagnostic(trace.Trace(db, run), task, digest, 1)
+        row["details"]["diagnostic"] = {"exit_code": 1, "failures": [{"kind": "exception"}]}
+        with self.assertRaises(PermissionError):
+            developer.retry_diagnostic(audit, "T1", candidate, 1)
+
     def test_developer_scope(self):
         grants = {"grants": {name: {"kind": "tool", "enabled": True, "version": 1, "settings": {}}
                              for name in ("dev_read", "dev_write", "dev_test")}}
@@ -222,10 +259,107 @@ class DeveloperIntegration(WorkflowFixture):
         result = self.build(checksum)
         self.assertIsNone(calls[0])
         self.assertIn("assigned tests failed", calls[1]["issue"])
+        failure = calls[1]["diagnostic"]
+        step = next(s for s in self.trace()["steps"] if s["step"] == "sandbox")
+        self.assertEqual(failure["run_id"], self.trace()["run_id"])
+        self.assertEqual((failure["task_id"], failure["attempt"]), ("T1", 1))
+        self.assertEqual(failure["candidate"], step["details"]["candidate"])
+        self.assertEqual(failure["output_digest"], step["details"]["output_digest"])
+        self.assertEqual(failure["diagnostic"], step["details"]["diagnostic"])
+        self.assertEqual(failure["diagnostic"]["exit_code"], 1)
+        self.assertEqual(failure["diagnostic"]["failures"][0]["kind"], "assertion")
+        self.assertEqual(failure["diagnostic"]["failures"][0]["index"], 0)
+        self.assertEqual(failure["diagnostic"]["failures"][0]["line"], 7)
+        self.assertEqual(policy.digest(failure), step["details"]["diagnostic_digest"])
+        self.assertNotIn("edits", calls[1])
         self.assertEqual(result["edits"]["app.py"], "def value(): return 1\n")
         self.assertEqual([s["status"] for s in self.trace()["steps"] if s["step"] == "sandbox"],
                          ["failed", "passed"])
         self.assertEqual(len(self.repo.writes), 4)
+
+    def test_failure_details_are_sanitized_and_bound_to_the_attempt(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        attempts = []
+        marker = "SYNTHETIC_PRIVATE_DO_NOT_FORWARD"
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema != "Candidate":
+                return answer
+            attempts.append(data["failed_candidate"])
+            if len(attempts) == 1:
+                source = answer["edits"]["test_app.py"].replace(
+                    "self.assertEqual(value(), 1)", f"self.assertEqual(value(), 2, '{marker}')")
+                return {**answer, "edits": {**answer["edits"], "test_app.py": source}}
+            return answer
+
+        self.response = reply
+        result = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertEqual(result["status"], "verified")
+        self.assertNotIn(marker, json.dumps([attempts, self.trace(), result]))
+        self.assertEqual(attempts[1]["diagnostic"]["diagnostic"]["failures"][0]["kind"], "assertion")
+        self.assertEqual(self.repo.writes, [])
+
+    def test_sandbox_categorizes_configuration_and_process_failures(self):
+        plan = self.plan()
+        task = plan["spec"]["execution"]["waves"][0]["handoffs"][0]
+        grants = policy.resolve(self.db, "repo", "owner/project", agent="developer")
+        source = {"app.py": "def value(): return 0", "test_app.py": "", "protected.py": ""}
+        task = {**task, "task_checks_only": True, "read_paths": sorted(source)}
+        for code, category in [
+            ("import nonexistent_synthetic_module", "import"),
+            ("raise FileNotFoundError('PRIVATE')", "missing_file"),
+            ("raise subprocess.CalledProcessError(23, 'PRIVATE')", "subprocess"),
+            ("raise TimeoutError('PRIVATE')", "timeout"),
+            ("raise RuntimeError('PRIVATE')", "exception"),
+            ("self.assertEqual(2, 1, 'PRIVATE')", "assertion"),
+        ]:
+            with self.subTest(category=category):
+                test = ("import unittest, subprocess\nclass Case(unittest.TestCase):\n"
+                        "    def test_value(self):\n        " + code + "\n")
+                receipt = developer.verify_candidate(grants, task, source, {"test_app.py": test})
+                self.assertFalse(receipt["passed"])
+                self.assertEqual(receipt["acceptance_ids"], [])
+                self.assertNotIn("PRIVATE", json.dumps(receipt))
+                failure = receipt["diagnostic"]["failures"][0]
+                self.assertEqual((failure["kind"], failure["index"], failure["line"]), (category, 0, 4))
+                if category == "subprocess":
+                    self.assertEqual(failure["subprocess_exit"], 23)
+
+    def test_attempt_limit_keeps_all_failures_and_blocks_downstream(self):
+        self.request.write_text(json.dumps({"kind": "feature", "customer_facing": False}))
+        respond = self.response
+        attempts = []
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "NativeDraft":
+                draft = json.loads(json.dumps(answer))
+                draft["tasks"][0]["checks"].extend(["A2", "A3", "A4", "A5"])
+                for number in range(2, 6):
+                    draft["acceptance"].append({**draft["acceptance"][0], "id": f"A{number}",
+                                                "test_case": f"test_extra_{number}"})
+                return draft
+            if schema == "Candidate":
+                attempts.append(data["failed_candidate"])
+                return {**answer, "edits": {**answer["edits"], "app.py": f"def value(): return {len(attempts)+1}\n"}}
+            return answer
+
+        self.response = reply
+        plan = self.plan()
+        self.assertEqual(plan["spec"]["execution"]["waves"][0]["handoffs"][0]["max_attempts"], 3)
+        self.approve(plan["hash"])
+        with self.assertRaisesRegex(ValueError, "exhausted"):
+            self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+        steps = self.trace()["steps"]
+        failed = [s for s in steps if s["step"] == "sandbox"]
+        self.assertEqual([s["status"] for s in failed], ["failed"] * 3)
+        self.assertEqual([a["diagnostic"]["attempt"] for a in attempts[1:]], [1, 2])
+        self.assertEqual(len({s["details"]["candidate"] for s in failed}), 3)
+        self.assertFalse(any(s["step"] in ("review", "test_wave", "publish") for s in steps))
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_waves").fetchone()["n"], 0)
 
     def test_changed_repository_head_after_approval_fails_before_developer(self):
         checksum = self.plan()["hash"]

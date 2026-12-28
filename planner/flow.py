@@ -154,17 +154,13 @@ class Planner:
         return {"review": review.status, "questions": review.findings}
 
     def context(self, state):
-        from saarang import project
-
         with self.trace.step("repo_read", files=len(self.policy["paths"])) as step:
             options = self.grant("repo_read")
             self.event("repo_read")
             repository = self.job["repository"]
             git_image = self.policy["images"]["git"]
-            reader = images.git_reader(git_image, repository) if git_image else None
-            _, sha, sources = project.context(repository, self.policy["paths"], lambda: True,
-                                              max_bytes=options.get("max_bytes", 128000), reader=reader,
-                                              commit_sha=options.get("commit"))
+            sha, sources = images.read_snapshot(repository, self.policy["paths"], options, git_image, lambda: True)
+            step.details["source"] = "local" if options.get("local") else "github"
             if sum(len(text.encode()) for text in sources.values()) > 512000:
                 raise ValueError("Select a smaller approved snapshot")
             step.details["commit"] = sha
@@ -360,7 +356,8 @@ class Planner:
             step.details.update(waves=len(execution["waves"]), developers=execution["developer_count"])
             self.event("dispatch", "scheduled")
         result = {
-            "version": 4, "request": self.job, "kind": self.request.kind, "model": self.model.name,
+            "version": 4, "source": "local" if self.grant("repo_read").get("local") else "github",
+            "request": self.job, "kind": self.request.kind, "model": self.model.name,
             "developer_context": {"api": self.request.api, "security": self.request.security or
                                   self.request.kind == "security", "complex": self.request.complex},
             "metrics": [metric.model_dump() for metric in self.request.metrics],
