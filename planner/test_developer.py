@@ -580,6 +580,7 @@ class DeveloperIntegration(WorkflowFixture):
             ("raise FileNotFoundError('PRIVATE')", "missing_file"),
             ("raise subprocess.CalledProcessError(23, 'PRIVATE', stderr='SyntaxError: PRIVATE')", "subprocess"),
             ("raise TimeoutError('PRIVATE')", "timeout"),
+            ("raise subprocess.TimeoutExpired('node', 25, stderr=b'PRIVATE\\npage_load:52:active\\n')", "timeout"),
             ("raise RuntimeError('PRIVATE')", "exception"),
             ("self.assertEqual(2, 1, 'PRIVATE')", "assertion"),
         ]:
@@ -597,6 +598,9 @@ class DeveloperIntegration(WorkflowFixture):
                     self.assertEqual(failure["subprocess_kind"], "syntax")
                 if category == "exception":
                     self.assertEqual(failure["exception_type"], "RuntimeError")
+                if "TimeoutExpired" in code:
+                    self.assertEqual((failure["browser_stage"], failure["browser_case"], failure["browser_error"]),
+                                     ("page_load", 52, "timeout"))
                 self.assertEqual(receipt["test_timings"][0]["check_id"], "A1")
                 self.assertGreaterEqual(receipt["test_timings"][0]["elapsed_ms"], 0)
 

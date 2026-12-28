@@ -163,21 +163,29 @@ async function withPage(session, run) {
     session.browser=await launch();
   }
 }
-// A rejection batch needs one renderer, not one Chromium context per input.
+// Keep one browser and bound consecutive navigations on each page.
 async function rejectBatch(session, inputs) {
-  await withPage(session, async page=>{
-    const first=results.length;
-    for (let index=first; index<inputs.length; index++) {
-      caseIndex=index;
-      stage="page_load";
-      const input=inputs[index];
-      const outcome=await exercise(page,input.jobs[0],false,input,true,false,index,index===first);
-      results.push(outcome);
-    }
-  });
+  const batchSize=16;
+  while(results.length<inputs.length) {
+    const end=Math.min(results.length+batchSize,inputs.length);
+    await withPage(session, async page=>{
+      const first=results.length;
+      for (let index=first; index<end; index++) {
+        caseIndex=index;
+        const input=inputs[index];
+        const outcome=await exercise(page,input.jobs[0],false,input,true,false,index,index===first);
+        results.push(outcome);
+      }
+    });
+  }
 }
 async function exercise(page, job, missingPlanner, input, reject, control, index=null, first=true) {
   page.setDefaultTimeout(5000);
+  // The parent may kill Node before its error handler can report the active case.
+  const mark = name => {
+    stage=name;
+    if(reject) process.stderr.write(stage+":"+index+":active\n");
+  };
   let writes=0, errors=0, exports=0;
   let pageError;
   page.on("pageerror",error=>{
@@ -223,7 +231,7 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
       errors++;
       return route.abort();
     });
-    stage="page_load";
+    mark("page_load");
     // The deferred application script is ready at DOMContentLoaded. Wait for the
     // actual snapshot and rendered controls rather than unrelated load events.
     try {
@@ -236,7 +244,7 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
         throw new Error("navigation_startup");
       throw error;
     }
-    stage="job_navigation";
+    mark("job_navigation");
     // Wait for the Job card after the snapshot has been applied by the app.
     await page.getByRole("button",{name:"Jobs",exact:true}).click();
     stage=control ? "control_navigation" : missingPlanner ? "missing_planner_navigation" : "job_navigation";
@@ -246,7 +254,7 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
     await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
     const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
     const requests=snapshots;
-    stage="download";
+    mark("download");
     assert.equal(await page.getByRole("button",{name:"Export JSON",exact:true}).count(),1);
     if(reject){
       await page.getByRole("button",{name:"Export JSON",exact:true}).click();
@@ -444,10 +452,10 @@ def export_rejection_probe(grants, files):
     data = {"files": {key: files[key] for key in paths}, "inputs": cases, "browser": export_runner()}
     result = developer.sandbox(grants["images"]["developer"]["image"], data, developer.WORKSPACE + """
 import subprocess
-result = subprocess.run(["node", "-e", data["browser"]], input=json.dumps(data["inputs"]),
+result = subprocess.run(["node", "--v8-pool-size=1", "-e", data["browser"]], input=json.dumps(data["inputs"]),
                         capture_output=True, text=True, timeout=25)
 if result.returncode:
-    print(result.stderr[:100])
+    print(result.stderr.rsplit("\\n", 1)[-1][:100])
     sys.exit(1)
 print(result.stdout[:4096])
 """)
@@ -514,10 +522,10 @@ def export_support():
 import functools
 
 def _export_node(script, data):
-    result = subprocess.run(["node", "-e", script], input=json.dumps(data), capture_output=True,
+    result = subprocess.run(["node", "--v8-pool-size=1", "-e", script], input=json.dumps(data), capture_output=True,
                             text=True, cwd=Path(__file__).resolve().parents[1], timeout=25)
     if result.returncode:
-        raise subprocess.CalledProcessError(result.returncode, "node", stderr=result.stderr[:4096])
+        raise subprocess.CalledProcessError(result.returncode, "node", stderr=result.stderr[-4096:])
     return json.loads(result.stdout)
 
 @functools.lru_cache(maxsize=1)
@@ -557,7 +565,7 @@ def browser_evidence(grants, files, checks):
     assets = {k: files[k] for k in paths}
     runner = developer.WORKSPACE + """
 import subprocess
-result = subprocess.run(["node", "-e", data["browser"]], capture_output=True, timeout=45)
+result = subprocess.run(["node", "--v8-pool-size=1", "-e", data["browser"]], capture_output=True, timeout=45)
 if len(result.stdout) > 4096:
     sys.exit(1)
 sys.stdout.buffer.write(result.stdout)

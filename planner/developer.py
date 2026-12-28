@@ -337,13 +337,20 @@ class Report(unittest.TextTestResult):
             frame = frame.tb_next
         code = err[1].returncode if kind == "subprocess" else None
         subtype = stage = browser_case = browser_error = None
+        if isinstance(err[1], (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+            message = err[1].stderr or ""
+            if isinstance(message, bytes):
+                message = message[-4096:].decode("utf-8", "replace")
+            message = message[-4096:]
+            fields = message.rstrip().rsplit("\\n", 1)[-1].split(":")
+            if kind == "timeout" and len(fields) == 3 and fields[2] == "active":
+                fields[2] = "timeout"
         if kind == "subprocess":
-            message = str(err[1].stderr or "")[:4096]
             subtype = next((label for marker, label in (
                 ("SyntaxError", "syntax"), ("AssertionError", "assertion"),
                 ("MODULE_NOT_FOUND", "missing_module"), ("TypeError", "node_exception"),
                 ("ReferenceError", "node_exception")) if marker in message), "unknown")
-            fields = message.split(":")
+        if isinstance(err[1], (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
             if fields[0] in ("browser_launch", "page_load", "job_navigation", "control_navigation", "missing_planner_navigation",
                            "download", "side_effects", "parse", "privacy", "identity", "timeline",
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
