@@ -245,6 +245,8 @@ def main():
     builder.add_argument("scope")
     builder.add_argument("job", type=int)
     builder.add_argument("hash")
+    builder.add_argument("--reuse-candidate", nargs=2, metavar=("DIR", "DIGEST"),
+                         help="Extend a pinned local export candidate and repeat every verification gate")
     builder.add_argument("--publish", action="store_true", help="Open a human-review PR after the verified build")
     builder.add_argument("--wait", action="store_true", help="Keep watching the published PR until it closes")
     builder.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
@@ -347,7 +349,9 @@ def main():
                 from .delivery import Delivery
                 delivery = Delivery(db, agent.run_id)
                 delivery.authorize("github_publish")
-            result = agent.run()
+            if args.reuse_candidate and args.publish:
+                parser.error("--reuse-candidate requires a local build")
+            result = agent.run(reuse=args.reuse_candidate)
             if args.publish:
                 result["delivery"] = delivery.publish(agent, result)
             print(json.dumps(result, indent=2), flush=True)

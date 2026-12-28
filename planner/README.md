@@ -383,6 +383,12 @@ The host binds the additional unit to the name in the approved steps when suppli
 The Python response schema requires each assigned ID and the extra unit by name. A focused
 correction requires only its requested IDs. The host retains partial responses provisionally
 and checks complete coverage before any tests can run.
+
+For a local nine-check Job export build, pass `--reuse-candidate DIR DIGEST` to `planner build`
+with the saved files under their original paths and the candidate digest. The host checks the
+digest, baseline and test inventory, preserves the UI, and asks the developer to append focused
+subtests to A04, A07 and A09. The result runs through the same browser, sandbox, review, scan
+and QA gates. A resumed build must use the same candidate. Publication is unavailable in this mode.
 The developer checks JavaScript syntax, the serializer and real Chromium downloads before
 the test-writing call. The host binds test bodies to the approved names, compiles each method
 and runs them in order, stopping on the first failure. Each stage permits one focused correction

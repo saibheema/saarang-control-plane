@@ -1,6 +1,7 @@
 """Run an approved plan in isolated developer workspaces, one verified wave at a time."""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 import ast
 import json
 import os
@@ -250,6 +251,148 @@ def browser_failure(failure):
     # Python can time out before Node writes its browser stage.
     return any(item.get("browser_stage") or item.get("kind") == "timeout"
                for item in failure.get("failures", []))
+
+
+def load_export_candidate(handoff, source, directory, digest):
+    """Treat verified files as provisional inputs. Rebuild the patch against the approved base."""
+    if not export_sections(handoff, source) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise PermissionError("Require a pinned export candidate")
+    root = Path(directory).resolve(strict=True)
+    edits = {}
+    for path in handoff["write_paths"]:
+        file = root / path
+        if not file.is_file() or file.resolve() != file or file.stat().st_size > 256000:
+            raise PermissionError("Invalid saved candidate file")
+        edits[path] = file.read_bytes().decode("utf-8")
+    if policy.digest(edits) != digest:
+        raise PermissionError("Saved candidate digest mismatch")
+    test = "tests/test_portable.py"
+    if not edits[test].startswith(source[test]) or "// BEGIN JOB EXPORT\n" not in edits["saarang/ui/app.js"]:
+        raise PermissionError("Saved candidate does not match this baseline")
+    preserve_baseline(handoff, source, edits)
+    units = discover_units(handoff, source, edits)
+    if ([unit["test_case"] for unit in units] != [export_unit(handoff)] or
+            reviewer.inspect_tests(source, edits, handoff) or tester.source_only_checks(handoff["checks"], edits)):
+        raise PermissionError("Saved candidate does not match the approved tests")
+    return edits
+
+
+def extend_export_tests(handoff, source, saved, additions):
+    """Append regression subtests to the existing methods, preserving all previous code."""
+    test = "tests/test_portable.py"
+    names = {c["id"]: c["test_case"] for c in handoff["checks"]}
+    if set(additions) != {"A04", "A07", "A09"}:
+        raise PermissionError("Require all three export regression cases")
+    original = saved[test]
+    tree = ast.parse(original)
+    methods = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    lines = original.splitlines(keepends=True)
+    insertions = {}
+    for key, body in additions.items():
+        method = methods[names[key]]
+        suffix = textwrap.indent(textwrap.dedent(body).strip("\n"), "        ") + "\n"
+        insertions[method.end_lineno] = suffix
+    for line, suffix in sorted(insertions.items(), reverse=True):
+        lines.insert(line, suffix)
+    updated = "".join(lines)
+    updated_tree = ast.parse(updated)
+    after = {node.name: node for node in ast.walk(updated_tree) if isinstance(node, ast.FunctionDef)}
+    for key in additions:
+        previous = methods[names[key]]
+        current = after[names[key]]
+        extra = current.body[len(previous.body):]
+        if not reviewer.has_assertion(ast.Module(body=extra, type_ignores=[])) or not any(
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "subTest"
+                for node in ast.walk(ast.Module(body=extra, type_ignores=[]))):
+            raise PermissionError("Require an assertion and named regression subtest in each extended method")
+        current.body = current.body[:len(previous.body)]
+    if ast.dump(tree) != ast.dump(updated_tree):
+        raise PermissionError("Saved test methods changed")
+    edits = {**saved, test: updated}
+    changes = {}
+    for path, text in edits.items():
+        before = source[path].splitlines(keepends=True)
+        result = text.splitlines(keepends=True)
+        changes[path] = []
+        for group in SequenceMatcher(None, before, result, autojunk=False).get_grouped_opcodes(3):
+            changes[path].append(TextEdit(before="".join(before[group[0][1]:group[-1][2]]),
+                                          after="".join(result[group[0][3]:group[-1][4]])))
+    proposal = Candidate(edits=changes)
+    if apply_edits(handoff, source, proposal) != edits:
+        raise PermissionError("Reconstructed patch differs from the candidate")
+    return proposal
+
+
+def reuse_export(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved):
+    """Recheck the saved UI, then ask for test additions only. Normal build gates still apply."""
+    handoff, source = context["handoff"], context["source"]
+    ui, test = "saarang/ui/app.js", "tests/test_portable.py"
+    candidate = policy.digest(saved)
+    with trace.step("check_ui", task_id=task, attempt_number=attempt, reused_candidate=candidate) as step:
+        files = {**source, **saved}
+        code = saved[ui].split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0]
+        if tester.export_preflight(grants, files, code) or tester.export_rejection_probe(quality, files):
+            raise ValueError("Saved export failed current UI checks")
+        browser = tester.browser_evidence(quality, files, handoff["checks"], inspect_fields=True)
+        step.details.update(downloads=browser["downloads"], completed_fields=browser["fields"])
+    keys = ["A04", "A07", "A09"]
+    checks = handoff["checks"]
+    methods = {m.name: ast.get_source_segment(saved[test], m)
+               for m in ast.walk(ast.parse(saved[test])) if isinstance(m, ast.FunctionDef)}
+    data = {"requirements": handoff["requirements"], "checks": checks, "steps": handoff["steps"],
+            "evidence": context["evidence"], "feedback": context["failed_candidate"],
+            "requested_methods": keys, "current_ui": code, "downloads": browser["downloads"],
+            "existing_methods": {c["id"]: methods[c["test_case"]] for c in checks if c["id"] in keys},
+            "browser_fixture": tester.EXPORT_BROWSER.split("const results = [];")[0],
+            "task_feed": trace.memory.task_feed(handoff), "producers": export_sources(source)}
+    instructions = skill + """
+The saved UI and tests are fixed inputs. Return only Python statements to append inside each of
+the three existing methods, as a bodies object keyed by A04, A07 and A09. Start at column zero.
+Use named self.subTest blocks. Keep all original statements and assertions. No new definitions,
+imports outside the methods, source assertions, mocks or skips. Use the existing local helpers.
+A04: use the existing check and event helpers. Within one build, baseline A then B and candidate
+B then A have opposite ordering. Give both phases distinct Boolean results. Check start/verdict
+pairs and assert the candidate positions are [0,0,1,1] and index the correct after.checks verdicts.
+Also cover two start/verdict pairs for a repeated label in the same phase, with distinct positions.
+A07: use the existing job, event and first planner entry. Exercise a valid matching timeline with
+preflight, recall, repo_read, graphify_index, context, validate, build, compose_ui, check_methods,
+sandbox, browser_gate and review. Use PostgreSQL timestamps with a space and +00, reverse the input,
+include a foreign entry, and assert every matching stage, status and timestamp in chronological order.
+A09: retain the privacy test. Add separate unsafe_stage and unsafe_status subtests using independent
+copies and a full browser snapshot with mode, runner, desktop, generation, sample, repository,
+pending_creations, linear_retries, jobs and events. Use the visible held job and filed event from
+browser_fixture with valid IDs and display fields, mutating only stage or status to an unapproved
+synthetic label. Call _export_rejections once with both snapshots. Assert one generic alert
+'Unable to export this job.' and zero downloads for each. The alerts field is a list, downloads an int.
+Return all three additions in one response. No edits to the UI, existing methods or other files.
+"""
+    check()
+    with trace.step("compose_tests", task_id=task, attempt_number=attempt, correction=0,
+                    reused_candidate=candidate, handoff_digest=policy.digest(handoff),
+                    input_digest=policy.digest(data), instructions_digest=policy.digest(instructions),
+                    checks=[c["id"] for c in checks], steps=len(data["steps"]), graph_nodes=len(data["evidence"]),
+                    producers=sorted(data["producers"]), model=model.name, effort=effort, repair_keys=keys,
+                    episode_ids=[item["id"] for item in data["task_feed"]["episodes"]]) as step:
+        response = model.structured(export_test_schema(keys), instructions, data, effort=effort)
+        step.details["response_digest"] = policy.digest(response.model_dump())
+    check()
+    with trace.step("check_methods", task_id=task, attempt_number=attempt, reused_candidate=candidate,
+                    requested_methods=keys, received_methods=sorted(response.bodies)) as step:
+        proposal = extend_export_tests(handoff, source, saved, response.bodies)
+        edits = apply_edits(handoff, source, proposal)
+        units = discover_units(handoff, source, edits)
+        preview = {**handoff, "task_checks_only": True, "unit_tests": units}
+        result = developer.run_suite(grants, preview, source, edits, context["protected_test"],
+                                     ("dev_read", "dev_write", "dev_test"), incremental=True)
+        step.details.update(candidate=result["candidate"], unit_tests=units, test_timings=result["test_timings"])
+        if not result["passed"]:
+            step.details["failure"] = result["diagnostic"]
+            step.details["diagnostic_file"] = save_diagnostic(trace, task, attempt, edits, result["diagnostic"])
+            raise ValueError("Reused candidate failed current checks")
+        if result["acceptance_ids"] != [c["id"] for c in checks] or result["unit_count"] != 1:
+            raise ValueError("Incomplete export verification")
+        step.details["acceptance_ids"] = result["acceptance_ids"]
+    return proposal
 
 
 def export_candidate(model, skill, context, effort, trace, task, attempt, grants, quality, check):
@@ -983,10 +1126,15 @@ class Build:
                             step.details.update(handoff_digest=policy.digest(handoff),
                                                 graph_nodes=len(nodes), source_paths=sorted(source),
                                                 checks=[c["id"] for c in handoff["checks"]])
-                            response, prior_sections = export_candidate(model, skill, context, route["effort"],
-                                                                        trace, task, state["attempt"],
-                                                                        self.grants, self.quality["tester"],
-                                                                        lambda: self.check(db))
+                            if self.reuse:
+                                response = reuse_export(model, skill, context, route["effort"], trace,
+                                                        task, state["attempt"], self.grants, self.quality["tester"],
+                                                        lambda: self.check(db), self.reuse)
+                            else:
+                                response, prior_sections = export_candidate(model, skill, context, route["effort"],
+                                                                            trace, task, state["attempt"],
+                                                                            self.grants, self.quality["tester"],
+                                                                            lambda: self.check(db))
                         else:
                             context["task_feed"] = trace.memory.task_feed(handoff)
                             step.details["episode_ids"] = [item["id"] for item in context["task_feed"]["episodes"]]
@@ -1243,13 +1391,27 @@ class Build:
                     not isinstance(browser["downloads"], list) or len(browser["downloads"]) != 3):
                 raise PermissionError("Missing or mismatched browser evidence")
 
-    def run(self):
+    def run(self, *, reuse=None):
         if not self.db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
                                (self.run_id,)).fetchone()["locked"]:
             raise ValueError("A planner or builder already owns this run")
         self.trace.recover()
         with self.trace.step("build", spec_hash=self.checksum) as step:
             base = self.snapshot()
+            self.reuse = None
+            if reuse:
+                if (self.spec["source"] != "local" or self.browser_profile != "job_export" or
+                        len(self.waves) != 1 or len(self.waves[0]["handoffs"]) != 1):
+                    raise PermissionError("Reuse requires one approved local export task")
+                handoff = self.waves[0]["handoffs"][0]
+                self.reuse = load_export_candidate(handoff, base, *reuse)
+                step.details["reused_candidate"] = policy.digest(self.reuse)
+            prior = self.db.execute("""
+                SELECT details->>'reused_candidate' AS candidate FROM planner_steps
+                WHERE run_id=%s AND step='build' AND status<>'running' ORDER BY id
+            """, (self.run_id,)).fetchall()
+            if any(row["candidate"] != step.details.get("reused_candidate") for row in prior):
+                raise PermissionError("The candidate input changed. Start a fresh plan.")
             files = dict(base)
             saved = self.db.execute("SELECT * FROM build_waves WHERE run_id=%s ORDER BY wave",
                                     (self.run_id,)).fetchall()

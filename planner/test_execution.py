@@ -84,6 +84,36 @@ class Downloads(unittest.TestCase):
 
 
 class PortableDiscovery(unittest.TestCase):
+    def test_reuse_pins_both_files_and_only_appends_regressions(self):
+        cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
+        handoff = {"checks": [{"id": key, "test_case": name, "test_file": TEST}
+                              for key, name in cases.items()], "steps": [], "write_paths": [UI, TEST]}
+        source = {path: Path(path).read_text() for path in (UI, TEST)}
+        bodies = dict.fromkeys([*cases, "unit"], "self.assertTrue(_export_downloads())")
+        saved = {UI: source[UI] + "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n",
+                 TEST: source[TEST] + tester.export_support() + build.export_methods(handoff, bodies)}
+        with tempfile.TemporaryDirectory() as directory:
+            for name, text in saved.items():
+                file = Path(directory) / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+            digest = policy.digest(saved)
+            self.assertEqual(build.load_export_candidate(handoff, source, directory, digest), saved)
+            (Path(directory) / UI).write_text(saved[UI] + "\n")
+            with self.assertRaisesRegex(PermissionError, "digest mismatch"):
+                build.load_export_candidate(handoff, source, directory, digest)
+        additions = {key: f"with self.subTest(name='{key}'):\n    self.assertTrue(_export_downloads())"
+                     for key in ("A04", "A07", "A09")}
+        proposal = build.extend_export_tests(handoff, source, saved, additions)
+        result = build.apply_edits(handoff, source, proposal)
+        self.assertEqual(result[UI], saved[UI])
+        self.assertEqual(result[TEST].count("self.subTest("), 3)
+        self.assertEqual(result[TEST].count("self.assertTrue(_export_downloads())"), 13)
+        with self.assertRaises(PermissionError):
+            build.extend_export_tests(handoff, source, saved, {"A04": additions["A04"]})
+        with self.assertRaises(PermissionError):
+            build.extend_export_tests(handoff, source, saved, dict(additions, A07="pass"))
+
     def test_model_schema_requires_all_assigned_methods_and_only_requested_repairs(self):
         for keys in ([*CASES, "unit"], ["A05", "A06"]):
             adapter = TypeAdapter(build.export_test_schema(keys))
