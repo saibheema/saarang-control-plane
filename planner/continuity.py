@@ -154,6 +154,33 @@ def exhausted_review(steps, handoff, checkpoint):
             and receipt["acceptance_ids"] == [c["id"] for c in handoff["checks"]])
 
 
+def exhausted_response(steps, handoff):
+    """A failed response after a test failure and a timeout is an exhausted implementation."""
+    proposals = [s for s in steps if s["step"] == "implement"]
+    cap = handoff["max_attempts"]
+    if (cap != 3 or len(proposals) != cap or any(s["step"] in ("review", "review_static", "integrate")
+                                                   or s["status"] == "blocked" for s in steps)):
+        return False
+    if any(s["task_id"] != handoff["task"] or s["attempt"] != i
+           for i, s in enumerate(proposals, 1)):
+        return False
+    final = proposals[-1]
+    tail = steps[steps.index(final)+1:]
+    if (final["status"] != "failed" or final["reason"] != "invalid_model_response" or
+            not any(v.get("code") == "invalid_json" for v in final["details"].get("validation", [])) or
+            len(tail) != 1 or tail[0]["step"] != "route_model" or tail[0]["task_id"] != handoff["task"]
+            or tail[0]["status"] != "failed" or tail[0]["reason"] != "ValueError"
+            or tail[0]["details"].get("attempt_number") != cap+1):
+        return False
+    tests = [s for s in steps if s["step"] == "sandbox"]
+    if len(tests) != 2 or [s["reason"] for s in tests] != ["test_failed", "TimeoutExpired"]:
+        return False
+    return all(s["status"] == "failed" and s["task_id"] == handoff["task"] and p["status"] == "passed"
+               and s["details"].get("base") == handoff["base_commit"]
+               and s["details"].get("candidate") == p["details"].get("candidate")
+               and bool(p["details"].get("candidate")) for p, s in zip(proposals[:2], tests))
+
+
 def verify_history(db, row, owner, approved):
     require(row and row["mode"] == "plan" and row["approved_by"] == (owner if approved else None)
             and not row["paused"] and row["spec"] and row["spec_hash"] == policy.digest(row["spec"])
@@ -172,7 +199,7 @@ def verify_history(db, row, owner, approved):
                         for s in steps), "Original run requires an owner decision")
         integrity = any(s["step"] == "review_static" and s["reason"] == "test_integrity" for s in steps)
         handoff = row["spec"]["execution"]["waves"][0]["handoffs"][0]
-        exhausted = exhausted_checks(steps, handoff)
+        exhausted = exhausted_checks(steps, handoff) or exhausted_response(steps, handoff)
         if not exhausted and not integrity and steps[-1]["step"] == "review":
             checkpoint = db.execute("SELECT payload,digest FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
                                     (row["id"], handoff["task"])).fetchone()

@@ -9,6 +9,22 @@ from .workflow_fixture import EDITS, REPO, SOURCE, WorkflowFixture, isolated_dat
 
 
 class FailureHistory(unittest.TestCase):
+    def test_terminal_invalid_json_requires_the_preceding_test_failure_and_timeout(self):
+        task = {"task": "T1", "base_commit": "a"*40, "max_attempts": 3}
+        records = []
+        for i, reason in enumerate(("test_failed", "TimeoutExpired"), 1):
+            details = {"base": task["base_commit"], "candidate": str(i)*64}
+            records.extend([dict(step="implement", task_id="T1", status="passed", attempt=i, details=details),
+                            dict(step="sandbox", task_id="T1", status="failed", reason=reason, details=details)])
+        records.extend([dict(step="implement", task_id="T1", status="failed", attempt=3,
+                             reason="invalid_model_response", details={"validation": [{"code": "invalid_json"}]}),
+                        dict(step="route_model", task_id="T1", status="failed", reason="ValueError",
+                             details={"attempt_number": 4})])
+        self.assertTrue(continuity.exhausted_response(records, task))
+        for pos in (0, 1, 3, 4, 5):
+            self.assertFalse(continuity.exhausted_response(records[:pos]+records[pos+1:], task))
+        self.assertFalse(continuity.exhausted_response(records, dict(task, max_attempts=2)))
+
     def test_terminal_review_failure_requires_the_exact_unreviewed_checkpoint(self):
         task = {"task": "T1", "base_commit": "a"*40, "max_attempts": 2, "checks": [{"id": "A1"}]}
         edits = {"app.py": "value = 1"}

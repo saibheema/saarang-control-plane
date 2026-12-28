@@ -130,7 +130,7 @@ class Execution(WorkflowFixture):
                                    for k in sorted(CASES)]
             return draft
         if schema == "Candidate":
-            self.assertEqual(data["browser_contract"]["test_harness"], tester.EXPORT_BROWSER)
+            self.assertIn("required", data["browser_contract"])
             self.feedback.append(data["failed_candidate"])
             mode = self.responses.pop(0)
             if mode == "invalid":
@@ -193,6 +193,77 @@ class Independent(unittest.TestCase):
         self.db.execute("UPDATE build_waves SET receipts=receipts #- '{1,browser}'")
         with self.assertRaisesRegex(PermissionError, "browser evidence"):
             self.local_build(plan)
+
+    def test_composed_driver_runs_real_downloads_and_rejections(self):
+        """Use fixed bytes as a control and exercise both developer calls through the CLI."""
+        original = self.response
+        def response(schema, data):
+            if schema == "NativeDraft":
+                draft = original(schema, data)
+                draft["acceptance"][-1]["test_case"] = "test_export_privacy_allowlist_unit"
+                return draft
+            if schema == "ExportUI":
+                self.assertNotIn("saarang/server.py", data)
+                action = fixture_control().splitlines()[1:]
+                action.insert(2, '    if (!data.events.length) return window.alert("Invalid input");')
+                return {"functions": ["function serializeJobExport(snapshot, job) { return job.id; }"],
+                        "timeline": data["sections"]["timeline"].replace(
+                            "planner[0].run_id.slice", "(planner[0].run_id || '').slice").splitlines(),
+                        "action": action}
+            if schema == "ExportTests":
+                return {"lines": ("""
+class Driver(unittest.TestCase):
+    def test_distinct_unit(self):
+        self.assertEqual(_export_serialize({}, {"id": 41}), 41)
+
+    def test_export_privacy_allowlist_unit(self):
+        self.assertNotIn("PRIVATE_SYNTHETIC_", json.dumps(_export_downloads()))
+
+    def test_fixture_boundary_5(self):
+        job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
+                   executor="repository", story=True, approval="synthetic")
+        snapshot = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
+                        sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
+        self.assertEqual(_export_rejections([snapshot]), [{"alerts": ["Invalid input"], "downloads": 0}])
+        snapshot["events"] = [dict(id=1, job=41, revision=2, kind="filed", stage="intake",
+                                   status="accepted", created=1700000001, attempt=0, run_id="a"*64)]
+        self.assertEqual(_export_control(snapshot)["job_id"], 41)
+""" + "".join(f"    def {name}(self):\n        self.assertEqual(_export_downloads()[0]['job_id'], 41)\n"
+               for key, name in sorted(CASES.items()) if key not in ("A05", "A09"))).splitlines()}
+            return original(schema, data)
+        self.response = response
+        self.reject_first = False
+        plan = self.plan()
+        self.approve(plan["hash"])
+        result = self.local_build(plan)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual([s["step"] for s in self.trace()["steps"] if s["step"] in
+                          ("implement", "compose_ui", "compose_tests", "sandbox", "browser_gate", "review", "test_browser")],
+                         ["implement", "compose_ui", "compose_tests", "sandbox", "browser_gate", "review", "test_browser"])
+        self.assertTrue(result["edits"][TEST].startswith(self.source[TEST]))
+        self.assertEqual(self.repo.writes, [])
+
+    def test_restart_restores_timeout_feedback_for_the_correct_check(self):
+        from . import developer, trace
+        import subprocess
+        plan = self.plan()
+        self.approve(plan["hash"])
+        self.responses = ["corrected"]
+        error = subprocess.TimeoutExpired(["fixture"], 60, output=b"PRIVATE\nSAARANG_TIMING 2 19\nSAARANG_RUNNING 5\n")
+        with patch.object(developer, "_verify_candidate", side_effect=error), \
+                patch.object(developer, "resume_feedback", side_effect=RuntimeError("interrupted")), \
+                self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.local_build(plan)
+        handoff = plan["spec"]["execution"]["waves"][0]["handoffs"][0]
+        history = self.trace()
+        failed = next(s for s in history["steps"] if s["step"] == "sandbox")["details"]
+        self.assertEqual(failed["test_timings"], [{"index": 2, "check_id": "A03", "elapsed_ms": 19}])
+        self.assertEqual(failed["failed_check_ids"], ["A06"])
+        recovered = developer.resume_feedback(trace.Trace(self.db, history["run_id"]), "T1", 1, handoff)
+        self.assertEqual(recovered["diagnostic"]["check_id"], "A06")
+        self.assertEqual(recovered["diagnostic"]["kind"], "timeout")
+        self.assertNotIn("PRIVATE", str(recovered))
+        self.assertIsNone(developer.resume_feedback(trace.Trace(self.db, history["run_id"]), "T2", 1, handoff))
 
     def test_named_methods_cannot_substitute_for_downloads(self):
         self.reject_first = False

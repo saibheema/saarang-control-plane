@@ -133,13 +133,15 @@ async function download(page, label) {
   assert.ok(fs.statSync(path).size <= 262144);
   return {name:file.suggestedFilename(),bytes:fs.readFileSync(path)};
 }
-async function check(browser, job, missingPlanner) {
+async function check(browser, job, missingPlanner, input=snapshot, reject=false, control=false) {
   const page=await browser.newPage({acceptDownloads:true});
   page.setDefaultTimeout(5000);
   let writes=0, errors=0, exports=0;
   page.on("pageerror",()=>errors++);
   page.on("download",()=>exports++);
-  const sample={...snapshot};
+  const sample={...input};
+  const alerts=[];
+  page.on("dialog",async dialog=>{alerts.push(dialog.message());await dialog.dismiss();});
   // Keep the application's periodic refresh out of the export observation window.
   await page.addInitScript(()=>{window.setInterval=()=>0;});
   let snapshots=0;
@@ -180,6 +182,13 @@ async function check(browser, job, missingPlanner) {
     const requests=snapshots;
     stage="download";
     assert.equal(await page.getByRole("button",{name:"Export JSON",exact:true}).count(),1);
+    if(reject){
+      await page.getByRole("button",{name:"Export JSON",exact:true}).click();
+      await page.waitForTimeout(80);
+      assert.equal(errors,0);
+      assert.equal(writes,0);
+      return {alerts,downloads:exports};
+    }
     const file=await download(page,"Export JSON");
     stage="side_effects";
     assert.equal(exports,1);
@@ -189,6 +198,12 @@ async function check(browser, job, missingPlanner) {
     assert.match(file.name,/^[a-zA-Z0-9_.-]+\.json$/);
     stage="parse";
     const raw=file.bytes.toString("utf8"), parsed=JSON.parse(raw);
+    if(control){
+      assert.equal(exports,1);
+      assert.equal(alerts.length,0);
+      assert.equal(errors,0);
+      return parsed;
+    }
     stage="privacy";
     assert.ok(!raw.includes(marker) && !file.name.includes(marker));
     const ids=events.filter(e=>e.job===job.id);
@@ -225,8 +240,10 @@ async function check(browser, job, missingPlanner) {
     }
     stage="page_errors";
     assert.equal(errors,0);
-    results.push({id:job.id,revision:job.revision,run_id:ids[0].run_id,outcome:job.state,
-                  events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length});
+    const summary={id:job.id,revision:job.revision,run_id:ids[0].run_id,outcome:job.state,
+                  events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length};
+    if (typeof collectBytes !== "undefined") summary.raw=raw;
+    results.push(summary);
   } finally {await page.close();}
 }
 (async()=>{
@@ -241,7 +258,7 @@ async function check(browser, job, missingPlanner) {
 
 class BrowserFailure(RuntimeError):
     def __init__(self, code):
-        super().__init__("Independent browser download verification failed")
+        super().__init__("Independent browser download verification failed at " + code)
         self.code = code
 
 
@@ -277,39 +294,72 @@ def source_only_checks(checks, edits):
 
 
 def browser_guidance():
-    """Supply the actual harness and output contract so developers can test against it."""
+    """Keep the model's context small. The host owns the actual browser driver."""
     return {
-        "required": "The host runs this exact JS in a fresh Chromium container before review and again "
-                    "in QA. Read the assertions. Match the parsed JSON shape directly. The journal run_id "
-                    "must be present in the document. Use numeric positions for checks. Preserve before "
-                    "and after separately, including exits. Keep the candidate evidence digest. Guard the "
-                    "existing Timeline rendering itself against a missing first planner ID.",
-        "test_harness": EXPORT_BROWSER,
-        "test_runner": "For the three positive cases adapt test_harness: include parsed in results.push, "
-                       "then in Python call json.loads(subprocess.check_output(['node','-e', SCRIPT], "
-                       "cwd=Path(__file__).resolve().parents[1], timeout=45)). Assert the fields of each "
-                       "parsed document in its own named method. Use a shared lazy helper to avoid "
-                       "starting Chromium for ordinary Python tests. For invalid cases use the same "
-                       "intercepted page, mutate a fresh copy of the snapshot, handle page.on('dialog') "
-                       "and count downloads. Use a single Chromium session for the variants.",
-        "source_facts": "The UI has a Timeline and a Download patch button. The top-level journal "
-                        "run_id is the already recorded value, not a new hash. The actual Store records "
-                        "verification check with detail.case as a label. Derive a per-phase position, "
-                        "never copy the label. Planner entry IDs are strings. Guard timeline() as well "
-                        "as the serializer. The existing Python fixture uses fixture.advance(store, "
-                        "generation) twice with approval between the calls. Use its snapshot for A03.",
-        "tests": "Use the supplied browser harness as a starting point for standalone test code. "
-                 "Embed its JS in the assigned Python test file, with Node subprocess execution only "
-                 "inside browser tests. Exercise A01, A02 and A08 by navigating the actual UI and parsing "
-                 "downloaded bytes. Extend the harness to check the full contract, including positional "
-                 "verdicts. Use a shared helper for clicking and observing dialogs for A05 and A06. "
-                 "Use independent inputs and expected results for the other cases. Exercise the real "
-                 "serializer for A09 and the extra unit. Do not assert on source text or hardcoded "
-                 "output. Group variants with named subTest cases. Keep every assigned check.",
-        "diagnosis": "For a failed browser stage inspect the corresponding assertions in test_harness. "
-                     "A passing named method is insufficient. Return the complete corrected edits against "
-                     "the original snapshot, including the tests."
+        "required": "Chromium independently checks a completed job, a held job and missing first "
+                    "planner ID. Expect job_id, revision, run_id, outcome, events in numeric ID order, "
+                    "approvals, evidence.candidate and separate positional before and after results. "
+                    "Keep Download patch and Hand back functional. Omit invalid planner history.",
+        "tests": "Exercise actual downloads and the production serializer. Use independent expected "
+                 "values, named subtests and the actual fixture Store. Source text checks are invalid."
     }
+
+
+def export_support():
+    """Standalone local test drivers for the assigned Python file. No product logic."""
+    browser, _ = EXPORT_BROWSER.rsplit("(async()=>{", 1)
+    runner = "const collectBytes=true;\n" + browser + """
+(async()=>{
+  const inputs=JSON.parse(fs.readFileSync(0,"utf8"));
+  const browser=await chromium.launch({args:["--disable-gpu","--disable-software-rasterizer",
+    "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
+  try {
+    if (inputs === null) {
+      await check(browser,jobs[0],false);
+      await check(browser,jobs[1],false);
+      await check(browser,jobs[0],true);
+    } else if (!Array.isArray(inputs)) {
+      results.push(await check(browser,inputs.jobs[0],false,inputs,false,true));
+    } else {
+      for(const input of inputs) {
+        const outcome=await check(browser,input.jobs[0],false,input,true);
+        results.push(outcome);
+      }
+    }
+  } finally {await browser.close();}
+  process.stdout.write(JSON.stringify(results));
+})().catch(()=>{process.stderr.write(stage);process.exitCode=1});
+"""
+    return '''
+import functools
+
+def _export_node(script, data):
+    result = subprocess.run(["node", "-e", script], input=json.dumps(data), capture_output=True,
+                            text=True, cwd=Path(__file__).resolve().parents[1], timeout=25)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, "node", stderr=result.stderr[:4096])
+    return json.loads(result.stdout)
+
+@functools.lru_cache(maxsize=1)
+def _export_downloads():
+    return [json.loads(record["raw"]) for record in _export_node(_EXPORT_BROWSER, None)]
+
+def _export_rejections(snapshots):
+    return _export_node(_EXPORT_BROWSER, snapshots)
+
+def _export_control(snapshot):
+    return _export_node(_EXPORT_BROWSER, snapshot)[0]
+
+def _export_serialize(snapshot, job):
+    text = (Path(__file__).resolve().parents[1] / "saarang/ui/app.js").read_text()
+    block = text.split("// BEGIN JOB EXPORT\\n")[1].split("// END JOB EXPORT")[0]
+    return _export_node(block + _EXPORT_SERIALIZER, [snapshot, job])
+
+_EXPORT_SERIALIZER = r"""
+const [snapshot,job] = JSON.parse(require("node:fs").readFileSync(0,"utf8"));
+process.stdout.write(JSON.stringify(serializeJobExport(snapshot,job)));
+"""
+_EXPORT_BROWSER = ''' + repr(runner) + "\n"
 
 
 def browser_evidence(grants, files, checks):
@@ -399,7 +449,8 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         with trace.step("test_wave", candidate=candidate, tasks=tasks, skills=versions) as step:
             receipt = developer.run_suite(grants, gate, files, {}, test, ("qa_read", "qa_test"))
             receipt["candidate"] = candidate
-            step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"])
+            step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"],
+                                test_timings=receipt["test_timings"])
             if not receipt["passed"]:
                 raise ValueError("Independent regression or acceptance checks failed")
             return {"receipt": {**state["receipt"], **receipt}}

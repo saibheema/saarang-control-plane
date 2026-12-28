@@ -28,12 +28,37 @@ class Failure(BaseModel):
     assertion_kind: Literal["equal", "not_equal", "true", "false", "contains", "excludes",
                             "none", "not_none", "python_assert", "other"] | None = None
     assertion_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    subprocess_kind: Literal["syntax", "assertion", "missing_module", "node_exception", "unknown"] | None = None
+    browser_stage: Literal["browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
+                           "download", "side_effects", "parse", "privacy", "identity", "timeline",
+                           "planner_identity", "held_isolation", "completed_evidence", "patch_control",
+                           "page_errors"] | None = None
 
 
 class Diagnostic(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     exit_code: int | None = Field(ge=-255, le=255)
     failures: list[Failure] = Field(min_length=1, max_length=4)
+
+
+def test_timings(output, checks):
+    """Read only bounded numeric observations and resolve names from the approved handoff."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "replace")
+    records = []
+    seen = set()
+    for match in re.finditer(r"^SAARANG_TIMING ([0-9]{1,4}) ([0-9]{1,6})$", output[-65536:], re.MULTILINE):
+        index, elapsed = map(int, match.groups())
+        if index >= len(checks) or index in seen or elapsed > 60000:
+            continue
+        seen.add(index)
+        item = {"index": index, "elapsed_ms": elapsed}
+        if "id" in checks[index]:
+            item["check_id"] = checks[index]["id"]
+        records.append(item)
+        if len(records) == 130:
+            break
+    return records
 
 
 def failure_report(result, count):
@@ -114,6 +139,36 @@ def retry_diagnostic(trace, task, candidate, count):
     return evidence
 
 
+def resume_feedback(trace, task, attempts, handoff):
+    """Recover the last bounded observation across a CLI restart, scoped to this task."""
+    proposal = trace.db.execute("""SELECT id,details FROM planner_steps WHERE run_id=%s AND task_id=%s
+        AND step='implement' AND attempt=%s""", (trace.run_id, task, attempts)).fetchone()
+    if not proposal or not proposal["details"].get("candidate"):
+        return None
+    candidate = proposal["details"]["candidate"]
+    if not re.fullmatch("[a-f0-9]{64}", candidate):
+        raise PermissionError("Invalid retry candidate")
+    last = trace.db.execute("""SELECT step,reason,details FROM planner_steps
+        WHERE run_id=%s AND task_id=%s AND id>%s AND step='sandbox' AND status='failed'
+        ORDER BY id DESC LIMIT 1""", (trace.run_id, task, proposal["id"])).fetchone()
+    if not last or last["details"].get("candidate") != candidate:
+        return None
+    if last["reason"] == "TimeoutExpired":
+        failure = Diagnostic.model_validate(last["details"]["diagnostic"]).failures[0]
+        if failure.kind != "timeout":
+            raise PermissionError("Invalid timeout record")
+        index = failure.index
+        check = handoff["checks"][index]["id"] if index is not None and index < len(handoff["checks"]) else None
+        return {"issue": "The sandbox exceeded 60 seconds. Batch browser cases in one session. "
+                         "Use short local timeouts and preserve every assertion.",
+                "diagnostic": {"candidate": candidate, "kind": "timeout", "check_id": check}}
+    if last["reason"] != "test_failed":
+        return None
+    count = len(handoff["checks"]) + proposal["details"]["unit_count"]
+    return {"issue": "Correct the failed checks in the original handoff order, followed by units.",
+            "diagnostic": retry_diagnostic(trace, task, candidate, count)}
+
+
 def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
     """When attached to a run, budget attempts and log the actual candidate checks."""
     if trace is None:
@@ -144,9 +199,23 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
             receipt = _verify_candidate(grants, handoff, snapshot, edits)
         except (subprocess.TimeoutExpired, OSError, ValueError, PermissionError, RuntimeError) as error:
             kind = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "configuration"
-            step.details["diagnostic"] = {"exit_code": None, "failures": [{"kind": kind}]}
+            failure = {"kind": kind}
+            if kind == "timeout":
+                output = error.stdout or b""
+                if isinstance(output, bytes):
+                    output = output.decode("utf-8", "replace")
+                markers = re.findall(r"^SAARANG_RUNNING ([0-9]{1,4})$", output[-4096:], re.MULTILINE)
+                checks = handoff["checks"] + handoff.get("unit_tests", [])
+                step.details["test_timings"] = test_timings(output, checks)
+                completed = {item["index"] for item in step.details["test_timings"]}
+                if markers and int(markers[-1]) < len(checks) and int(markers[-1]) not in completed:
+                    failure["index"] = int(markers[-1])
+                    if "id" in checks[failure["index"]]:
+                        step.details["failed_check_ids"] = [checks[failure["index"]]["id"]]
+            step.details["diagnostic"] = {"exit_code": None, "failures": [failure]}
             raise
         step.details.update(test=receipt["test"], output_digest=receipt["output_digest"],
+                            test_timings=receipt.get("test_timings", []),
                             unit_count=receipt.get("unit_count", 0), acceptance_ids=receipt.get("acceptance_ids", []),
                             versions=receipt["tool_versions"])
         if not receipt["passed"]:
@@ -211,19 +280,35 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities):
             "checks": checks + units, "baseline": baseline}
     runner = WORKSPACE + """
 import subprocess
+import time
 import unittest
 
 failures = []
 indices = {tuple(check): index for index, check in enumerate(data["checks"])}
 
-def record(kind, index=None, line=None, subprocess_exit=None):
+def record(kind, index=None, line=None, subprocess_exit=None, subprocess_kind=None, browser_stage=None):
     if len(failures) < 4:
-        failures.append({"kind": kind, "index": index, "line": line, "subprocess_exit": subprocess_exit})
+        item = {"kind": kind, "index": index, "line": line, "subprocess_exit": subprocess_exit}
+        if subprocess_kind:
+            item["subprocess_kind"] = subprocess_kind
+        if browser_stage:
+            item["browser_stage"] = browser_stage
+        failures.append(item)
 
 class Report(unittest.TextTestResult):
     def startTest(self, test):
         super().startTest(test)
-        self.executed.append(test.id().split(".")[-1])
+        name = test.id().split(".")[-1]
+        self.executed.append(name)
+        if (self.path, name) in indices:
+            self.started = time.monotonic()
+            print("SAARANG_RUNNING", indices[self.path, name], flush=True)
+
+    def stopTest(self, test):
+        name = test.id().split(".")[-1]
+        if (self.path, name) in indices:
+            print("SAARANG_TIMING", indices[self.path, name], round((time.monotonic()-self.started)*1000), flush=True)
+        super().stopTest(test)
 
     def problem(self, test, err):
         kind = {AssertionError: "assertion", ImportError: "import", ModuleNotFoundError: "import",
@@ -238,7 +323,19 @@ class Report(unittest.TextTestResult):
                 line = frame.tb_lineno
             frame = frame.tb_next
         code = err[1].returncode if kind == "subprocess" else None
-        record(kind, index, line, code)
+        subtype = stage = None
+        if kind == "subprocess":
+            message = str(err[1].stderr or "")[:4096]
+            subtype = next((label for marker, label in (
+                ("SyntaxError", "syntax"), ("AssertionError", "assertion"),
+                ("MODULE_NOT_FOUND", "missing_module"), ("TypeError", "node_exception"),
+                ("ReferenceError", "node_exception")) if marker in message), "unknown")
+            if message in ("browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
+                           "download", "side_effects", "parse", "privacy", "identity", "timeline",
+                           "planner_identity", "held_isolation", "completed_evidence", "patch_control",
+                           "page_errors"):
+                stage = message
+        record(kind, index, line, code, subtype, stage)
 
     def addFailure(self, test, err):
         self.problem(test, err)
@@ -304,6 +401,7 @@ print("SAARANG_CHECKS_PASSED")
             **diagnostic,
             "candidate": policy.digest(edits), "test": None if task_only else test,
             "checks": len(checks), "unit_count": len(units), "passed": passed,
+            "test_timings": test_timings(result.stdout, handoff.get("checks", []) + handoff.get("unit_tests", [])),
             "acceptance_ids": [c["id"] for c in handoff.get("checks", []) if "id" in c] if passed else [],
             "developer_image": binding,
             "elapsed_ms": round((time.monotonic() - started) * 1000),

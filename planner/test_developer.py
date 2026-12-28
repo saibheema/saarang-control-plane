@@ -547,7 +547,7 @@ class DeveloperIntegration(WorkflowFixture):
         for code, category in [
             ("import nonexistent_synthetic_module", "import"),
             ("raise FileNotFoundError('PRIVATE')", "missing_file"),
-            ("raise subprocess.CalledProcessError(23, 'PRIVATE')", "subprocess"),
+            ("raise subprocess.CalledProcessError(23, 'PRIVATE', stderr='SyntaxError: PRIVATE')", "subprocess"),
             ("raise TimeoutError('PRIVATE')", "timeout"),
             ("raise RuntimeError('PRIVATE')", "exception"),
             ("self.assertEqual(2, 1, 'PRIVATE')", "assertion"),
@@ -563,6 +563,16 @@ class DeveloperIntegration(WorkflowFixture):
                 self.assertEqual((failure["kind"], failure["index"], failure["line"]), (category, 0, 4))
                 if category == "subprocess":
                     self.assertEqual(failure["subprocess_exit"], 23)
+                    self.assertEqual(failure["subprocess_kind"], "syntax")
+                self.assertEqual(receipt["test_timings"][0]["check_id"], "A1")
+                self.assertGreaterEqual(receipt["test_timings"][0]["elapsed_ms"], 0)
+
+    def test_timing_observations_are_bounded_and_resolved_from_the_handoff(self):
+        output = b"PRIVATE\nSAARANG_TIMING 0 101\nSAARANG_TIMING 0 999\nSAARANG_TIMING 1 61000\n"
+        output += b"SAARANG_TIMING 9999 1\nSAARANG_TIMING 1 233\n"
+        self.assertEqual(developer.test_timings(output, [{"id": "A01"}, {}]),
+                         [{"index": 0, "elapsed_ms": 101, "check_id": "A01"},
+                          {"index": 1, "elapsed_ms": 233}])
 
     def test_synthetic_privacy_failure_records_only_the_second_assertion_reference(self):
         plan = self.plan()

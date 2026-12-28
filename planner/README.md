@@ -324,6 +324,15 @@ A reviewer rejection invalidates the provisional checkpoint. A new candidate can
 only within the original task budget, and must pass the sandbox and review again.
 
 The `qa_test` profile `"browser":"job_export"` requires independent Chromium downloads.
+For the nine-check Job export contract the developer produces the UI sections and Python
+methods in two bounded responses within one attempt. The host supplies the standalone
+browser and serializer test drivers, anchors the edits and verifies the combined candidate.
+The developer receives the preceding UI sections in memory within the same task. Failed
+code stays out of persisted diagnostics. The runner records elapsed milliseconds per
+assigned check and unit, a bounded subprocess category and the failing browser stage.
+A timeout can use the remaining attempts. Restart reads
+the last matching failure for the same run and task.
+
 Both developer and QA run the protected suite for this profile. After the sandbox passes,
 the host runs Chromium in a fresh offline workspace and parses completed, held and
 missing-planner-ID downloads. A failed download or source-only browser assertion consumes
