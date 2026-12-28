@@ -338,6 +338,14 @@ The same comparator must reject that output before a reviewer evaluates the exam
 actionable rejection allows one revised design and a new review before development. Repeating a
 rejected design or receiving a second rejection stops the task.
 
+Each of the two test design stages can correct one invalid response per task, including
+after a restart. An invalid reply never qualifies as a design or review. The step records
+bounded validation feedback and a diagnostic filename. Only the private local file in
+`SAARANG_ARTIFACT_DIR/diagnostics` retains the full error and rejected reply when available.
+For JSON export, test design, review and development share an example snapshot, the output
+field layout and the stage names from the pinned history producer. The tester derives the
+expected values independently and can require absent fields or exact document equality.
+
 The developer receives a read-only copy of those fixtures. The host runs them in separate
 containers with the candidate's product files, comparing results against the original expected
 values outside the container. A failure identifies the check and fixture for correction within

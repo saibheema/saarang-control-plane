@@ -5,7 +5,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from saarang.providers import coding_provider
 
@@ -206,7 +206,12 @@ class Model:
             record_usage(self.name, error.usage)
             raise
         record_usage(self.name, usage)
-        result = adapter.validate_python(output)
+        try:
+            result = adapter.validate_python(output)
+        except ValidationError as error:
+            # The caller can save a private diagnostic without parsing a truncated traceback.
+            error.model_response = output
+            raise
         if step and step.reader:
             step.turn = {"schema": adapter.json_schema().get("title", "Assessment"),
                          "reply": adapter.dump_python(result, mode="json"),

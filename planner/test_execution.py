@@ -217,6 +217,14 @@ class Execution(WorkflowFixture):
             self.cli("register-tool", tool, "--settings", json.dumps(settings))
 
     def response(self, schema, data):
+        if schema in ("AcceptancePlan", "AcceptanceReview"):
+            contract = data["export_contract"]
+            self.assertEqual(contract, tester.export_contract())
+            self.assertIn("test_plan_review", data["planner_stages"])
+            self.assertIn("verification_history", contract["output_fields"])
+            self.assertIn("planner_timelines", contract["snapshot_example"])
+            self.assertEqual(contract["snapshot_example"]["jobs"][0]["evidence"]["before"]["checks"],
+                             {"left": False, "right": True})
         if schema == "AcceptancePlan":
             # The synthetic UI serves fixed documents. Exercise the actual browser button before review.
             jobs = [{"id": 41, "revision": 2, "state": "complete", "attempt": 1, "task": "First job",
@@ -513,6 +521,8 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                 draft["tasks"][0]["steps"].append("Add the test_export_filed_attempt_zero_unit developer unit test.")
                 return draft
             if schema in ("ExportUI", "ExportTests"):
+                self.assertEqual(data["export_contract"], tester.export_contract())
+                self.assertIn("test_plan_review", data["planner_stages"])
                 feed = data["task_feed"]
                 self.assertEqual(feed["task_id"], "T1")
                 self.assertIn("handoff_step_id", feed)

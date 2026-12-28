@@ -11,6 +11,16 @@ from .workflow_fixture import EDITS, SOURCE, WorkflowFixture
 
 
 class TesterTests(unittest.TestCase):
+    def test_export_document_comparison_can_require_absence_and_exact_keys(self):
+        case = tester.AcceptanceCase(check_id="A08", name="without_planner", driver="download",
+                                     inputs={}, expected={"job_id": 41}, absent=["planner"],
+                                     defect="Export a partial timeline", wrong_output={"job_id": 41, "planner": {}})
+        self.assertTrue(tester.accepts(case, {"job_id": 41, "revision": 2}))
+        self.assertFalse(tester.accepts(case, case.wrong_output))
+        case.exact = True
+        self.assertFalse(tester.accepts(case, {"job_id": 41, "extra": True}))
+        self.assertTrue(tester.accepts(case, {"job_id": 41}))
+
     def test_negative_control_must_fail_the_actual_comparison(self):
         handoff = {"checks": [{"id": "A1", "test_file": "test.py"}], "read_paths": ["saarang/ui/app.js"]}
         case = tester.AcceptanceCase(check_id="A1", name="identity", driver="serializer",
@@ -209,6 +219,85 @@ class TesterTests(unittest.TestCase):
 
 
 class TesterIntegration(WorkflowFixture):
+    def test_malformed_json_retries_with_coordinates_and_private_diagnostic(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        bad = '{"cases":[{"name":"PRIVATE_PARTIAL'
+        sent = []
+
+        def transport(command, active, timeout, *, payload, **options):
+            request = json.loads(payload.splitlines()[-1])
+            if request["schema"]["title"] == "AcceptancePlan":
+                sent.append(request["data"])
+                if len(sent) == 1:
+                    event = {"item": {"type": "agent_message", "text": bad}}
+                    done = {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}
+                    return subprocess.CompletedProcess(command, 0, json.dumps(event) + "\n" + json.dumps(done))
+            return self.codex(command, active, timeout, payload=payload, **options)
+
+        with patch.object(tester.project, "run", transport):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        issue, = sent[1]["invalid_response"]["validation"]
+        self.assertEqual(issue["code"], "incomplete_json")
+        self.assertEqual(issue["line"], 1)
+        self.assertNotIn("PRIVATE_PARTIAL", json.dumps(sent[1]))
+        step = next(s for s in self.trace()["steps"] if s["step"] == "test_plan")
+        path = Path(os.environ["SAARANG_ARTIFACT_DIR"]) / "diagnostics" / step["details"]["diagnostic_file"]
+        self.assertEqual(json.loads(path.read_text())["response"], bad)
+
+    def test_invalid_test_plan_and_review_correct_before_development(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        explanation = "The supplied evidence does not include " + "structure " * 200 + "PRIVATE_DETAIL"
+        calls = []
+
+        def reply(schema, data):
+            self.assertNotIn("PRIVATE_DETAIL", json.dumps(data))
+            if schema in ("AcceptancePlan", "AcceptanceReview"):
+                calls.append(schema)
+                if calls.count(schema) == 1:
+                    return {"error": explanation}
+                self.assertTrue(any(item["code"] == "missing" for item in data["invalid_response"]["validation"]))
+            return respond(schema, data)
+
+        self.response = reply
+        result = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertEqual(self.cli("build", "repo", self.job, checksum, "--db", self.journal), result)
+        self.assertEqual(calls, ["AcceptancePlan"]*2 + ["AcceptanceReview"]*2)
+        steps = self.trace()["steps"]
+        self.assertNotIn("PRIVATE_DETAIL", json.dumps(steps))
+        for stage in ("test_plan", "test_plan_review"):
+            failed, passed = [s for s in steps if s["step"] == stage]
+            self.assertEqual(failed["reason"], "invalid_test_response")
+            self.assertEqual(passed["status"], "passed")
+            self.assertEqual(passed["details"]["corrects"], failed["id"])
+            path = Path(os.environ["SAARANG_ARTIFACT_DIR"]) / "diagnostics" / failed["details"]["diagnostic_file"]
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            diagnostic = json.loads(path.read_text())
+            self.assertEqual(diagnostic["response"], {"error": explanation})
+            self.assertEqual(diagnostic["step"], failed["id"])
+        self.assertEqual(sum(s["step"] == "implement" for s in steps), 1)
+
+    def test_repeated_invalid_design_stops_across_restart(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "AcceptancePlan":
+                answer["cases"][0]["wrong_output"] = 1
+            return answer
+
+        self.response = reply
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "correction limit"):
+                self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        steps = self.trace()["steps"]
+        self.assertEqual(sum(s["step"] == "test_plan" for s in steps), 2)
+        self.assertFalse(any(s["step"] in ("test_plan_review", "implement", "integrate") for s in steps))
+
     def test_rejected_design_returns_to_tester_once_before_developer(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)

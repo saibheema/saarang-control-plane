@@ -674,6 +674,7 @@ def export_candidate(model, skill, context, effort, trace, task, attempt, grants
     ui, test = "saarang/ui/app.js", "tests/test_portable.py"
     common = {"requirements": handoff["requirements"], "checks": handoff["checks"],
               "independent_tests": context.get("independent_tests"),
+              "export_contract": tester.export_contract(), "planner_stages": tester.planner_stages(source),
               "action": handoff["action"], "steps": handoff["steps"], "deliverable": handoff["deliverable"],
               "evidence": context["evidence"], "producers": export_sources(source),
               "feedback": context["failed_candidate"], "browser": tester.browser_guidance(),
@@ -734,7 +735,8 @@ Use null or absence for missing evidence. Preserve all contract constraints.
 If correcting, use the previous sections and the observed failure. Keep working behavior.
 For review feedback, previous_ui_function_line is one-based within previous_ui.functions.
 Use the condition and reproduction to check the previous code against the stated acceptance outcome.
-For planner history, verify the context and validate stages from the browser fixture with valid IDs.
+Use export_contract and the full planner_stages list from the pinned history producer. Preserve
+all matching entries, including test_plan, test_plan_review and test_acceptance when present.
 Guard date conversion against non-primitive timestamps. Check the same verification cases across phases
 in different order, preserving repeated occurrences and distinct builds.
 """

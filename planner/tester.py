@@ -4,13 +4,16 @@ import hashlib
 import json
 import re
 import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from saarang import project
 
-from . import developer, policy, tools
+from . import developer, policy, tools, versions
 from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
@@ -23,6 +26,8 @@ class AcceptanceCase(BaseModel):
     driver: Literal["python", "serializer", "download", "reject"]
     inputs: dict[str, JsonValue]
     expected: JsonValue
+    exact: bool = False
+    absent: list[str] = Field(default_factory=list, max_length=24)
     defect: str = Field(min_length=8, max_length=300)
     wrong_output: JsonValue
 
@@ -40,7 +45,9 @@ class AcceptanceReview(BaseModel):
 
 
 def accepts(case, actual):
-    if case.driver == "python":
+    if case.absent and (not isinstance(actual, dict) or any(k in actual for k in case.absent)):
+        return False
+    if case.driver == "python" or case.exact:
         return policy.digest(actual) == policy.digest(case.expected)
     return matches_fields(actual, case.expected)
 
@@ -56,6 +63,9 @@ def validate_acceptance(plan, handoff, browser):
     test_paths = {c["test_file"] for c in handoff["checks"]}
     for case in plan.cases:
         inputs = case.inputs
+        if case.absent and (case.driver not in ("serializer", "download") or not isinstance(case.expected, dict)
+                            or set(case.absent).intersection(case.expected)):
+            raise ValueError("Only omitted document fields can be listed as absent")
         if case.driver == "python":
             if set(inputs) != {"module", "function", "args", "kwargs"}:
                 raise ValueError("Require a public Python call with arguments")
@@ -84,11 +94,53 @@ def validate_acceptance(plan, handoff, browser):
             raise ValueError("Independent fixture accepts its negative control: " + case.name)
 
 
+def export_contract():
+    """Share the planned wire format, never a candidate's output, with design, review and implementation."""
+    job = dict(id=41, revision=2, attempt=1, state="complete", ticket="story:example",
+               story=True, executor="repository", task="Example task", approval=None,
+               plan={"commit": "a"*40, "checks": ["left", "right"]},
+               evidence={"candidate": "c"*64, "base": "b"*40, "suite": "d"*64,
+                         "before": {"exit": 1, "checks": {"left": False, "right": True}},
+                         "after": {"exit": 0, "checks": {"left": True, "right": True}}})
+    build = dict(id=7, job=41, revision=2, attempt=1, run_id="a"*64, created=1700000007,
+                 kind="building", stage="developer", status="running", detail={})
+    check = dict(build, id=8, created=1700000008, kind="verification check", stage="tester", status="failed",
+                 detail=dict(build=7, revision=2, attempt=1, phase="baseline", case="left", passed=False))
+    entry = dict(request_id=job["ticket"], revision=2, run_id="b"*64, stage="test_plan",
+                 status="passed", attempt=1, timestamp="2026-01-01 00:00:00+00")
+    return {
+        "snapshot_example": dict(mode="off", runner=True, generation=1, desktop=True, sample="Example",
+                                 repository="owner/project", pending_creations=[], linear_retries=[],
+                                 jobs=[job], events=[check, build], planner_timelines={"41": [entry]}),
+        "output_fields": {
+            "job_id": "job.id", "revision": "job.revision", "run_id": "matching journal run_id",
+            "outcome": "job.state", "requirements": ["job_id", "revision"],
+            "events": ["id", "stage", "status", "created", "attempt"],
+            "approvals": ["id", "kind", "action"], "planned_checks": "zero-based numeric positions",
+            "verification_history": ["position", "attempt", "build", "phase", "passed"],
+            "evidence": {"candidate": "digest", "base": "digest", "suite": "digest",
+                         "before": {"exit": "integer", "checks": "boolean array"},
+                         "after": {"exit": "integer", "checks": "boolean array"}},
+            "planner": {"run_id": "independent ID", "timeline": ["stage", "status", "attempt", "timestamp"]}},
+        "rules": [
+            "Use the first job for the fixture driver. Include complete display fields on each event.",
+            "requirements is an object. events, approvals, verification_history and planner.timeline are "
+            "arrays of objects with the indicated keys. Do not export arbitrary labels or map keys.",
+            "Sort by numeric event id. Pair approved/approve and complete/accept_story using detail.action.",
+            "For verification check use detail.case identity within revision, attempt, build and phase. "
+            "Position follows first occurrence in that group. Preserve null starts and true/false verdicts.",
+            "Preserve ordered boolean arrays or map values independently for before and after. "
+            "Fixture plans can have four checks and five recorded verdicts. Never infer evidence.base from plan.commit.",
+            "Use planner_stages for valid stages. Match request_id to ticket and revision, order by timestamp. "
+            "Omit planner for invalid identity. Missing evidence can be omitted or null.",
+        ]}
+
+
 def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
     """Resolve the reviewed, run-bound fixtures from durable events, never from candidate files."""
     task = handoff["task"]
     rows = db.execute("""
-        SELECT s.id, s.step, s.status, s.details, e.agent, e.payload, e.digest, r.spec_hash, r.approved_by
+        SELECT s.id, s.step, s.status, s.reason, s.details, e.agent, e.payload, e.digest, r.spec_hash, r.approved_by
         FROM planner_steps s JOIN planner_runs r ON r.id=s.run_id
         JOIN agent_events e ON e.run_id=s.run_id AND e.step_id=s.id AND e.task_id=s.task_id AND e.phase='finished'
         WHERE s.run_id=%s AND s.task_id=%s AND s.step IN ('test_plan','test_plan_review')
@@ -100,6 +152,25 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
     if not db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND step='approve'
                          AND status='passed' AND id<%s""", (run_id, rows[0]["id"])).fetchone():
         raise PermissionError("Independent tests require prior plan approval")
+    # Invalid replies have no fixtures or review authority. Only a validated replacement counts.
+    for stage in ("test_plan", "test_plan_review"):
+        invalid = [r for r in rows if r["step"] == stage and r["reason"] == "invalid_test_response"]
+        if not invalid:
+            continue
+        if len(invalid) > 1:
+            raise ValueError("Independent test response correction limit reached")
+        bad = invalid[0]
+        if (bad["status"] != "failed" or bad["payload"].get("reason") != bad["reason"]
+                or policy.digest(bad["payload"]) != bad["digest"]
+                or bad["details"].get("spec_hash") != bad["spec_hash"]
+                or bad["details"].get("handoff_digest") != policy.digest(handoff)):
+            raise PermissionError("Invalid test correction history")
+        replacement = next((r for r in rows if r["id"] > bad["id"]), None)
+        if replacement and (replacement["step"] != stage or replacement["details"].get("corrects") != bad["id"]):
+            raise PermissionError("Unlinked test response correction")
+        rows.remove(bad)
+    if not rows:
+        return None
     if len(rows) > 4:
         raise PermissionError("Ambiguous independent test review")
     first = reviewed_design(rows[:2], run_id, handoff, browser)
@@ -164,6 +235,40 @@ def reviewed_design(rows, run_id, handoff, browser):
     return {"digest": digest, "cases": plan.model_dump()["cases"], "design_step": design["id"]}
 
 
+class InvalidFixture(ValueError):
+    """A model-authored fixture violated the data contract."""
+
+
+@contextmanager
+def capture_invalid_response(step, run_id, task, stage):
+    try:
+        yield
+    except (ValidationError, project.InvalidModelOutput, InvalidFixture) as error:
+        reply = (step.turn or {}).get("reply", getattr(error, "model_response", None))
+        step.turn = None
+        step.details.pop("reply_digest", None)
+        record = {"run": run_id, "task": task, "step": step.step_id, "stage": stage,
+                  "response": reply, "error": str(error)}
+        if isinstance(error, ValidationError):
+            record["errors"] = error.errors(include_url=False)
+            fields = {"checks", "findings", "status", "cases", "error", *AcceptanceCase.model_fields}
+            failures = [{"code": item["type"], "path": [
+                part if type(part) is int or part in fields else "field" for part in item["loc"][:5]]}
+                for item in record["errors"][:8]]
+        elif isinstance(error, project.InvalidModelOutput):
+            if isinstance(error.__context__, json.JSONDecodeError):
+                record["response"] = error.__context__.doc
+            failures = [{"code": error.code, "line": error.line, "column": error.column}]
+        else:
+            failures = [{"code": "invalid_fixture", "issue": str(error)}]
+        folder = versions.root() / "diagnostics"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".json", delete=False) as output:
+            json.dump(record, output, default=str)
+        step.details.update(validation=failures, diagnostic_file=Path(output.name).name)
+        step.finish("failed", "invalid_test_response")
+
+
 def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check):
     """Design tests from the approved contract, then review them under the separate reviewer grant."""
     browser = policy.require(quality["tester"], "qa_test", "tool").get("browser")
@@ -182,6 +287,7 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
     data = {"handoff": handoff, "public_interfaces": interfaces, "browser_profile": browser}
     if browser == "job_export":
         data["planner_stages"] = planner_stages(source)
+        data["export_contract"] = export_contract()
     trace = Trace(db, run_id)
     if saved and saved.get("rejected"):
         details["revises"] = saved["rejected"]
@@ -200,8 +306,20 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
         model = tools.Model(policy.require(grants, "model", "tool"))
         trace.memory = Memory(db, run_id, role, task_id=task)
         skill, versions = instructions[role]
-        with trace.step(stage, task_id=task, model=model.name, skills=versions, **details) as step:
+        previous = db.execute("""SELECT id,reason,details FROM planner_steps WHERE run_id=%s
+            AND task_id=%s AND step=%s AND status NOT IN ('waiting','stopped') ORDER BY id DESC LIMIT 1""",
+            (run_id, task, stage)).fetchone()
+        retry = previous and previous["reason"] == "invalid_test_response"
+        with trace.step(stage, task_id=task, model=model.name, skills=versions, **details) as step, \
+                capture_invalid_response(step, run_id, task, stage):
             context = {**data, "task_feed": trace.memory.task_feed(handoff)}
+            if retry:
+                step.details["corrects"] = previous["id"]
+                context["invalid_response"] = {
+                    "validation": previous["details"]["validation"],
+                    "instruction": "Correct the indicated fields and return the entire required JSON object. "
+                                   "Use the supplied public contract and independent synthetic examples. "
+                                   "Do not return an error field, a question or prose."}
             if role == "tester":
                 plan = model.structured(AcceptancePlan, skill + """
 This is test_plan. Return AcceptancePlan data only, never source or an executable script.
@@ -213,6 +331,13 @@ expected is the exact JSON return value. For the job_export profile use a comple
 as inputs. Use download for a real button click, reject for an alert and no download with expected
 {alerts:1,downloads:0}, or serializer for the production serializer independently of Playwright.
 For download and serializer expected is a nonempty subset of JSON fields with full ordered lists.
+Use absent for top-level fields that must be omitted, or exact=true to forbid extra fields recursively.
+For job_export use export_contract.snapshot_example as the input layout and output_fields as the
+wire format. Derive concrete expected values from your synthetic inputs. Never request a real job
+or candidate code. For A01, A02 and A08 use download. Use reject for invalid browser inputs.
+Use serializer for independent structural and privacy fixtures. The developer separately tests the
+actual Store, all named variants and patch download. The host adds phase_local_verdicts and
+all_planner_stages after your reply. Do not reuse these names. Still supply every assigned ID.
 Use {error:true} for a serializer rejection. Use the actual history stage names. Include reversed
 check order with distinct verdicts and a valid multi-stage planner timeline when applicable.
 For EVERY case, describe one plausible implementation defect in defect. Supply wrong_output,
@@ -221,11 +346,14 @@ unrelated values correct. It must fail the same comparison as the actual result 
 For browser or serializer cases use an object. Include kind on every displayed journal event.
 On correction, resolve each review finding and retain valid fixtures. Return the complete revised set.
 """, context, effort="high")
-                validate_acceptance(plan, handoff, browser)
-                if browser == "job_export":
-                    step.details["planner_stages"] = data["planner_stages"]
-                    plan.cases.extend(export_controls(handoff, data["planner_stages"]))
+                try:
                     validate_acceptance(plan, handoff, browser)
+                    if browser == "job_export":
+                        step.details["planner_stages"] = data["planner_stages"]
+                        plan.cases.extend(export_controls(handoff, data["planner_stages"]))
+                        validate_acceptance(plan, handoff, browser)
+                except ValueError as error:
+                    raise InvalidFixture(str(error)) from error
                 data["fixtures"] = plan.model_dump()
                 details["suite_digest"] = policy.digest([run_id, spec_hash, handoff, data["fixtures"]])
                 if saved and saved["digest"] == details["suite_digest"]:
@@ -238,17 +366,26 @@ This is test_plan_review. There is no candidate yet. Give actionable findings by
 check ID, with a concrete counterexample and expected result, without file or line references.
 Review the proposed fixtures before implementation. Compare every check with its approved
 given, when and expect. Check exact values, isolation, failure cases, public interfaces and
+the export_contract when supplied. Document expectations match object subsets and full ordered
+lists. exact requires the entire document. absent forbids named top-level fields. A reject
+observation counts alerts and downloads. The host separately checks real download bytes,
+browser side effects and patch compatibility. Check the independent data fixtures for
 whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
 unexecutable fixtures. For each case verify that the stated defect realistically produces
 wrong_output on the same inputs and differs on the required behavior. Reject unrelated
 or arbitrary differences. Return checks in handoff order. Pass only with an empty findings list.
 """, context, effort="high")
-                if review.status != "pass" or review.findings or review.checks != [c["id"] for c in handoff["checks"]]:
+                if review.status == "block" and review.findings:
                     step.details["finding_count"] = len(review.findings)
                     step.finish("blocked", "test_quality")
-                else:
+                elif review.status == "pass" and not review.findings and review.checks == [c["id"] for c in handoff["checks"]]:
                     step.details["decision"] = "pass"
+                else:
+                    raise InvalidFixture("Return ordered assigned IDs and no findings for pass, or actionable findings for block")
             check()
+        if step.reason == "invalid_test_response":
+            check()
+            return design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check)
         if step.status == "blocked":
             if review.status == "block" and review.findings and "revises" not in details:
                 return design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check)
