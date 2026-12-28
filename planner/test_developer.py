@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from saarang import project
-from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline,
+from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, limit_issue,
                     EditError, discover_units, edit_record)
 from .workflow_fixture import WorkflowFixture
 from . import router, spec, developer, images, policy, trace
@@ -34,12 +34,26 @@ class Builder(unittest.TestCase):
 
     def test_parallel_writes_require_disjoint_access(self):
         self.builder.validate_schedule()
+
         self.second["read_paths"].append("left.py")
         with self.assertRaises(PermissionError):
             self.builder.validate_schedule()
         self.second["depends_on"] = ["A"]
         self.builder.waves = [{"handoffs": [self.task]}, {"handoffs": [self.second]}]
         self.builder.validate_schedule()
+
+    def test_issue_limit_counts_unsuccessful_corrections_per_issue(self):
+        from unittest.mock import Mock
+        recorded = Mock(run_id="run")
+        recorded.db.execute.return_value.fetchone.side_effect = [{"n": 0}, {"n": 1}, {"n": 0}, {"n": 2}]
+        task = dict(self.task, issue_retries=2)
+        for key in ("method:A06", "method:A06", "method:A09"):
+            limit_issue(recorded, task, trace.Step(), key)
+        with self.assertRaisesRegex(RuntimeError, "method:A06"):
+            limit_issue(recorded, task, trace.Step(), "method:A06")
+        self.assertEqual(recorded.db.execute.call_args.args[1], ("run", "A", "method:A06"))
+        with self.assertRaises(ValueError):
+            router.validate({"issue_retries": 3})
 
     def test_protected_file_cannot_be_written(self):
         self.task["read_paths"].append("protected.py")

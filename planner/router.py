@@ -4,12 +4,15 @@ import re
 from . import policy
 
 DEFAULTS = {"standard": "gpt-6-luna", "advanced": "gpt-reserve",
-            "max_files": 2, "max_checks": 5, "max_bytes": 32000}
+            "max_files": 2, "max_checks": 5, "max_bytes": 32000, "issue_retries": 0}
 
 
 def validate(settings):
     if settings.keys() - DEFAULTS.keys():
         raise ValueError("Unknown developer router setting")
+    if "issue_retries" in settings and (type(settings["issue_retries"]) is not int
+                                      or settings["issue_retries"] not in (1, 2)):
+        raise ValueError("Expected one or two corrections per issue")
     for name in ("standard", "advanced"):
         if name in settings and (not isinstance(settings[name], str)
                                  or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", settings[name])):

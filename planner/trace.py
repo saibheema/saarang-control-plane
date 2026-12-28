@@ -50,6 +50,7 @@ EXITS = {
     "compose_tests": "Generate the assigned executable checks using the local test drivers",
     "check_ui": "Validate JavaScript syntax, serializer behavior and real downloads before writing tests",
     "check_methods": "Compile each assigned method and execute in handoff order, stopping at the first failure",
+    "method_feedback": "Route the failed method to the developer within the approved correction limit",
     "integrate": "Verify the combined wave and all earlier acceptance checks before saving edits",
     "measure": "Measure every approved target with a protected probe and compare on the host",
     "review": "Accept the scoped change or stop with a concrete defect and a source location",
@@ -182,7 +183,7 @@ def history(db, scope, job, *, run_id=None, task_id=None):
     for step in steps:
         name = step["step"]
         actor = "planner"
-        if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
+        if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "method_feedback", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
                     "restore", "integrate", "merge_preview"):
             actor = "developer"
         elif name in ("review", "review_static"):

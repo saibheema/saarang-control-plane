@@ -219,6 +219,8 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
                         step.details["failed_check_ids"] = [checks[failure["index"]]["id"]]
             step.details["diagnostic"] = {"exit_code": None, "failures": [failure]}
             raise
+        if "browser_replay" in receipt:
+            step.details["browser_replay"] = receipt["browser_replay"]
         step.details.update(test=receipt["test"], output_digest=receipt["output_digest"],
                             test_timings=receipt.get("test_timings", []),
                             unit_count=receipt.get("unit_count", 0), acceptance_ids=receipt.get("acceptance_ids", []),
@@ -420,12 +422,23 @@ except Exception:
 print("SAARANG_CHECKS_PASSED")
 """
     started = time.monotonic()
-    result = sandbox(image, data, runner)
-    passed = (result.returncode == 0 and result.stdout.rstrip().rsplit("\n", 1)[-1]
-              == "SAARANG_CHECKS_PASSED")
     diagnostic = {}
-    if not passed:
+    for replay in range(2):
+        result = sandbox(image, data, runner)
+        passed = (result.returncode == 0 and result.stdout.rstrip().rsplit("\n", 1)[-1]
+                  == "SAARANG_CHECKS_PASSED")
+        if passed:
+            break
         report = failure_report(result, len(data["checks"]))
+        failure = report["failures"][0]
+        index = failure.get("index")
+        if (replay or not handoff.get("issue_retries") or index is None or index >= len(checks)
+                or handoff["checks"][index].get("id") != "A06"):
+            break
+        # Re-run the exact snapshot, edits, tests and image within the same attempt.
+        diagnostic["browser_replay"] = {"candidate": policy.digest(edits or snapshot), "failure": report,
+                                        "test_timings": test_timings(result.stdout, handoff["checks"])}
+    if not passed:
         diagnostic["diagnostic"] = locate_assertions(report, data["checks"], data["files"])
     return {"task": handoff["task"], "developer": handoff["developer"], "base": handoff["base_commit"],
             **diagnostic,

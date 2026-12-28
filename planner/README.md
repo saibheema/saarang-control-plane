@@ -330,6 +330,13 @@ browser and serializer test drivers, anchors the edits and verifies the combined
 Both calls receive the approved steps, deliverable, task-specific graph references and
 the snapshot, verification and timeline functions available within the task's read paths.
 The Python driver passes the snapshot and selected job ID to the JavaScript serializer.
+For a local build, a developer router with `issue_retries` set to 1 or 2 enables a
+per-issue correction limit. The approved schedule allows one initial proposal and the
+specified corrections for each acceptance method and the extra unit. A recurring failure
+on the same method counts against its own limit, even across proposals. A06 failures
+trigger one fresh sandbox execution of the same candidate before developer feedback.
+The trace records that execution separately from a new proposal. The protected suite
+and independent review still require the full candidate to pass.
 The host binds the additional unit to the name in the approved steps when supplied.
 The developer checks JavaScript syntax, the serializer and real Chromium downloads before
 the test-writing call. The host binds test bodies to the approved names, compiles each method

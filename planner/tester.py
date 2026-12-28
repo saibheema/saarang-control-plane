@@ -607,6 +607,8 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         raise PermissionError("Tester image changed")
     gate = {"task": "integration", "developer": "tester", "base_commit": handoffs[0]["base_commit"],
             "checks": checks, "unit_tests": units}
+    if len(handoffs) == 1 and handoffs[0].get("issue_retries"):
+        gate["issue_retries"] = handoffs[0]["issue_retries"]
 
     def security(state):
         with trace.step("security_scan", candidate=candidate, tasks=tasks) as step:
@@ -621,6 +623,8 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         with trace.step("test_wave", candidate=candidate, tasks=tasks, skills=versions) as step:
             receipt = developer.run_suite(grants, gate, files, {}, test, ("qa_read", "qa_test"))
             receipt["candidate"] = candidate
+            if "browser_replay" in receipt:
+                step.details["browser_replay"] = receipt["browser_replay"]
             step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"],
                                 test_timings=receipt["test_timings"])
             if not receipt["passed"]:

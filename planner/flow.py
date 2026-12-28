@@ -338,6 +338,7 @@ class Planner:
             execution = dispatch.schedule(draft, state["graph"])
             execution["developer_image"] = self.policy["images"]["developer"]
             developer = policy.resolve(self.db, self.scope, self.job["repository"], agent="developer")
+            routing = developer["grants"].get("dev_router", {}).get("settings") or {}
             execution["developer_policy_hash"] = policy.digest(developer)
             execution["delivery_policy_hash"] = policy.digest(
                 policy.resolve(self.db, self.scope, self.job["repository"], agent="delivery"))
@@ -347,6 +348,12 @@ class Planner:
             }
             for number, wave in enumerate(execution["waves"], 1):
                 for handoff in wave["handoffs"]:
+                    if routing.get("issue_retries") and self.grant("repo_read").get("local"):
+                        # An explicit local policy can budget independent acceptance failures.
+                        handoff["issue_retries"] = routing["issue_retries"]
+                        handoff["max_attempts"] = (len(handoff["checks"]) + 1) * (1 + routing["issue_retries"])
+                        handoff["pattern"] = "bounded_loop"
+                        handoff["stop"].append("same issue after approved corrections")
                     with self.trace.step("handoff", task_id=handoff["task"], wave=number,
                                          developer=handoff["developer"], checks=len(handoff["checks"]),
                                          max_attempts=handoff["max_attempts"], pattern=handoff["pattern"],

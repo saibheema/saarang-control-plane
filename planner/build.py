@@ -122,6 +122,20 @@ def save_browser_failure(trace, task, attempt, edits, failure):
     return Path(output.name).name
 
 
+def limit_issue(trace, handoff, step, issue):
+    """Count the original failure and unsuccessful corrections across restarts."""
+    limit = handoff.get("issue_retries")
+    if not limit:
+        return
+    count = trace.db.execute("""SELECT count(*) AS n FROM planner_steps
+        WHERE run_id=%s AND task_id=%s AND details->>'issue_key'=%s AND status='failed'""",
+                             (trace.run_id, handoff["task"], issue)).fetchone()["n"]
+    step.details.update(issue_key=issue, failed_corrections=count)
+    if count >= limit:
+        step.finish("failed", "issue_limit")
+        raise RuntimeError("Same issue remains after the approved corrections: " + issue)
+
+
 def export_candidate(model, skill, context, effort, trace, task, attempt, grants, quality, check):
     """One proposal with one bounded correction per phase. Only the combined candidate can pass."""
     source = context["source"]
@@ -213,6 +227,7 @@ If correcting, use the previous sections and the observed failure. Keep working 
                 failure = error.rejection.model_dump(exclude_none=True)
             step.details["failure"] = failure
             step.finish("failed", "ui_preflight")
+            limit_issue(trace, handoff, step, "ui:" + failure.get("stage", failure.get("code", "edit")))
             ui_data.update(previous_ui=product.model_dump(), observation=failure)
             context["prior_sections"] = {"ui": product.model_dump(), "observation": failure}
     else:
@@ -275,10 +290,10 @@ assertion. Never change expected behavior to match an implementation error.
                 preserve_baseline(handoff, source, edits)
                 units = discover_units(handoff, source, edits)
                 preview = {**handoff, "task_checks_only": True, "unit_tests": units}
-                for replay in range(2):
+                for replay in range(1 if handoff.get("issue_retries") else 2):
                     result = developer.run_suite(grants, preview, source, edits, context["protected_test"],
                                                  ("dev_read", "dev_write", "dev_test"), incremental=True)
-                    if result["passed"]:
+                    if handoff.get("issue_retries") or result["passed"]:
                         break
                     observation = result["diagnostic"]["failures"][0]
                     if observation.get("kind") != "timeout" and observation.get("browser_error") not in (
@@ -294,6 +309,8 @@ assertion. Never change expected behavior to match an implementation error.
                     check()
                 step.details.update(test_timings=result["test_timings"], candidate=result["candidate"],
                                     unit_tests=units)
+                if "browser_replay" in result:
+                    step.details["browser_replay"] = result["browser_replay"]
                 if result["passed"]:
                     step.details["acceptance_ids"] = result["acceptance_ids"]
                     return proposal, {"ui": product.model_dump(), "tests": bodies}
@@ -308,6 +325,7 @@ assertion. Never change expected behavior to match an implementation error.
             if any(item.get("browser_stage") for item in failure.get("failures", [])):
                 step.details["diagnostic_file"] = save_browser_failure(trace, task, attempt, edits, failure)
             step.finish("failed", "method_preflight")
+            limit_issue(trace, handoff, step, "method:" + (keys[index] if index is not None else "assembly"))
             test_data.update(previous_tests=bodies, observation=failure,
                              repair_keys=[keys[index]] if index is not None else keys)
             context["prior_sections"] = {"ui": product.model_dump(), "tests": bodies,
@@ -654,11 +672,16 @@ class Build:
                 task = handoff["task"]
                 read = set(handoff["read_paths"])
                 write = set(handoff["write_paths"])
+                issue_limit = handoff.get("issue_retries", 0)
+                expected = getattr(self, "routing", {}).get("issue_retries", 0) if self.spec.get("source") == "local" else 0
+                if issue_limit != expected or (issue_limit and handoff["max_attempts"] !=
+                                               (len(handoff["checks"]) + 1) * (issue_limit + 1)):
+                    raise PermissionError("Unapproved correction policy")
                 if (task in finished | batch or not set(handoff["depends_on"]) <= finished or
                         not write or not write <= read <= self.paths or self.protected & write or
                         write & reads or read & writes or handoff["base_commit"] != self.spec["commit"] or
                         handoff["developer_image"] != self.execution["developer_image"] or
-                        handoff["max_attempts"] not in (1, 2, 3) or not handoff["checks"]):
+                        (not issue_limit and handoff["max_attempts"] not in (1, 2, 3)) or not handoff["checks"]):
                     raise PermissionError("Invalid task scope, dependency or wave conflict")
                 reads.update(read)
                 writes.update(write)
@@ -902,6 +925,14 @@ class Build:
                                     candidate=receipt["candidate"]) as step:
                         step.details["diagnostic_file"] = save_browser_failure(
                             trace, task, state["attempt"], state["edits"], evidence["diagnostic"])
+                if handoff.get("issue_retries") and prior_sections:
+                    failed_index = evidence["diagnostic"]["failures"][0].get("index")
+                    if failed_index is not None:
+                        keys = [c["id"] for c in handoff["checks"]] + ["unit"]
+                        prior_sections.update(observation=evidence["diagnostic"], repair_keys=[keys[failed_index]])
+                        with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"]) as step:
+                            step.finish("failed", "sandbox_feedback")
+                            limit_issue(trace, handoff, step, "method:" + keys[failed_index])
                 failed = {f["index"] for f in evidence["diagnostic"]["failures"] if "index" in f}
                 if any(i in failed and check["test_case"] in tester.EXPORT_CASES.values()
                        for i, check in enumerate(handoff["checks"])):

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import unittest
 from uuid import uuid4
 from unittest.mock import patch
@@ -198,10 +199,31 @@ class Independent(unittest.TestCase):
         """Use fixed bytes as a control and exercise both developer calls through the CLI."""
         self.exercise_composer(False)
 
+    def test_a06_replay_uses_same_candidate_and_all_checks(self):
+        """Inject one transient failure, then run the actual sandbox with the same inputs."""
+        from . import developer
+        original = developer.sandbox
+        calls = []
+        def sandbox(image, data, runner):
+            if data.get("incremental") and len(data["checks"]) == 10:
+                calls.append((image, policy.digest(data), runner))
+                if len(calls) == 2:
+                    failure = {"exit_code": 1, "failures": [{"kind": "subprocess", "index": 5,
+                               "browser_stage": "page_load", "browser_case": 13, "browser_error": "aborted"}]}
+                    return subprocess.CompletedProcess([], 1, "SAARANG_FAILURE " + json.dumps(failure), "")
+            return original(image, data, runner)
+        with patch.object(developer, "sandbox", side_effect=sandbox):
+            self.exercise_composer(False, issue_retries=2)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[1], calls[2])
+        stage = next(s for s in self.trace()["steps"] if s["step"] == "check_methods" and s["status"] == "passed")
+        self.assertEqual(stage["details"]["browser_replay"]["candidate"], stage["details"]["candidate"])
+        self.assertEqual(len(stage["details"]["acceptance_ids"]), 9)
+
     def test_method_feedback_survives_attempt_boundary(self):
         self.exercise_composer(True)
 
-    def exercise_composer(self, retry):
+    def exercise_composer(self, retry, issue_retries=0):
         original = self.response
         test_calls = 0
         failed_body = """job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
@@ -281,7 +303,10 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
             return original(schema, data)
         self.response = response
         self.reject_first = False
-        self.cli("register-tool", "dev_router", "--settings", json.dumps({"advanced": "gpt-6.3-astra"}))
+        settings = {"advanced": "gpt-6.3-astra"}
+        if issue_retries:
+            settings["issue_retries"] = issue_retries
+        self.cli("register-tool", "dev_router", "--settings", json.dumps(settings))
         plan = self.plan()
         self.approve(plan["hash"])
         result = self.local_build(plan)
