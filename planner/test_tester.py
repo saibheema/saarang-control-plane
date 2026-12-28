@@ -6,15 +6,58 @@ import os
 import unittest
 from unittest.mock import patch
 
-from . import router, tester, tools
-from .workflow_fixture import EDITS, WorkflowFixture
+from . import build, router, tester, tools
+from .workflow_fixture import EDITS, SOURCE, WorkflowFixture
 
 
 class TesterTests(unittest.TestCase):
+    def test_negative_control_must_fail_the_actual_comparison(self):
+        handoff = {"checks": [{"id": "A1", "test_file": "test.py"}], "read_paths": ["saarang/ui/app.js"]}
+        case = tester.AcceptanceCase(check_id="A1", name="identity", driver="serializer",
+                                     inputs={"jobs": [{"id": 41}], "events": []}, expected={"job_id": 41},
+                                     defect="The revision came from another job.",
+                                     wrong_output={"job_id": 41, "revision": 3})
+        with self.assertRaisesRegex(ValueError, "accepts its negative control"):
+            tester.validate_acceptance(tester.AcceptancePlan(cases=[case]), handoff, "job_export")
+        case.expected["revision"] = 2
+        tester.validate_acceptance(tester.AcceptancePlan(cases=[case]), handoff, "job_export")
+        self.assertNotIn("PRIVATE", json.dumps(tester.difference({"id": 1}, {"id": "PRIVATE"})))
+
+    def test_correction_preserves_unrelated_tests_and_untouched_candidate_files(self):
+        handoff = {"write_paths": list(EDITS), "checks": [{"id": "A1", "test_file": "test_app.py",
+                                                           "test_case": "test_value"}]}
+        failures = [{"check_id": "A1"}]
+        prior = {**SOURCE, **EDITS, "app.py": "def value(): return 2\n"}
+        delta = build.Candidate(edits={"app.py": [{"before": "return 2", "after": "return 1"}]})
+        patch = build.correct_candidate(handoff, SOURCE, prior, delta, failures)
+        self.assertEqual(build.apply_edits(handoff, SOURCE, patch), EDITS)
+        delta = build.Candidate(edits={"test_app.py": [{"before": "value(), int", "after": "value(), object"}]})
+        with self.assertRaises(build.EditError):
+            build.correct_candidate(handoff, SOURCE, prior, delta, failures)
+
+    @unittest.skipUnless(os.getenv("SAARANG_TEST_DEVELOPER_IMAGE"), "Requires a local developer image")
+    def test_export_controls_reject_shared_positions_and_incomplete_history(self):
+        grants, files, _ = self.browser_inputs()
+        handoff = {"read_paths": list(files), "checks": [
+            {"id": "A04", "test_file": "test.py", "test_case": "test_export_revision_and_attempt_isolation"},
+            {"id": "A07", "test_file": "test.py", "test_case": "test_export_planner_identity_subtests"}]}
+        stages = tester.planner_stages({"planner/trace.py": Path("planner/trace.py").read_text()})
+        cases = tester.export_controls(handoff, stages)
+        tester.validate_acceptance(tester.AcceptancePlan(cases=cases), handoff, "job_export")
+        self.assertTrue({"test_plan", "test_plan_review", "test_acceptance"} <= set(stages))
+        self.assertEqual([row["stage"] for row in cases[1].expected["planner"]["timeline"]], stages)
+        for case in cases:
+            for document, passed in ((case.expected, True), (case.wrong_output, False)):
+                files["saarang/ui/app.js"] = ("// BEGIN JOB EXPORT\nfunction serializeJobExport() {return "
+                                               + json.dumps(document) + ";}\n// END JOB EXPORT")
+                actual = tester.observe_acceptance(grants, handoff, files, case)
+                self.assertIs(tester.accepts(case, actual), passed)
+
     def test_acceptance_plan_requires_covered_public_interfaces(self):
         handoff = {"checks": [{"id": "A1", "test_file": "test_app.py"}, {"id": "A2", "test_file": "test_app.py"}],
                    "read_paths": ["app.py", "test_app.py"]}
         case = tester.AcceptanceCase(check_id="A1", name="boundary", driver="python", expected=1,
+                                     defect="Return the old default.", wrong_output=0,
                                      inputs={"module": "app", "function": "value", "args": [], "kwargs": {}})
         with self.assertRaisesRegex(ValueError, "every assigned check"):
             tester.validate_acceptance(tester.AcceptancePlan(cases=[case]), handoff, None)
@@ -166,6 +209,42 @@ class TesterTests(unittest.TestCase):
 
 
 class TesterIntegration(WorkflowFixture):
+    def test_rejected_design_returns_to_tester_once_before_developer(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        finding = "A1 should also reject a doubled quantity."
+        reviews = []
+
+        def reply(schema, data):
+            result = respond(schema, data)
+            if schema == "AcceptanceReview":
+                reviews.append(data["fixtures"])
+                if len(reviews) == 1:
+                    return {"status": "block", "checks": ["A1"], "findings": [finding]}
+            if schema == "AcceptancePlan" and "correction" in data:
+                self.assertEqual(data["correction"]["findings"], [finding])
+                case = data["correction"]["previous_cases"][0]
+                result["cases"].append(dict(case, name="double", defect="Double the default quantity.", wrong_output=2))
+            if schema == "Candidate":
+                self.assertEqual(data["independent_tests"]["cases"], reviews[1]["cases"])
+            return result
+
+        self.response = reply
+        result = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertEqual(self.cli("build", "repo", self.job, checksum, "--db", self.journal), result)
+        steps = self.trace()["steps"]
+        self.assertEqual([s["status"] for s in steps if s["step"] == "test_plan_review"], ["blocked", "passed"])
+        self.assertEqual(sum(s["step"] == "implement" for s in steps), 1)
+        evidence, = result["verification"][0]["independent_acceptance"]
+        self.assertEqual(evidence["case_ids"], ["case_a1", "double"])
+        self.assertEqual(len(evidence["results"]), 2)
+        self.assertTrue(all(r["expected"] == r["observed"] == {"value": 1} for r in evidence["results"]))
+        self.db.execute("UPDATE planner_steps SET details=details #- '{results,1}' WHERE id=%s", (evidence["step_id"],))
+        self.assertEqual(self.trace()["metrics"]["verified"], 0)
+        with self.assertRaisesRegex(PermissionError, "acceptance evidence"):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+
     def test_quality_rejection_stops_before_the_first_developer_call(self):
         plan = self.plan()
         self.approve(plan["hash"])
@@ -180,8 +259,9 @@ class TesterIntegration(WorkflowFixture):
         with self.assertRaisesRegex(ValueError, "test design"):
             self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
         steps = self.trace()["steps"]
-        self.assertEqual(steps[-1]["step"], "test_plan_review")
-        self.assertEqual(steps[-1]["status"], "blocked")
+        self.assertEqual([s["status"] for s in steps if s["step"] == "test_plan_review"], ["blocked"])
+        self.assertEqual(steps[-1]["step"], "test_plan")
+        self.assertEqual(steps[-1]["status"], "failed")
         self.assertFalse(any(s["step"] == "implement" for s in steps))
         self.assertEqual(self.repo.writes, [])
 
@@ -239,8 +319,13 @@ class TesterIntegration(WorkflowFixture):
             self.cli("build", "repo", self.job, checksum, "--db", self.journal)
         self.cli("build", "repo", self.job, checksum, "--db", self.journal)
         self.assertEqual(attempts[0]["independent_tests"], attempts[1]["independent_tests"])
-        self.assertEqual(attempts[1]["failed_candidate"]["failures"],
-                         [{"check_id": "A1", "case": "case_a1", "issue": "incorrect_result"}])
+        self.assertIn("return 2", attempts[1]["source"]["app.py"])
+        feedback = attempts[1]["failed_candidate"]
+        failure, = feedback["failures"]
+        self.assertEqual((failure["check_id"], failure["case"], failure["issue"]), ("A1", "case_a1", "incorrect_result"))
+        self.assertEqual(failure["difference"], {"path": [], "expected": {"value": 1}, "observed": {"value": 2}})
+        step = next(s for s in self.trace()["steps"] if s["id"] == feedback["step_id"])
+        self.assertEqual(step["details"]["results"], [failure])
 
     def test_changed_reviewed_fixture_cannot_be_restored(self):
         plan = self.plan()
@@ -250,6 +335,19 @@ class TesterIntegration(WorkflowFixture):
             '{turn,reply,cases,0,expected}', '2') WHERE payload->>'step'='test_plan' AND phase='finished'""")
         with self.assertRaisesRegex(PermissionError, "independent test evidence"):
             self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+
+    def test_missing_or_unknown_saved_results_never_verify(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        original = self.db.execute("SELECT receipts::text AS saved FROM build_waves").fetchone()["saved"]
+        for field in ("0,review", "0,independent_acceptance", "1,security", "1,independent_cases",
+                      "1,metrics", "1,independent_acceptance,0,results,0", "1,passed"):
+            with self.subTest(field=field):
+                self.db.execute("UPDATE build_waves SET receipts=%s::jsonb #- %s::text[]", (original, field.split(",")))
+                self.assertEqual(self.trace()["metrics"]["verified"], 0)
+                with self.assertRaises(PermissionError):
+                    self.cli("build", "repo", self.job, checksum, "--db", self.journal)
 
     def test_scanner_blocks_before_suite_or_publication(self):
         checksum = self.plan()["hash"]

@@ -10,8 +10,8 @@ from saarang import project
 from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, limit_issues,
                     check_review_budget,
                     EditError, discover_units, edit_record, browser_failure)
-from .workflow_fixture import WorkflowFixture
-from . import router, spec, developer, images, policy, trace
+from .workflow_fixture import SOURCE, WorkflowFixture
+from . import router, spec, developer, images, policy, tester, trace
 
 
 class Builder(unittest.TestCase):
@@ -297,7 +297,12 @@ class Builder(unittest.TestCase):
         self.builder.check = unittest.mock.Mock()
         self.builder.spec["commit"] = "b"*40
         state = {"wave": 0, "files": {}, "edits": {"left.py": "new"}, "receipts": []}
-        with patch("planner.tester.verify", return_value={"passed": False, "candidate": "digest", "checks": 0}):
+        with self.assertRaisesRegex(PermissionError, "Incomplete task evidence"):
+            self.builder.integrate(state)
+        self.assertEqual(self.builder.db.execute.call_count, 1)
+        self.builder.db.reset_mock()
+        with patch.object(self.builder, "verify_tasks"), \
+                patch("planner.tester.verify", return_value={"passed": False, "candidate": "digest", "checks": 0}):
             with self.assertRaisesRegex(ValueError, "blocked"):
                 self.builder.integrate(state)
         self.assertEqual(self.builder.db.execute.call_count, 1)
@@ -433,6 +438,8 @@ class DeveloperIntegration(WorkflowFixture):
             if schema != "Candidate":
                 return answer
             attempts.append(data["failed_candidate"])
+            self.assertEqual(set(data["source"]), set(data["handoff"]["read_paths"]))
+            self.assertEqual([node["source_file"] for node in data["evidence"]], ["app.py"])
             contract = data["output_contract"]
             self.assertEqual(len(contract["acceptance_methods"]), count)
             self.assertEqual(contract["required_test_files"], ["test_app.py"])
@@ -465,6 +472,13 @@ class DeveloperIntegration(WorkflowFixture):
         steps = self.trace()["steps"]
         stages = [s for s in steps if s["step"] == "implement"]
         self.assertEqual(len(stages), expected_attempts)
+        mapping = stages[-1]["details"]["check_map"]
+        self.assertEqual(stages[-1]["details"]["changed_paths"], ["app.py", "test_app.py"])
+        self.assertEqual([item["check_id"] for item in mapping], [c["id"] for c in handoff["checks"]])
+        for item, check in zip(mapping, handoff["checks"]):
+            self.assertEqual(item["requirements"], check["covers"])
+            self.assertEqual(item["method"], check["test_case"])
+            self.assertEqual(item["fixtures"], ["case_" + check["id"].lower()])
         self.assertEqual(len([s for s in steps if s["step"] == "sandbox"]), 1)
         self.assertNotIn("PRIVATE", json.dumps([attempts, steps]))
         for index in range(1, expected_attempts):
@@ -530,7 +544,55 @@ class DeveloperIntegration(WorkflowFixture):
         with self.assertRaises(PermissionError):
             self.build(checksum)
         self.assertEqual(self.trace()["steps"][-1]["status"], "blocked")
+        self.assertFalse(any(s["step"] in ("sandbox", "review", "integrate") for s in self.trace()["steps"]))
         self.assertEqual(self.repo.writes, [])
+
+    def test_developer_cannot_replace_independent_expectations(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+
+        def replace_suite(schema, data):
+            answer = respond(schema, data)
+            if schema == "Candidate":
+                self.assertEqual(data["independent_tests"]["cases"][0]["expected"], 1)
+                answer["independent_tests"] = {"cases": []}
+            return answer
+
+        self.response = replace_suite
+        with self.assertRaisesRegex(ValueError, "exhausted"):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        steps = self.trace()["steps"]
+        self.assertEqual([s["details"]["validation"][0]["code"] for s in steps if s["step"] == "implement"],
+                         ["extra_field", "extra_field"])
+        self.assertFalse(any(s["step"] in ("sandbox", "review", "integrate") for s in steps))
+
+    def test_removing_existing_regression_blocks_before_execution(self):
+        original = SOURCE["test_app.py"] + "    def test_existing(self): self.assertIsInstance(value(), int)\n"
+        with patch.dict(SOURCE, {"test_app.py": original}):
+            checksum = self.plan()["hash"]
+            self.approve(checksum)
+            with self.assertRaisesRegex(ValueError, "exhausted"):
+                self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        steps = self.trace()["steps"]
+        self.assertEqual([s["details"]["validation"][0]["code"] for s in steps if s["step"] == "implement"],
+                         ["baseline_test_changed", "baseline_test_changed"])
+        self.assertFalse(any(s["step"] in ("sandbox", "review", "integrate") for s in steps))
+
+    def test_missing_independent_result_blocks_before_review(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        actual = tester.run_acceptance
+
+        def omit_result(*args):
+            receipt = actual(*args)
+            receipt["results"] = []
+            return receipt
+
+        with patch.object(tester, "run_acceptance", side_effect=omit_result), self.assertRaisesRegex(
+                PermissionError, "acceptance receipt"):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertFalse(any(s["step"] in ("review", "integrate", "test_wave") for s in self.trace()["steps"]))
 
     def test_failed_test_then_correction_keeps_only_the_verified_candidate(self):
         checksum = self.plan()["hash"]

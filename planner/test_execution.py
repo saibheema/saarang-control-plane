@@ -237,6 +237,8 @@ class Execution(WorkflowFixture):
                          "A09": "approvals"}[check["id"]]
                 cases.append({"check_id": check["id"], "name": "fixture_" + check["id"].lower(),
                               "driver": "download", "inputs": snapshot,
+                              "defect": "Always download the other job's document.",
+                              "wrong_output": json.loads(fixture_documents()[41 if job["id"] == 77 else 77]),
                               "expected": {field: document[field]}})
             return {"cases": cases}
         if schema == "NativeDraft":
@@ -303,6 +305,69 @@ class Independent(unittest.TestCase):
 
     def local_build(self, spec):
         return self.cli("build", "repo", self.job, spec["hash"], "--db", self.journal)
+
+    def test_frozen_order_and_history_controls_route_only_failed_cases(self):
+        """Drive synthetic records through both the serializer and independent browser gates."""
+        names = {"A04": "test_export_revision_and_attempt_isolation",
+                 "A07": "test_export_planner_identity_subtests"}
+        respond = self.response
+        self.reject_first = False
+        self.responses = ["corrected"]
+        attempts = []
+        # This fixture returns only the two collections under test. The UI still serves fixed downloads.
+        stub = """
+// BEGIN JOB EXPORT
+function serializeJobExport(input) {
+  const stale = true;
+  if (input.planner_timelines) {
+    const entries = input.planner_timelines[41].slice().reverse();
+    const timeline = entries.filter(row => !stale || row.stage !== "test_plan_review");
+    return {planner: {run_id: entries[0].run_id, timeline}};
+  }
+  const verification_history = input.events.slice(1).map(({detail}, i) => ({
+    ...detail, position: (stale && i >= 4 ? 1 : 0) ^ (Math.floor(i / 2) % 2)
+  }));
+  return {verification_history, evidence: {before: {checks: [false,true]}, after: {checks: [true,false]}}};
+}
+// END JOB EXPORT
+"""
+
+        def reply(schema, data):
+            if schema == "Candidate":
+                attempts.append(data)
+                if len(attempts) == 2:
+                    feedback = data["failed_candidate"]
+                    self.assertEqual([item["check_id"] for item in feedback["failures"]], ["A04", "A07"])
+                    self.assertEqual(feedback["failures"][0]["difference"]["path"], ["verification_history", 4, "position"])
+                    self.assertEqual(feedback["failures"][1]["difference"]["path"], ["planner", "timeline"])
+                    self.assertEqual(len(feedback["passed_cases"]), 9)
+                    self.assertEqual(attempts[0]["independent_tests"], data["independent_tests"])
+                    self.assertIn(stub, data["source"][UI])
+                    return {"edits": {UI: data["source"][UI].replace("const stale = true;", "const stale = false;")}}
+            answer = respond(schema, data)
+            if schema == "NativeDraft":
+                for check in answer["acceptance"]:
+                    if check["id"] in names:
+                        check["test_case"] = names[check["id"]]
+            if schema == "Candidate":
+                answer["edits"][UI] += stub
+                for key, name in names.items():
+                    answer["edits"][TEST] = answer["edits"][TEST].replace(CASES[key], name)
+            return answer
+
+        self.response = reply
+        plan = self.plan()
+        self.approve(plan["hash"])
+        result = self.local_build(plan)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(result["edits"][TEST], attempts[1]["source"][TEST])
+        self.assertEqual(self.review_count, 1)
+        receipt = result["verification"][0]
+        self.assertEqual(receipt["acceptance_ids"], sorted(CASES))
+        self.assertEqual(len(receipt["browser"]["downloads"]), 3)
+        self.assertEqual(len(receipt["independent_acceptance"][0]["results"]), 11)
+        self.assertEqual(self.local_build(plan), result)
 
     def test_export_contract_reaches_intake_before_source_read(self):
         graph = {"nodes": [{"id": "app", "source_file": UI}],

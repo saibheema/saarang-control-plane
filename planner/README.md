@@ -333,12 +333,19 @@ After approval, the tester designs independent input and expected-output fixture
 in the next wave. The reviewer checks coverage, expected outcomes and negative controls before
 the first developer call. The host validates data-only fixtures for approved Python functions
 or the configured browser profile. It binds the reviewed suite to the run, spec and handoff
-in the task event log. Missing or changed review evidence blocks implementation and recovery.
+in the task event log. Each fixture includes the predicted output of a specific faulty behavior.
+The same comparator must reject that output before a reviewer evaluates the example. An
+actionable rejection allows one revised design and a new review before development. Repeating a
+rejected design or receiving a second rejection stops the task.
 
 The developer receives a read-only copy of those fixtures. The host runs them in separate
 containers with the candidate's product files, comparing results against the original expected
 values outside the container. A failure identifies the check and fixture for correction within
-the approved attempt limit. The trace records the suite digest, candidate and case names.
+the approved attempt limit. Each acceptance receipt references the execution step. The trace
+links the requirement IDs and changed files to named tests and fixtures. It records the expected
+and observed value or a bounded summary and the first mismatched field. The developer receives
+the same failed candidate on retry and restart. The host retains untouched files and rejects
+changes to passing test methods and shared test helpers during these corrections.
 
 The developer graph routes the model, proposes scoped replacements and runs unit and
 acceptance tests. Invalid model output, missing tests or a failed check returns to routing within
@@ -349,8 +356,8 @@ Failed sandbox receipts retain the process exit code and up to four typed failur
 A zero-based test index refers to the handoff checks followed by the developer unit manifest.
 The runner can also report the test line and a subprocess exit code. The next attempt verifies
 the stored record against the run, task, sandbox attempt, candidate and output digest. The
-retry receives those facts and the approved source. Raw output, exception messages and failed
-replacement text stay out of the retry. Missing or malformed reports are recorded as failures.
+retry receives those facts and the approved source. The sandbox diagnostic excludes raw output
+and exception messages. Missing or malformed reports are recorded as failures.
 The original attempt limit still applies.
 
 Each developer request includes the exact writable paths and assigned acceptance methods.

@@ -32,13 +32,24 @@ def summarize(steps, timeline, verified, total, approved):
 
 
 def report(db, run_id, steps, timeline):
+    from . import policy
+
     run = db.execute("SELECT spec,approved_by FROM planner_runs WHERE id=%s", (run_id,)).fetchone()
     spec = run["spec"] or {}
     waves = spec.get("execution", {}).get("waves", [])
     verified = set()
+    integrated = {s["details"].get("receipts_digest") for s in steps
+                  if s["step"] == "integrate" and s["status"] == "passed"}
+    executions = {s["id"]: s["details"] for s in steps if s["step"] == "test_acceptance" and s["status"] == "passed"}
     for row in db.execute("SELECT wave,receipts FROM build_waves WHERE run_id=%s ORDER BY wave", (run_id,)):
+        if not row["receipts"] or policy.digest(row["receipts"]) not in integrated:
+            break
         qa = row["receipts"][-1]
-        if qa.get("passed") and qa.get("security", {}).get("passed"):
+        evidence = [item["independent_acceptance"] for item in row["receipts"][:-1]]
+        evidence.extend(qa["independent_acceptance"])
+        if any(executions.get(item["step_id"], {}).get("results") != item["results"] for item in evidence):
+            break
+        if qa.get("passed") is True and qa.get("security", {}).get("passed") is True:
             for handoff in waves[row["wave"]-1]["handoffs"]:
                 required = {item["id"] for item in handoff["checks"]}
                 if required <= set(qa.get("acceptance_ids", [])):

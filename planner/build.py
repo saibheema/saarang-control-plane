@@ -199,7 +199,7 @@ def export_methods(handoff, bodies):
 
 
 def save_diagnostic(trace, task, attempt, edits, failure):
-    """Keep a private diagnostic copy, never an approved checkpoint or a model input."""
+    """Keep a private candidate for diagnosis and verified, same-task corrections."""
     folder = versions.root() / "diagnostics"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     record = {"run": trace.run_id, "task": task, "attempt": attempt, "edits": edits,
@@ -902,31 +902,73 @@ def review_feedback(handoff, verdict, edits=None):
             "findings": reviewer.feedback(handoff, findings, edits)}
 
 
-def acceptance_feedback(receipt):
-    return {"issue": "Correct the failed frozen acceptance cases. Preserve their expected outcomes.",
-            "candidate": receipt["candidate"], "failures": receipt["failures"]}
-
-
 def resume_acceptance(trace, handoff, attempt, suite):
-    """Recover only failed fixtures belonging to this proposal and the reviewed suite."""
+    """Use the same persisted evidence for an immediate correction and after a restart."""
     row = trace.db.execute("""
-        SELECT r.details, p.details->>'candidate' AS candidate
+        SELECT r.id, p.attempt, p.details->>'candidate' AS candidate,
+               f.details->>'diagnostic_file' AS diagnostic, f.reason
         FROM planner_steps p JOIN planner_steps r ON r.run_id=p.run_id AND r.task_id=p.task_id
-        WHERE p.run_id=%s AND p.task_id=%s AND p.step='implement' AND p.attempt=%s
+        LEFT JOIN planner_steps f ON f.run_id=r.run_id AND f.task_id=r.task_id
+          AND f.step='method_feedback' AND f.details->>'acceptance_step'=r.id::text
+        WHERE p.run_id=%s AND p.task_id=%s AND p.step='implement' AND p.attempt<=%s
           AND r.id>p.id AND r.step='test_acceptance' AND r.status='failed'
           AND r.details->>'gate'='developer' AND r.reason='independent_acceptance_failed'
+          AND r.details->>'candidate'=p.details->>'candidate'
+          AND NOT EXISTS (SELECT 1 FROM planner_steps later WHERE later.run_id=p.run_id AND later.task_id=p.task_id
+                          AND later.step='implement' AND later.id>p.id AND later.status='passed')
         ORDER BY r.id DESC LIMIT 1
     """, (trace.run_id, handoff["task"], attempt)).fetchone()
     if not row:
         return None
-    details = row["details"]
-    cases = {case["name"]: case["check_id"] for case in suite["cases"]}
-    if (not row["candidate"] or details.get("candidate") != row["candidate"]
-            or details.get("suite_digest") != suite["digest"] or not details.get("failures")
-            or any(cases.get(item["case"]) != item["check_id"] or
-                   not re.fullmatch(r"[a-z_]{1,64}", item["issue"]) for item in details["failures"])):
-        raise PermissionError("Invalid independent acceptance feedback")
-    return acceptance_feedback(details)
+    if row["reason"] == "issue_limit":
+        raise RuntimeError("Independent acceptance correction limit reached")
+    results = tester.acceptance_evidence(trace.db, trace.run_id, handoff, suite, row["candidate"],
+                                         "developer", row["id"], "failed")
+    failures = [result for result in results if not result["passed"]]
+    if not failures or not re.fullmatch(r"[a-zA-Z0-9_-]+\.json", row["diagnostic"] or ""):
+        raise PermissionError("Missing independent correction evidence")
+    return {"issue": "Correct the failed frozen cases using anchored edits against the supplied candidate.",
+            "candidate": row["candidate"], "failures": failures, "step_id": row["id"],
+            "passed_cases": [result["case"] for result in results if result["passed"]],
+            "correction_file": row["diagnostic"], "attempt": row["attempt"]}
+
+
+def correction_source(trace, handoff, source, feedback):
+    path = versions.root() / "diagnostics" / feedback["correction_file"]
+    if path.is_symlink() or not path.is_file():
+        raise PermissionError("Missing independent correction candidate")
+    record = json.loads(path.read_text())
+    edits = record["edits"]
+    if (record["run"] != trace.run_id or record["task"] != handoff["task"]
+            or record["attempt"] != feedback["attempt"] or policy.digest(edits) != feedback["candidate"]
+            or not set(edits) <= set(handoff["write_paths"])):
+        raise PermissionError("Independent correction candidate changed")
+    return {**source, **edits}
+
+
+def correct_candidate(handoff, source, prior, response, failures):
+    """Retain all untouched files, passing tests, unit tests and shared test helpers."""
+    changed = apply_edits(handoff, prior, response)
+    failed = {item["check_id"] for item in failures}
+    for path in {check["test_file"] for check in handoff["checks"]} & changed.keys():
+        allowed = {check["test_case"] for check in handoff["checks"]
+                   if check["test_file"] == path and check["id"] in failed}
+        def retained(text):
+            tree = ast.parse(text)
+            for cls in tree.body:
+                if isinstance(cls, ast.ClassDef):
+                    for method in cls.body:
+                        if isinstance(method, ast.FunctionDef) and method.name in allowed:
+                            method.body = []
+            return ast.dump(tree)
+        try:
+            if retained(prior[path]) != retained(changed[path]):
+                raise EditError("baseline_test_changed", handoff["write_paths"].index(path))
+        except SyntaxError as error:
+            raise syntax_error(error, handoff["write_paths"].index(path)) from None
+    updated = {**prior, **changed}
+    return export_patch(handoff, source, {path: updated[path] for path in handoff["write_paths"]
+                                          if updated[path] != source[path]})
 
 
 def resume_review(trace, handoff, attempt):
@@ -1304,19 +1346,17 @@ class Build:
 
     def check_independent_receipt(self, db, handoff, candidate, receipt, gate):
         suite = tester.acceptance_snapshot(db, self.run_id, handoff, self.browser_profile)
-        match = db.execute("""SELECT details FROM planner_steps WHERE run_id=%s AND task_id=%s
-            AND step='test_acceptance' AND status='passed' AND details->>'gate'=%s
-            AND details->>'candidate'=%s ORDER BY id DESC LIMIT 1""",
-            (self.run_id, handoff["task"], gate, candidate)).fetchone()
-        if (not suite or not match or not isinstance(receipt, dict)
+        if (not suite or not isinstance(receipt, dict) or type(receipt.get("step_id")) is not int
                 or receipt.get("passed") is not True or receipt.get("failures") != []
                 or receipt.get("gate") != gate or receipt.get("candidate") != candidate
                 or receipt.get("suite_digest") != suite["digest"]
-                or receipt.get("case_ids") != [case["name"] for case in suite["cases"]]
-                or match["details"]["suite_digest"] != suite["digest"]
-                or match["details"]["case_ids"] != receipt["case_ids"]
-                or match["details"]["acceptance_ids"] != [c["id"] for c in handoff["checks"]]):
+                or receipt.get("case_ids") != [case["name"] for case in suite["cases"]]):
             raise PermissionError("Missing or mismatched independent acceptance evidence")
+        results = tester.acceptance_evidence(db, self.run_id, handoff, suite, candidate, gate,
+                                             receipt["step_id"], "passed")
+        digest = policy.digest([receipt["step_id"], gate, candidate, suite["digest"], results])
+        if receipt.get("results_digest") != digest or policy.digest(receipt.get("results")) != policy.digest(results):
+            raise PermissionError("Changed independent acceptance receipt")
 
     def check_browser_receipt(self, db, handoff, files, edits, receipt):
         if self.browser_profile != "job_export":
@@ -1350,7 +1390,7 @@ class Build:
                 AND step IN ('review','review_static') AND status='blocked' AND details->>'candidate'=%s""",
                 (self.run_id, task, receipt["candidate"])).fetchone():
                 raise PermissionError("Reviewer rejected this checkpoint")
-            if (not set(edits) <= set(handoff["write_paths"]) or not receipt["passed"]
+            if (not set(edits) <= set(handoff["write_paths"]) or receipt["passed"] is not True
                     or receipt.get("source_digest") != policy.digest(source)
                     or receipt["candidate"] != policy.digest(edits)
                     or receipt["base"] != handoff["base_commit"] or receipt["task"] != task
@@ -1363,7 +1403,7 @@ class Build:
             self.check_browser_receipt(db, handoff, files, edits, receipt)
             self.check_independent_receipt(db, handoff, receipt["candidate"],
                                            receipt.get("independent_acceptance"), "developer")
-            if "review" in receipt and (not receipt["review"]["passed"] or
+            if "review" in receipt and (receipt["review"]["passed"] is not True or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
             step.details.update(candidate=receipt["candidate"], reviewed="review" in receipt)
@@ -1376,6 +1416,11 @@ class Build:
             trace.memory = Memory(db, self.run_id, "developer", task_id=task)
             source = {path: files[path] for path in handoff["read_paths"]}
             self.check(db)
+            nodes = next(item["nodes"] for item in self.spec["tasks"] if item["id"] == task)
+            evidence = [node for node in self.spec["evidence"]
+                        if node["id"] in nodes and node["source_file"] in source]
+            if {node["id"] for node in evidence} != set(nodes):
+                raise PermissionError("Incomplete task graph handoff")
             suite = tester.acceptance_snapshot(db, self.run_id, handoff, self.browser_profile)
             if not suite:
                 raise PermissionError("Require independently reviewed tests before implementation")
@@ -1411,12 +1456,14 @@ class Build:
                 with trace.step("implement", task_id=task, developer=handoff["developer"],
                                 route=route, skills=versions, attempt_number=state["attempt"]) as step:
                     context = {
-                        "handoff": handoff, "source": source,
+                        "handoff": handoff, "source": source, "evidence": evidence,
                         "independent_tests": suite,
                         "failed_candidate": state["previous"], "protected_test": self.test,
                         "metrics": self.spec["metrics"],
                         "output_contract": candidate_contract(handoff),
                     }
+                    step.details.update(handoff_digest=policy.digest(handoff), graph_nodes=len(nodes),
+                                        source_paths=sorted(source), checks=[c["id"] for c in handoff["checks"]])
                     if self.browser_profile == "job_export":
                         context["browser_contract"] = tester.browser_guidance()
                         if prior_sections:
@@ -1430,6 +1477,8 @@ class Build:
                         step.details["validation"] = records
                         step.finish("failed", reason)
                         previous = state["previous"] or {}
+                        if "correction_file" in previous:
+                            return {"retry": True, "previous": {**previous, "validation": records}}
                         return {"retry": True, "previous": {
                             "issue": "Correct the rejected fields and return a complete new candidate. "
                                      "Keep every acceptance test and a distinct new developer unit test.",
@@ -1438,15 +1487,24 @@ class Build:
                         }}
 
                     try:
-                        if self.browser_profile == "job_export" and export_sections(handoff, source):
-                            nodes = next(item["nodes"] for item in self.spec["tasks"] if item["id"] == task)
-                            context["evidence"] = [node for node in self.spec["evidence"]
-                                                   if node["id"] in nodes and node["source_file"] in source]
-                            if {node["id"] for node in context["evidence"]} != set(nodes):
-                                raise PermissionError("Incomplete task graph handoff")
-                            step.details.update(handoff_digest=policy.digest(handoff),
-                                                graph_nodes=len(nodes), source_paths=sorted(source),
-                                                checks=[c["id"] for c in handoff["checks"]])
+                        previous = state["previous"] or {}
+                        if "correction_file" in previous:
+                            prior = correction_source(trace, handoff, source, previous)
+                            context["source"] = prior
+                            context["failed_candidate"] = {key: value for key, value in previous.items()
+                                                           if key != "correction_file"}
+                            context["task_feed"] = trace.memory.task_feed(handoff)
+                            context["output_contract"].update(
+                                required_test_files=[], unit_requirement="Keep the existing unit tests intact.",
+                                preflight="Use the supplied failed candidate as the edit base. Return only changed "
+                                          "fragments. Keep all passing methods and helpers intact. Only correct a "
+                                          "failed check's own test when its expectation contradicts the contract.")
+                            step.details["correction_step"] = previous["step_id"]
+                            delta = model.structured(Candidate, skill + "\nThis is a targeted correction. "
+                                                     "Follow output_contract for retained tests and edit only "
+                                                     "the failing behavior in source.", context, effort=route["effort"])
+                            response = correct_candidate(handoff, source, prior, delta, previous["failures"])
+                        elif self.browser_profile == "job_export" and export_sections(handoff, source):
                             if self.reuse:
                                 response = reuse_export(model, skill, context, route["effort"], trace,
                                                         task, state["attempt"], self.grants, self.quality["tester"],
@@ -1487,6 +1545,12 @@ class Build:
                         preserve_baseline(handoff, source, edits)
                         units = discover_units(handoff, source, edits)
                         step.details["unit_count"] = len(units)
+                        step.details["changed_paths"] = sorted(edits)
+                        step.details["check_map"] = [
+                            {"check_id": check["id"], "requirements": check["covers"],
+                             "test_file": check["test_file"], "method": check["test_case"],
+                             "fixtures": [case["name"] for case in suite["cases"] if case["check_id"] == check["id"]]}
+                            for check in handoff["checks"]]
                     except EditError as error:
                         return reject("invalid_edit", [error.rejection])
                     return {"edits": edits, "units": units, "retry": False,
@@ -1507,7 +1571,7 @@ class Build:
                     if not feedback:
                         raise
                     return {"retry": True, "previous": feedback}
-                if receipt["passed"]:
+                if receipt["passed"] is True:
                     if self.browser_profile == "job_export":
                         with trace.step("browser_gate", task_id=task, candidate=receipt["candidate"],
                                         attempt_number=state["attempt"]) as step:
@@ -1538,11 +1602,15 @@ class Build:
                     independent = tester.run_acceptance(db, self.run_id, self.quality["tester"], handoff,
                                                         {**files, **state["edits"]}, receipt["candidate"], "developer")
                     if not independent["passed"]:
-                        with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"]) as step:
+                        with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"],
+                                        acceptance_step=independent["step_id"]) as step:
+                            step.details["diagnostic_file"] = save_diagnostic(
+                                trace, task, state["attempt"], state["edits"], independent["failures"])
                             step.finish("failed", "independent_acceptance_failed")
                             limit_issues(trace, handoff, step, sorted({
                                 "acceptance:" + item["check_id"] for item in independent["failures"]}))
-                        return {"retry": True, "previous": acceptance_feedback(independent)}
+                        return {"retry": True, "previous": resume_acceptance(trace, handoff, state["attempt"], suite)}
+                    self.check_independent_receipt(db, handoff, receipt["candidate"], independent, "developer")
                     receipt["independent_acceptance"] = independent
                     result = {"edits": state["edits"], "receipt": {**state["receipt"], **receipt}, "retry": False}
                     self.checkpoint(db, handoff, source, result)
@@ -1690,29 +1758,53 @@ class Build:
                                     (self.run_id,)).fetchall()
             units = [unit for row in prior for receipt in row["receipts"][:-1] for unit in receipt["unit_tests"]]
             units.extend(unit for receipt in state["receipts"] for unit in receipt["unit_tests"])
-            if any(not receipt["review"]["passed"] or receipt["review"]["candidate"] != receipt["candidate"]
-                   for receipt in state["receipts"]):
-                raise ValueError("Wave requires reviewed candidates")
+            self.verify_tasks(number, state["files"], state["edits"], state["receipts"])
             files = {**state["files"], **state["edits"]}
             receipt = tester.verify(self.db, self.run_id, self.quality["tester"], *self.instructions["tester"],
                                     handoffs, files, units, self.metrics, number == len(self.waves))
-            if not receipt["passed"]:
+            if receipt["passed"] is not True:
                 raise ValueError("Combined wave blocked. Inspect the tester trace.")
-            step.details.update(checks=receipt["checks"], candidate=policy.digest(files))
+            receipts = [*state["receipts"], receipt]
+            step.details.update(checks=receipt["checks"], candidate=policy.digest(files),
+                                receipts_digest=policy.digest(receipts))
             self.snapshot()
             self.verify_wave(number, files, receipt)
             self.db.execute("""INSERT INTO build_waves(run_id,wave,edits,digest,receipts)
                                VALUES (%s,%s,%s,%s,%s)""",
                             (self.run_id, number, Jsonb(state["edits"]), policy.digest(state["edits"]),
-                             Jsonb([*state["receipts"], receipt])))
+                             Jsonb(receipts)))
         return {"wave": number, "files": {**state["files"], **state["edits"]}}
+
+    def verify_tasks(self, number, files, edits, receipts):
+        tasks = self.waves[number - 1]["handoffs"]
+        if len(tasks) != len(receipts):
+            raise PermissionError("Incomplete task evidence")
+        for task, receipt in zip(tasks, receipts):
+            scoped = {path: edits[path] for path in task["write_paths"] if path in edits}
+            candidate = policy.digest(scoped)
+            review = receipt.get("review", {})
+            if (receipt.get("task") != task["task"] or receipt.get("base") != self.spec["commit"]
+                    or receipt.get("passed") is not True or receipt.get("candidate") != candidate
+                    or review.get("passed") is not True or review.get("candidate") != candidate
+                    or review.get("findings") != [] or receipt.get("unit_count") != len(receipt["unit_tests"])
+                    or receipt.get("acceptance_ids") != [check["id"] for check in task["checks"]]):
+                raise PermissionError("Incomplete task verification or review")
+            self.check_independent_receipt(self.db, task, candidate, receipt.get("independent_acceptance"), "developer")
+            self.check_browser_receipt(self.db, task, files, scoped, receipt)
+            stages = self.db.execute("""SELECT step FROM planner_steps WHERE run_id=%s AND task_id=%s
+                AND details->>'candidate'=%s AND step IN ('sandbox','review_static','review')
+                AND status='passed'""", (self.run_id, task["task"], candidate))
+            if {item["step"] for item in stages} != {"sandbox", "review_static", "review"}:
+                raise PermissionError("Missing task verification or review step")
 
     def verify_wave(self, number, files, receipt):
         checks = [c for wave in self.waves[:number] for task in wave["handoffs"] for c in task["checks"]]
         candidate = policy.digest(files)
         if receipt.get("candidate") != candidate:
             raise PermissionError("Verification receipt is stale for this snapshot")
-        if not receipt.get("passed") or receipt.get("acceptance_ids") != [c["id"] for c in checks]:
+        if (receipt.get("passed") is not True or receipt.get("security", {}).get("passed") is not True
+                or receipt.get("base") != self.spec["commit"] or receipt.get("developer_image") != self.execution["developer_image"]
+                or receipt.get("acceptance_ids") != [c["id"] for c in checks]):
             raise PermissionError("Missing or mismatched verification receipt")
         tasks = [task for wave in self.waves[:number] for task in wave["handoffs"]]
         independent = receipt.get("independent_acceptance")
@@ -1721,6 +1813,15 @@ class Build:
         for task, evidence in zip(tasks, independent):
             self.check_independent_receipt(self.db, task, candidate, evidence, "qa")
         profile = policy.require(self.quality["tester"], "qa_test", "tool")
+        if receipt.get("test") != profile["test_file"]:
+            raise PermissionError("Missing protected regression evidence")
+        if number == len(self.waves):
+            scenarios = receipt.get("independent_cases", {})
+            metrics = receipt.get("metrics", [])
+            if (set(scenarios) != {task["task"] for task in tasks} or not all(scenarios.values())
+                    or not receipt.get("scenario_digest") or len(metrics) != len(self.metrics)
+                    or any(metric.get("passed") is not True for metric in metrics)):
+                raise PermissionError("Missing final scenario or metric evidence")
         if number == len(self.waves) and (profile.get("browser") or
                 any(c["test_case"] in tester.EXPORT_CASES.values() for c in checks)):
             match = self.db.execute("""SELECT details FROM planner_steps
@@ -1767,8 +1868,13 @@ class Build:
             for number, row in enumerate(saved, 1):
                 if row["wave"] != number or number > len(self.waves) or policy.digest(row["edits"]) != row["digest"]:
                     raise ValueError("Invalid saved wave")
+                self.verify_tasks(number, files, row["edits"], row["receipts"][:-1])
                 files.update(row["edits"])
                 self.verify_wave(number, files, row["receipts"][-1])
+                if not self.db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND step='integrate'
+                        AND status='passed' AND details->>'wave'=%s AND details->>'receipts_digest'=%s""",
+                        (self.run_id, str(number), policy.digest(row["receipts"]))).fetchone():
+                    raise PermissionError("Saved integration evidence changed")
             if len(saved) < len(self.waves):
                 graph = StateGraph(State)
                 graph.add_node("implement", self.run_wave)

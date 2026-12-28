@@ -23,6 +23,8 @@ class AcceptanceCase(BaseModel):
     driver: Literal["python", "serializer", "download", "reject"]
     inputs: dict[str, JsonValue]
     expected: JsonValue
+    defect: str = Field(min_length=8, max_length=300)
+    wrong_output: JsonValue
 
 
 class AcceptancePlan(BaseModel):
@@ -37,10 +39,17 @@ class AcceptanceReview(BaseModel):
     findings: list[str] = Field(max_length=10)
 
 
+def accepts(case, actual):
+    if case.driver == "python":
+        return policy.digest(actual) == policy.digest(case.expected)
+    return matches_fields(actual, case.expected)
+
+
 def validate_acceptance(plan, handoff, browser):
     """Only inert fixtures for approved public interfaces are allowed in the independent suite."""
     checks = {c["id"] for c in handoff["checks"]}
-    if {c.check_id for c in plan.cases} != checks or len({c.name for c in plan.cases}) != len(plan.cases):
+    if (len(checks) != len(handoff["checks"]) or {c.check_id for c in plan.cases} != checks
+            or len({c.name for c in plan.cases}) != len(plan.cases)):
         raise ValueError("Require distinct fixtures covering every assigned check")
     if len(json.dumps(plan.model_dump(), allow_nan=False).encode()) > 128000:
         raise ValueError("Acceptance fixtures exceed the size limit")
@@ -67,8 +76,12 @@ def validate_acceptance(plan, handoff, browser):
                 raise ValueError("Require concrete observable fields")
             if case.driver == "reject" and case.expected != {"alerts": 1, "downloads": 0}:
                 raise ValueError("Require exactly one alert and no download")
-            if case.driver == "download" and "saarang/ui/index.html" not in handoff["read_paths"]:
+            if case.driver in ("download", "reject") and "saarang/ui/index.html" not in handoff["read_paths"]:
                 raise PermissionError("Browser fixture requires the approved page")
+            if not isinstance(case.wrong_output, dict):
+                raise ValueError("Require a synthetic incorrect document or rejection observation")
+        if not case.defect.strip() or accepts(case, case.wrong_output):
+            raise ValueError("Independent fixture accepts its negative control: " + case.name)
 
 
 def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
@@ -84,12 +97,41 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
     """, (run_id, task)).fetchall()
     if not rows:
         return None
+    if not db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND step='approve'
+                         AND status='passed' AND id<%s""", (run_id, rows[0]["id"])).fetchone():
+        raise PermissionError("Independent tests require prior plan approval")
+    if len(rows) > 4:
+        raise PermissionError("Ambiguous independent test review")
+    first = reviewed_design(rows[:2], run_id, handoff, browser)
+    if first.get("rejected"):
+        if len(rows) == 2:
+            if allow_pending:
+                return first
+            raise PermissionError("Independent test design is still rejected")
+        current = reviewed_design(rows[2:], run_id, handoff, browser)
+        if (rows[2]["details"].get("revises") != rows[1]["id"] or current["digest"] == first["digest"]
+                or current.get("rejected")):
+            raise PermissionError("Independent test design correction failed")
+    elif len(rows) > 2:
+        raise PermissionError("Cannot replace an approved independent test design")
+    else:
+        current = first
+    if current.get("pending") and not allow_pending:
+        raise PermissionError("Independent test review incomplete")
+    if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
+                     AND step='implement' AND id<%s""", (run_id, task, rows[-1]["id"])).fetchone():
+        raise PermissionError("Independent tests must precede implementation")
+    return current
+
+
+def reviewed_design(rows, run_id, handoff, browser):
     stages = [row["step"] for row in rows]
-    if stages != ["test_plan", "test_plan_review"] and not (allow_pending and stages == ["test_plan"]):
+    if stages not in (["test_plan", "test_plan_review"], ["test_plan"]):
         raise PermissionError("Missing or ambiguous independent test review")
     for row, role, schema in zip(rows, ("tester", "reviewer"), ("AcceptancePlan", "AcceptanceReview")):
-        if (row["status"] != "passed" or not row["approved_by"] or
-                policy.digest(row["payload"]) != row["digest"] or row["payload"]["status"] != "passed" or
+        if (row["status"] not in (("passed", "blocked") if role == "reviewer" else ("passed",))
+                or not row["approved_by"] or policy.digest(row["payload"]) != row["digest"]
+                or row["payload"]["status"] != row["status"] or
                 row["details"].get("handoff_digest") != policy.digest(handoff) or
                 row["details"].get("spec_hash") != row["spec_hash"]):
             raise PermissionError("Unverified independent test evidence")
@@ -99,29 +141,34 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
             raise PermissionError("Changed independent test reply")
     design = rows[0]
     plan = AcceptancePlan.model_validate(design["payload"]["turn"]["reply"])
+    if browser == "job_export":
+        plan.cases.extend(export_controls(handoff, design["details"]["planner_stages"]))
     validate_acceptance(plan, handoff, browser)
     digest = policy.digest([run_id, design["spec_hash"], handoff, plan.model_dump()])
+    if design["details"].get("rejected_controls") != [case.name for case in plan.cases]:
+        raise PermissionError("Missing independent negative-control evidence")
     if any(row["details"].get("suite_digest") != digest or row["payload"].get("suite_digest") != digest
            for row in rows):
         raise PermissionError("Independent test review does not match the approved suite")
     if len(rows) == 1:
-        return {"digest": digest, "cases": plan.model_dump()["cases"], "pending": True}
+        return {"digest": digest, "cases": plan.model_dump()["cases"], "pending": True,
+                "revises": design["details"].get("revises")}
     review = rows[1]
     verdict = AcceptanceReview.model_validate(review["payload"]["turn"]["reply"])
     checks = [c["id"] for c in handoff["checks"]]
-    if verdict.status != "pass" or verdict.findings or verdict.checks != checks:
+    if review["status"] == "blocked" and verdict.status == "block" and verdict.findings:
+        return {"digest": digest, "rejected": review["id"], "findings": verdict.findings,
+                "cases": design["payload"]["turn"]["reply"]["cases"]}
+    if review["status"] != "passed" or verdict.status != "pass" or verdict.findings or verdict.checks != checks:
         raise PermissionError("Independent test review does not match the approved suite")
-    if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
-                     AND step='implement' AND id<%s""", (run_id, task, review["id"])).fetchone():
-        raise PermissionError("Independent tests must precede implementation")
-    return {"digest": digest, "cases": plan.model_dump()["cases"]}
+    return {"digest": digest, "cases": plan.model_dump()["cases"], "design_step": design["id"]}
 
 
 def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check):
     """Design tests from the approved contract, then review them under the separate reviewer grant."""
     browser = policy.require(quality["tester"], "qa_test", "tool").get("browser")
     saved = acceptance_snapshot(db, run_id, handoff, browser, allow_pending=True)
-    if saved and not saved.get("pending"):
+    if saved and not saved.get("pending") and not saved.get("rejected"):
         return saved
     task = handoff["task"]
     if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
@@ -136,11 +183,16 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
     if browser == "job_export":
         data["planner_stages"] = planner_stages(source)
     trace = Trace(db, run_id)
-    if saved:
+    if saved and saved.get("rejected"):
+        details["revises"] = saved["rejected"]
+        data["correction"] = {"findings": saved["findings"], "previous_cases": saved["cases"]}
+    elif saved:
         data["fixtures"] = {"cases": saved["cases"]}
         details["suite_digest"] = saved["digest"]
+        if saved.get("revises"):
+            details["revises"] = saved["revises"]
     for role, stage in (("tester", "test_plan"), ("reviewer", "test_plan_review")):
-        if saved and role == "tester":
+        if saved and saved.get("pending") and role == "tester":
             continue
         check()
         grants = quality[role]
@@ -163,11 +215,23 @@ as inputs. Use download for a real button click, reject for an alert and no down
 For download and serializer expected is a nonempty subset of JSON fields with full ordered lists.
 Use {error:true} for a serializer rejection. Use the actual history stage names. Include reversed
 check order with distinct verdicts and a valid multi-stage planner timeline when applicable.
+For EVERY case, describe one plausible implementation defect in defect. Supply wrong_output,
+the concrete synthetic JSON result that defect would produce on these exact inputs. Keep
+unrelated values correct. It must fail the same comparison as the actual result would.
+For browser or serializer cases use an object. Include kind on every displayed journal event.
+On correction, resolve each review finding and retain valid fixtures. Return the complete revised set.
 """, context, effort="high")
                 validate_acceptance(plan, handoff, browser)
+                if browser == "job_export":
+                    step.details["planner_stages"] = data["planner_stages"]
+                    plan.cases.extend(export_controls(handoff, data["planner_stages"]))
+                    validate_acceptance(plan, handoff, browser)
                 data["fixtures"] = plan.model_dump()
                 details["suite_digest"] = policy.digest([run_id, spec_hash, handoff, data["fixtures"]])
-                step.details.update(suite_digest=details["suite_digest"], case_ids=[c.name for c in plan.cases])
+                if saved and saved["digest"] == details["suite_digest"]:
+                    raise ValueError("Independent test design repeated a rejected suite")
+                names = [case.name for case in plan.cases]
+                step.details.update(suite_digest=details["suite_digest"], case_ids=names, rejected_controls=names)
             else:
                 review = model.structured(AcceptanceReview, skill + """
 This is test_plan_review. There is no candidate yet. Give actionable findings by fixture and
@@ -175,7 +239,9 @@ check ID, with a concrete counterexample and expected result, without file or li
 Review the proposed fixtures before implementation. Compare every check with its approved
 given, when and expect. Check exact values, isolation, failure cases, public interfaces and
 whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
-unexecutable fixtures. Return checks in handoff order. Pass only with an empty findings list.
+unexecutable fixtures. For each case verify that the stated defect realistically produces
+wrong_output on the same inputs and differs on the required behavior. Reject unrelated
+or arbitrary differences. Return checks in handoff order. Pass only with an empty findings list.
 """, context, effort="high")
                 if review.status != "pass" or review.findings or review.checks != [c["id"] for c in handoff["checks"]]:
                     step.details["finding_count"] = len(review.findings)
@@ -184,6 +250,8 @@ unexecutable fixtures. Return checks in handoff order. Pass only with an empty f
                     step.details["decision"] = "pass"
             check()
         if step.status == "blocked":
+            if review.status == "block" and review.findings and "revises" not in details:
+                return design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructions, check)
             raise ValueError("Independent test design requires correction before implementation")
     return acceptance_snapshot(db, run_id, handoff, browser)
 
@@ -620,6 +688,48 @@ def planner_stages(source):
     return sorted(set(ast.literal_eval(exits)) | {"control", "delivery"})
 
 
+def export_controls(handoff, stages):
+    """Add known regression examples to the agent fixtures for the matching public contracts."""
+    checks = {c["test_case"]: c["id"] for c in handoff["checks"]}
+    job = dict(id=41, revision=2, state="complete", attempt=1, ticket="story:fixture")
+    build = dict(id=7, job=41, revision=2, attempt=1, kind="building", stage="developer",
+                 status="running", run_id="a"*64, created=1700000007)
+    cases = []
+    if check := checks.get("test_export_revision_and_attempt_isolation"):
+        events = [build]
+        history = []
+        for phase, results in (("baseline", [("A", False), ("B", True)]),
+                               ("candidate", [("B", True), ("A", False)])):
+            for position, (label, verdict) in enumerate(results):
+                for passed in (None, verdict):
+                    status = "running" if passed is None else "passed" if passed else "failed"
+                    detail = dict(revision=2, attempt=1, build=7, phase=phase, case=label, passed=passed)
+                    events.append(dict(build, id=7 + len(events), kind="verification check",
+                                       stage="tester", status=status, detail=detail))
+                    history.append(dict(position=position, attempt=1, build=7, phase=phase, passed=passed))
+        evidence = {"before": {"checks": {"A": False, "B": True}}, "after": {"checks": {"B": True, "A": False}}}
+        expected = {"verification_history": history, "evidence": {"before": {"checks": [False, True]},
+                                                                   "after": {"checks": [True, False]}}}
+        swapped = [dict(row, position=1-row["position"]) if row["phase"] == "candidate" else row for row in history]
+        cases.append(AcceptanceCase(check_id=check, name="phase_local_verdicts", driver="serializer",
+                                    inputs={"jobs": [dict(job, evidence=evidence)], "events": events},
+                                    expected=expected, defect="Reuse the baseline positions after reversing case order.",
+                                    wrong_output=dict(expected, verification_history=swapped)))
+    if check := checks.get("test_export_planner_identity_subtests"):
+        if not stages:
+            raise ValueError("Missing planner history stages")
+        timeline = [dict(stage=stage, status="passed", attempt=1,
+                         timestamp=f"2026-01-01 00:00:00.{index * 1000:06d}+00")
+                    for index, stage in enumerate(stages)]
+        entries = [dict(row, request_id=job["ticket"], revision=2, run_id="b"*64) for row in reversed(timeline)]
+        planner = {"run_id": "b"*64, "timeline": timeline}
+        cases.append(AcceptanceCase(check_id=check, name="all_planner_stages", driver="serializer",
+                                    inputs={"jobs": [job], "events": [build], "planner_timelines": {"41": entries}},
+                                    expected={"planner": planner}, defect="Drop a valid stage from an outdated list.",
+                                    wrong_output={"planner": dict(planner, timeline=timeline[:-1])}))
+    return cases
+
+
 def export_regression_probe(grants, source, code):
     """Independent, deterministic checks for phase ordering and complete planner history."""
     policy.require(grants, "dev_test", "tool")
@@ -840,6 +950,8 @@ sys.exit(result.returncode)
         if len(result.stdout) > 4096:
             raise ValueError("Browser verification failed")
         records = json.loads(result.stdout)
+        if result.returncode is None:
+            raise ValueError("Browser verification did not finish")
         if result.returncode:
             allowed = {"browser_launch", "page_load", "job_navigation", "missing_planner_navigation", "download", "side_effects",
                        "parse", "privacy", "identity", "timeline", "planner_identity", "held_isolation",
@@ -938,7 +1050,7 @@ print(json.dumps(rows[0]))
                                r"renderer_startup|navigation_startup|other)", result.stdout.strip())
         if failure:
             raise BrowserFailure("_".join(failure.groups()))
-    if result.returncode or len(result.stdout) > 262144:
+    if result.returncode != 0 or len(result.stdout) > 262144:
         raise ValueError("Acceptance fixture did not complete")
     observed = json.loads(result.stdout)
     if case.driver == "reject":
@@ -947,6 +1059,59 @@ print(json.dumps(rows[0]))
             raise ValueError("Missing rejection alert")
         return {"alerts": len(alerts), "downloads": observed["downloads"]}
     return observed
+
+
+def observation(value):
+    """Bound trace values. Only numeric, boolean and null results are safe to echo verbatim."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return {"value": value}
+    return {"type": type(value).__name__, "length": len(value), "digest": policy.digest(value)}
+
+
+def difference(expected, actual, path=()):
+    """Report one concrete discrepancy, using only field names from the reviewed expectation."""
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in sorted(expected):
+            if key not in actual:
+                return {"path": [*path, key], "expected": observation(expected[key]), "observed": {"missing": True}}
+            if not matches_fields(actual[key], expected[key]):
+                return difference(expected[key], actual[key], (*path, key))
+    if isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
+        for index, (want, got) in enumerate(zip(expected, actual)):
+            if not matches_fields(got, want):
+                return difference(want, got, (*path, index))
+    return {"path": list(path), "expected": observation(expected), "observed": observation(actual)}
+
+
+def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, status):
+    """Validate the specific execution, including every reviewed fixture, across restarts."""
+    row = db.execute("""
+        SELECT s.details, e.payload, e.digest FROM planner_steps s JOIN agent_events e
+          ON e.step_id=s.id AND e.run_id=s.run_id AND e.task_id=s.task_id
+        WHERE s.run_id=%s AND s.task_id=%s AND s.id=%s AND s.step='test_acceptance'
+          AND s.status=%s AND e.phase='finished' AND e.agent='tester'
+    """, (run_id, handoff["task"], step_id, status)).fetchone()
+    if not row or not suite:
+        raise PermissionError("Missing independent acceptance evidence")
+    details = row["details"]
+    results = details.get("results", [])
+    digest = policy.digest([step_id, gate, candidate, suite["digest"], results])
+    if (details.get("gate") != gate or details.get("candidate") != candidate
+            or details.get("suite_digest") != suite["digest"] or details.get("results_digest") != digest
+            or row["payload"].get("results_digest") != digest or policy.digest(row["payload"]) != row["digest"]
+            or row["payload"]["status"] != status or len(results) != len(suite["cases"])):
+        raise PermissionError("Changed independent acceptance evidence")
+    if (details.get("case_ids") != [case["name"] for case in suite["cases"]]
+            or details.get("design_step") != suite["design_step"]
+            or (status == "passed" and details.get("acceptance_ids") != [c["id"] for c in handoff["checks"]])):
+        raise PermissionError("Incomplete independent acceptance coverage")
+    for result, case in zip(results, suite["cases"]):
+        if (result.get("case") != case["name"] or result.get("check_id") != case["check_id"]
+                or result.get("fixture_digest") != policy.digest(case) or "observed" not in result
+                or result.get("expected") != observation(case["expected"])
+                or (result.get("passed") is not True and status == "passed")):
+            raise PermissionError("Missing or mismatched independent fixture result")
+    return results
 
 
 def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
@@ -960,27 +1125,35 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
     trace.memory = Memory(db, run_id, "tester", task_id=handoff["task"])
     with trace.step("test_acceptance", task_id=handoff["task"], gate=stage, candidate=candidate,
                     suite_digest=suite["digest"], case_ids=[c["name"] for c in suite["cases"]]) as step:
-        failures = []
+        results = []
         for raw in suite["cases"]:
             case = AcceptanceCase.model_validate(raw)
+            result = {"check_id": case.check_id, "case": case.name, "driver": case.driver,
+                      "fixture_digest": policy.digest(raw),
+                      "expected": observation(case.expected)}
             try:
                 actual = observe_acceptance(grants, handoff, files, case)
-                passed = (policy.digest(actual) == policy.digest(case.expected) if case.driver == "python"
-                          else matches_fields(actual, case.expected))
-                reason = "incorrect_result"
+                result.update(observed=observation(actual), passed=accepts(case, actual))
+                if not result["passed"]:
+                    result.update(issue="incorrect_result", difference=difference(case.expected, actual))
             except BrowserFailure as error:
-                passed, reason = False, error.code
+                result.update(passed=False, issue=error.code, observed={"error": error.code})
             except (ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
-                passed, reason = False, "execution_failed"
-            if not passed:
-                failures.append({"check_id": case.check_id, "case": case.name, "issue": reason})
+                result.update(passed=False, issue="execution_failed", observed={"error": "execution_failed"})
+            results.append(result)
+        digest = policy.digest([step.step_id, stage, candidate, suite["digest"], results])
+        step.details.update(results=results, results_digest=digest, design_step=suite["design_step"])
+        failures = [item for item in results if not item["passed"]]
         if failures:
             step.details["failed_check_ids"] = sorted({f["check_id"] for f in failures})
-            step.details["failures"] = failures
             step.finish("failed", "independent_acceptance_failed")
         else:
-            step.details["acceptance_ids"] = [c["id"] for c in handoff["checks"]]
-        return {"suite_digest": suite["digest"], "candidate": candidate, "gate": stage,
+            covered = {item["check_id"] for item in results}
+            if covered != {check["id"] for check in handoff["checks"]}:
+                raise PermissionError("Incomplete independent acceptance coverage")
+            step.details["acceptance_ids"] = [c["id"] for c in handoff["checks"] if c["id"] in covered]
+        return {"suite_digest": suite["digest"], "candidate": candidate, "gate": stage, "step_id": step.step_id,
+                "results_digest": digest, "results": results,
                 "case_ids": step.details["case_ids"], "passed": not failures, "failures": failures}
 
 
@@ -1022,7 +1195,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                 step.details["browser_replay"] = receipt["browser_replay"]
             step.details.update(acceptance_ids=receipt["acceptance_ids"], units=receipt["unit_count"],
                                 test_timings=receipt["test_timings"])
-            if not receipt["passed"]:
+            if receipt["passed"] is not True:
                 step.details["diagnostic"] = receipt["diagnostic"]
                 step.details["failed_check_ids"] = [
                     checks[item["index"]]["id"] for item in receipt["diagnostic"]["failures"]
@@ -1106,7 +1279,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         with trace.step("test_scenarios", candidate=candidate, cases=cases) as step:
             result = developer.run_suite(grants, suite, files, modules,
                                          test, ("qa_read", "qa_test"))
-            if not result["passed"]:
+            if result["passed"] is not True:
                 step.details["diagnostic"] = result["diagnostic"]
                 step.finish("failed", "independent_scenario_failure")
                 raise ValueError("Independent scenarios failed")
@@ -1118,7 +1291,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         with trace.step("measure", candidate=candidate) as step:
             values = developer.measure(grants, files, targets, capability="qa_test")
             step.details["metrics"] = values
-            if not all(item["passed"] for item in values):
+            if len(values) != len(targets) or not all(item["passed"] is True for item in values):
                 raise ValueError("Approved metric threshold failed")
             return {"receipt": {**state["receipt"], "metrics": values}}
 

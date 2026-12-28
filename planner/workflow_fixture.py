@@ -214,7 +214,8 @@ class WorkflowFixture(unittest.TestCase):
                         before = original
                     after = before + text[len(original):]
                 changes[path] = [{"before": before, "after": after}]
-            answer = {"edits": changes}
+            answer = {key: value for key, value in answer.items() if key != "unit_tests"}
+            answer["edits"] = changes
         events = [{"item": {"type": "agent_message", "text": json.dumps(answer)}},
                   {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 20}}]
         return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)))
@@ -225,7 +226,8 @@ class WorkflowFixture(unittest.TestCase):
             for check in data["handoff"]["checks"]:
                 total = check["test_case"] == "test_total"
                 cases.append({"check_id": check["id"], "name": "case_" + check["id"].lower(),
-                              "driver": "python", "inputs": {"module": "app", "function": "total" if total else "value",
+                              "driver": "python", "defect": "Leave the cart empty instead of setting the default.",
+                              "wrong_output": 0, "inputs": {"module": "app", "function": "total" if total else "value",
                                                              "args": [], "kwargs": {}}, "expected": 2 if total else 1})
             return {"cases": cases}
         if schema == "AcceptanceReview":

@@ -106,6 +106,7 @@ class ModelBudgetExceeded(ValueError):
 
 @dataclass
 class Step:
+    step_id: int | None = None
     status: str = "passed"
     reason: str = "complete"
     details: dict = field(default_factory=dict)
@@ -171,7 +172,7 @@ class Trace:
                 RETURNING id""", (self.run_id, name, task_id, EXITS[name], Jsonb(details),
                                   self.run_id, name, task_id)).fetchone()
             self.event(row["id"], name, task_id, "started", {"status": "running"})
-        record = Step(details=details, reader=self.memory)
+        record = Step(step_id=row["id"], details=details, reader=self.memory)
         token = active_step.set(record)
         try:
             yield record
@@ -204,7 +205,7 @@ class Trace:
                 for key in ("model", "capability", "candidate", "acceptance_ids", "failed_check_ids",
                             "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
                             "request_bytes", "reply_digest", "decision", "missing_methods",
-                            "received_methods", "requested_methods", "suite_digest", "case_ids"):
+                            "received_methods", "requested_methods", "suite_digest", "case_ids", "results_digest"):
                     if key in record.details:
                         event[key] = record.details[key]
                 if record.turn is not None:
