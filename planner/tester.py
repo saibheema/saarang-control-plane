@@ -179,7 +179,11 @@ async function rejectBatch(session, inputs) {
 async function exercise(page, job, missingPlanner, input, reject, control, index=null, first=true) {
   page.setDefaultTimeout(5000);
   let writes=0, errors=0, exports=0;
-  page.on("pageerror",()=>errors++);
+  let pageError;
+  page.on("pageerror",error=>{
+    errors++;
+    pageError ??= error;
+  });
   page.on("download",()=>exports++);
   const sample={...input};
   const alerts=[];
@@ -235,8 +239,9 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
     stage="job_navigation";
     // Wait for the Job card after the snapshot has been applied by the app.
     await page.getByRole("button",{name:"Jobs",exact:true}).click();
-    stage=missingPlanner ? "missing_planner_navigation" : "job_navigation";
+    stage=control ? "control_navigation" : missingPlanner ? "missing_planner_navigation" : "job_navigation";
     await page.locator(".card").filter({hasText:job.task}).click();
+    if(pageError) throw pageError;
     if(await page.locator("#title").textContent()==="Jobs") throw new Error("selection_lost");
     await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
     const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
@@ -307,6 +312,9 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
                   events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length};
     if (typeof collectBytes !== "undefined") summary.raw=raw;
     results.push(summary);
+  } catch(error) {
+    // A rendering exception can prevent the next locator from ever appearing.
+    throw pageError ?? error;
   } finally {
     if(index===null) await page.close();
     else {

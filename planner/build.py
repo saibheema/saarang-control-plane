@@ -122,18 +122,38 @@ def save_browser_failure(trace, task, attempt, edits, failure):
     return Path(output.name).name
 
 
-def limit_issue(trace, handoff, step, issue):
-    """Count the original failure and unsuccessful corrections across restarts."""
+def limit_issues(trace, handoff, step, issues):
+    """Count each failed method once per preflight, including across restarts."""
     limit = handoff.get("issue_retries")
     if not limit:
         return
-    count = trace.db.execute("""SELECT count(*) AS n FROM planner_steps
-        WHERE run_id=%s AND task_id=%s AND details->>'issue_key'=%s AND status='failed'""",
-                             (trace.run_id, handoff["task"], issue)).fetchone()["n"]
-    step.details.update(issue_key=issue, failed_corrections=count)
-    if count >= limit:
-        step.finish("failed", "issue_limit")
-        raise RuntimeError("Same issue remains after the approved corrections: " + issue)
+    counts = {}
+    for issue in issues:
+        counts[issue] = trace.db.execute("""SELECT count(*) AS n FROM planner_steps
+            WHERE run_id=%s AND task_id=%s AND status='failed'
+              AND (details->>'issue_key'=%s OR details->'issue_keys' ? %s)""",
+            (trace.run_id, handoff["task"], issue, issue)).fetchone()["n"]
+    step.details.update(issue_keys=issues, failed_corrections=counts)
+    for issue, count in counts.items():
+        if count >= limit:
+            step.finish("failed", "issue_limit")
+            raise RuntimeError("Same issue remains after the approved corrections: " + issue)
+
+
+def method_feedback(trace, handoff, step, failure, keys):
+    failures = failure.get("failures", [])
+    indices = {item.get("index") for item in failures}
+    if not failures:
+        indices.add(failure.get("check_index"))
+    repair_keys = [key for index, key in enumerate(keys) if index in indices]
+    limit_issues(trace, handoff, step, ["method:" + key for key in repair_keys] or ["method:assembly"])
+    return repair_keys or keys
+
+
+def browser_failure(failure):
+    # Python can time out before Node writes its browser stage.
+    return any(item.get("browser_stage") or item.get("kind") == "timeout"
+               for item in failure.get("failures", []))
 
 
 def export_candidate(model, skill, context, effort, trace, task, attempt, grants, quality, check):
@@ -227,7 +247,7 @@ If correcting, use the previous sections and the observed failure. Keep working 
                 failure = error.rejection.model_dump(exclude_none=True)
             step.details["failure"] = failure
             step.finish("failed", "ui_preflight")
-            limit_issue(trace, handoff, step, "ui:" + failure.get("stage", failure.get("code", "edit")))
+            limit_issues(trace, handoff, step, ["ui:" + failure.get("stage", failure.get("code", "edit"))])
             ui_data.update(previous_ui=product.model_dump(), observation=failure)
             context["prior_sections"] = {"ui": product.model_dump(), "observation": failure}
     else:
@@ -253,16 +273,22 @@ snapshots. Use valid defaults from browser_fixture, including mode, runner, desk
 sample, repository, pending_creations, linear_retries, jobs, events and a visible task.
 Use named subtests for each case. Check one alert and zero downloads.
 A05 includes an omitted job.id, not just null. Keep job.task nonempty and job.state="held".
+For A05 and A06 start every event, including foreign jobs and older revisions, with complete
+display fields: kind, stage, status, created and detail. Mutate only the field under test.
+Job navigation renders all revisions for the selected job and calls event.kind.startsWith.
+For control_navigation/type_error inspect the valid control's event kinds before changing the UI.
 A06 use kind="verification check", detail={revision,attempt,build,passed,phase,case}.
 Make missing_build omit the key. For later_build, include the real building event with a higher id.
 For a foreign build, mutate the building event only. Use independent deep copies for each input.
-Use _export_control for unrelated-event and valid controls, including a valid earlier build. For valid controls use
-_export_control(snapshot). For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
+Use _export_control(snapshot) for unrelated-event and valid controls, including a valid earlier build.
+For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
 Always include the selected job in snapshot["jobs"]. The helper passes its ID to the serializer.
 For A03 use Store(Path(directory)/"jobs.sqlite") in tempfile.TemporaryDirectory(), then
 job_id = store.file(fixture.TASK, ticket="ABC-1"), generation = store.power("on"),
 fixture.advance(store, generation), store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"]),
 fixture.advance(store, generation), snapshot = store.snapshot(). Select snapshot["jobs"][0].
+Each method runs on a fresh unittest.TestCase with no setUp or self.store. If the extra unit
+uses a Store, create its own temporary directory and local store as in A03.
 Read actual schema and independently check expected results. The actual Store can have non-job
 events. Keep fixture map and array expectations separate. Follow the approved steps for the
 extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
@@ -322,12 +348,11 @@ assertion. Never change expected behavior to match an implementation error.
                 failure = error.rejection.model_dump(exclude_none=True)
                 index = error.rejection.check_index
             step.details["failure"] = failure
-            if any(item.get("browser_stage") for item in failure.get("failures", [])):
+            if browser_failure(failure):
                 step.details["diagnostic_file"] = save_browser_failure(trace, task, attempt, edits, failure)
             step.finish("failed", "method_preflight")
-            limit_issue(trace, handoff, step, "method:" + (keys[index] if index is not None else "assembly"))
-            test_data.update(previous_tests=bodies, observation=failure,
-                             repair_keys=[keys[index]] if index is not None else keys)
+            repair_keys = method_feedback(trace, handoff, step, failure, keys)
+            test_data.update(previous_tests=bodies, observation=failure, repair_keys=repair_keys)
             context["prior_sections"] = {"ui": product.model_dump(), "tests": bodies,
                                          "observation": failure, "repair_keys": test_data["repair_keys"]}
     raise EditError("method_preflight", handoff["write_paths"].index(test), check_index=index)
@@ -919,20 +944,18 @@ class Build:
                     raise ValueError("Candidate stopped: " + receipt["reason"])
                 evidence = developer.retry_diagnostic(trace, task, receipt["candidate"],
                                                       len(handoff["checks"]) + len(state["units"]))
-                if self.browser_profile == "job_export" and any(
-                        item.get("browser_stage") for item in evidence["diagnostic"]["failures"]):
+                if self.browser_profile == "job_export" and browser_failure(evidence["diagnostic"]):
                     with trace.step("browser_diagnostic", task_id=task, attempt_number=state["attempt"],
                                     candidate=receipt["candidate"]) as step:
                         step.details["diagnostic_file"] = save_browser_failure(
                             trace, task, state["attempt"], state["edits"], evidence["diagnostic"])
                 if handoff.get("issue_retries") and prior_sections:
-                    failed_index = evidence["diagnostic"]["failures"][0].get("index")
-                    if failed_index is not None:
+                    if any(f.get("index") is not None for f in evidence["diagnostic"]["failures"]):
                         keys = [c["id"] for c in handoff["checks"]] + ["unit"]
-                        prior_sections.update(observation=evidence["diagnostic"], repair_keys=[keys[failed_index]])
                         with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"]) as step:
                             step.finish("failed", "sandbox_feedback")
-                            limit_issue(trace, handoff, step, "method:" + keys[failed_index])
+                            repair_keys = method_feedback(trace, handoff, step, evidence["diagnostic"], keys)
+                            prior_sections.update(observation=evidence["diagnostic"], repair_keys=repair_keys)
                 failed = {f["index"] for f in evidence["diagnostic"]["failures"] if "index" in f}
                 if any(i in failed and check["test_case"] in tester.EXPORT_CASES.values()
                        for i, check in enumerate(handoff["checks"])):

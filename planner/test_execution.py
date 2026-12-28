@@ -223,7 +223,10 @@ class Independent(unittest.TestCase):
     def test_method_feedback_survives_attempt_boundary(self):
         self.exercise_composer(True)
 
-    def exercise_composer(self, retry, issue_retries=0):
+    def test_control_error_and_missing_store_reach_sol_together(self):
+        self.exercise_composer(False, issue_retries=2, multiple_errors=True)
+
+    def exercise_composer(self, retry, issue_retries=0, multiple_errors=False):
         original = self.response
         test_calls = 0
         failed_body = """job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
@@ -248,7 +251,8 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
             if schema == "ExportUI":
                 self.assertNotIn("saarang/server.py", data)
                 action = fixture_control().splitlines()[1:]
-                action.insert(2, '    if (!data.events.length || !job.id || data.events.length === 2) return window.alert("Invalid input");')
+                action.insert(2, '    if (!data.events.length || !job.id || data.events.some(e => e.kind === "verification check"))'
+                                 ' return window.alert("Invalid input");')
                 functions = ["function serializeJobExport(snapshot, jobId) {",
                              "  if (jobId !== 41) throw new Error('unknown');",
                              "  if (!snapshot.events.length) throw new Error('missing');",
@@ -270,6 +274,15 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                 self.assertIn("def _export_serialize", data["helpers"])
                 self.assertEqual(data["unit_name"], "test_export_filed_attempt_zero_unit")
                 if "repair_keys" in data:
+                    if multiple_errors:
+                        self.assertEqual(data["repair_keys"], ["A05", "unit"])
+                        control, unit = data["observation"]["failures"]
+                        self.assertEqual((control["browser_stage"], control["browser_error"]),
+                                         ("control_navigation", "type_error"))
+                        self.assertEqual(unit["exception_type"], "AttributeError")
+                        return {"bodies": {
+                            "A05": data["previous_tests"]["A05"].replace("revision=1)", "revision=1, kind='filed')"),
+                            "unit": "self.assertEqual(_export_serialize({'events':[{}]}, {'id':41})['job_id'], 41)"}}
                     if retry:
                         self.assertEqual(data["repair_keys"], ["A05"])
                         failure = data["observation"]["failures"][0]
@@ -299,11 +312,18 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
                 if retry:
                     bodies["A01"] = "self.assertEqual(_export_downloads()[0]['job_id'], 41)"
                     bodies["A05"] = failed_body
+                if multiple_errors:
+                    bodies["A01"] = "self.assertEqual(_export_downloads()[0]['job_id'], 41)"
+                    bodies["A05"] = bodies["A05"].replace(
+                        'self.assertEqual(_export_control', 'snapshot["events"].append(dict(job=41, revision=1))\n'
+                        'self.assertEqual(_export_control')
+                    bodies["unit"] = "self.assertIsNotNone(self.store)"
                 return {"bodies": bodies}
             return original(schema, data)
         self.response = response
         self.reject_first = False
-        settings = {"advanced": "gpt-6.3-astra"}
+        model = "gpt-6.2-sol" if issue_retries else "gpt-6.3-astra"
+        settings = {"advanced": model}
         if issue_retries:
             settings["issue_retries"] = issue_retries
         self.cli("register-tool", "dev_router", "--settings", json.dumps(settings))
@@ -332,13 +352,13 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
                           "compose_tests", "check_methods", "compose_tests", "check_methods",
                           "sandbox", "browser_gate", "review", "test_browser"])
         self.assertEqual([model for schema, model in self.calls if schema in ("ExportUI", "ExportTests")],
-                         ["gpt-6.3-astra"] * 4)
+                         [model] * 4)
         steps = self.trace()["steps"]
         digest = policy.digest(plan["spec"]["execution"]["waves"][0]["handoffs"][0])
         self.assertTrue(all(s["details"]["handoff_digest"] == digest for s in steps if s["step"] in
                             ("handoff", "route_model", "implement", "compose_ui", "compose_tests")))
         self.assertEqual([len(s["details"]["test_timings"]) for s in steps if s["step"] == "check_methods"],
-                         [1, 10])
+                         [10 if issue_retries else 1, 10])
         self.assertTrue(result["edits"][TEST].startswith(self.source[TEST]))
         self.assertIn("def test_export_filed_attempt_zero_unit(self):", result["edits"][TEST])
         metrics = self.trace()["metrics"]

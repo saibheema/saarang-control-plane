@@ -31,7 +31,7 @@ class Failure(BaseModel):
     subprocess_kind: Literal["syntax", "assertion", "missing_module", "node_exception", "unknown"] | None = None
     exception_type: Literal["KeyError", "IndexError", "TypeError", "ValueError", "AttributeError",
                             "NameError", "RuntimeError", "OverflowError", "other"] | None = None
-    browser_stage: Literal["browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
+    browser_stage: Literal["browser_launch", "page_load", "job_navigation", "control_navigation", "missing_planner_navigation",
                            "download", "side_effects", "parse", "privacy", "identity", "timeline",
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
                            "page_errors"] | None = None
@@ -284,7 +284,8 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities, *, increment
                                 for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                 and node.name.startswith("test_"))
     data = {"files": {**snapshot, **edits}, "test": None if task_only else test,
-            "checks": checks + units, "baseline": baseline, "incremental": incremental}
+            "checks": checks + units, "baseline": baseline, "incremental": incremental,
+            "failfast": incremental and not handoff.get("issue_retries")}
     runner = WORKSPACE + """
 import subprocess
 import time
@@ -343,7 +344,7 @@ class Report(unittest.TextTestResult):
                 ("MODULE_NOT_FOUND", "missing_module"), ("TypeError", "node_exception"),
                 ("ReferenceError", "node_exception")) if marker in message), "unknown")
             fields = message.split(":")
-            if fields[0] in ("browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
+            if fields[0] in ("browser_launch", "page_load", "job_navigation", "control_navigation", "missing_planner_navigation",
                            "download", "side_effects", "parse", "privacy", "identity", "timeline",
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
                            "page_errors"):
@@ -382,7 +383,7 @@ def run_tests(path, names):
     if data["incremental"]:
         cases = {case.id().split(".")[-1]: case for group in suite for cls in group for case in cls}
         suite = unittest.TestSuite(cases[name] for file, name in data["checks"] if file == path)
-    runner = unittest.TextTestRunner(resultclass=Report, failfast=data["incremental"])
+    runner = unittest.TextTestRunner(resultclass=Report, failfast=data["failfast"])
     Report.executed = []
     Report.path = path
     result = runner.run(suite)
@@ -430,10 +431,9 @@ print("SAARANG_CHECKS_PASSED")
         if passed:
             break
         report = failure_report(result, len(data["checks"]))
-        failure = report["failures"][0]
-        index = failure.get("index")
-        if (replay or not handoff.get("issue_retries") or index is None or index >= len(checks)
-                or handoff["checks"][index].get("id") != "A06"):
+        failed = {item.get("index") for item in report["failures"]}
+        if replay or not handoff.get("issue_retries") or not any(
+                index in failed and check.get("id") == "A06" for index, check in enumerate(handoff["checks"])):
             break
         # Re-run the exact snapshot, edits, tests and image within the same attempt.
         diagnostic["browser_replay"] = {"candidate": policy.digest(edits or snapshot), "failure": report,

@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from saarang import project
-from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, limit_issue,
-                    EditError, discover_units, edit_record)
+from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, limit_issues,
+                    EditError, discover_units, edit_record, browser_failure)
 from .workflow_fixture import WorkflowFixture
 from . import router, spec, developer, images, policy, trace
 
@@ -48,12 +48,16 @@ class Builder(unittest.TestCase):
         recorded.db.execute.return_value.fetchone.side_effect = [{"n": 0}, {"n": 1}, {"n": 0}, {"n": 2}]
         task = dict(self.task, issue_retries=2)
         for key in ("method:A06", "method:A06", "method:A09"):
-            limit_issue(recorded, task, trace.Step(), key)
+            limit_issues(recorded, task, trace.Step(), [key])
         with self.assertRaisesRegex(RuntimeError, "method:A06"):
-            limit_issue(recorded, task, trace.Step(), "method:A06")
-        self.assertEqual(recorded.db.execute.call_args.args[1], ("run", "A", "method:A06"))
+            limit_issues(recorded, task, trace.Step(), ["method:A06"])
+        self.assertEqual(recorded.db.execute.call_args.args[1], ("run", "A", "method:A06", "method:A06"))
         with self.assertRaises(ValueError):
             router.validate({"issue_retries": 3})
+
+    def test_browser_timeout_without_node_stage_preserves_candidate(self):
+        self.assertTrue(browser_failure({"failures": [{"index": 4, "kind": "timeout"}]}))
+        self.assertFalse(browser_failure({"failures": [{"index": 9, "kind": "exception"}]}))
 
     def test_protected_file_cannot_be_written(self):
         self.task["read_paths"].append("protected.py")
