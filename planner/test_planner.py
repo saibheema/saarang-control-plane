@@ -15,6 +15,19 @@ from .workflow_fixture import DRAFT, REPO, WorkflowFixture
 
 
 class Routing(unittest.TestCase):
+    def test_export_draft_only_offers_verified_decision_sources(self):
+        data = {"inputs": {"description": "Story"}, "graph": {"nodes": [{"id": "history"}]},
+                "execution_gates": {}, "validation_error": "Repair a citation", "previous_draft": {}}
+        def sources():
+            schema = tools.draft_schema(data)
+            return schema["$defs"]["ImplementationDecision"]["properties"]["source"]["enum"]
+        self.assertEqual(sources(), ["description", "execution_gates", "history"])
+        data["prior_approved_plan"] = {}
+        self.assertEqual(sources(), ["description", "execution_gates", "history", "prior_approved_plan"])
+        data["registered_contract"] = {}
+        self.assertEqual(sources(), ["description", "execution_gates", "history", "prior_approved_plan",
+                                     "registered_contract"])
+
     def test_planner_defaults_to_terra_and_honors_explicit_model(self):
         with patch.dict(os.environ, {"SAARANG_PLANNER_MODEL": ""}):
             self.assertEqual(tools.Model().name, "gpt-6.1-terra")

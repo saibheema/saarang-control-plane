@@ -347,6 +347,7 @@ class Planner:
         }
         if "export_contract" in self.route["skills"]:
             contract = self.export_context()
+            context["registered_contract"] = contract
             context["execution_gates"] = self.execution_gates(contract)
             context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
                                          "decision_source": ("prior_approved_plan" if state.get("approved_plan")
@@ -358,7 +359,8 @@ class Planner:
                           "Include the distinct developer_unit name and boundary in the task steps. "
                           "For that decision use developer_unit.decision_source or an actual Store graph node. "
                           "The developer_unit field is host guidance and cannot serve as a source ID. "
-                          "Cite execution_gates for the configured protected test decision. Describe both "
+                          "Cite execution_gates for the configured protected test decision. Cite "
+                          "registered_contract for the active acceptance boundary. Describe both "
                           "runs in ordinary language in the task steps. The developer sandbox and QA "
                           "regression each automatically run their configured protected suite separately "
                           "from the named acceptance cases. Both runs must pass without skips. "
@@ -368,7 +370,13 @@ class Planner:
             if state.get("approved_plan"):
                 skills.append("Cite prior_approved_plan for decisions carried forward, including the "
                               "standalone serializer and attempt-zero unit. Preserve each prior task "
-                              "boundary. For the ticket to request ID mapping cite the actual for_jobs "
+                              "boundary. For the Job export, put both named unsafe_stage and unsafe_status "
+                              "browser subtests in A09 with generic alerts and zero downloads. Preserve "
+                              "the separate A09 serializer privacy assertions and exact registered text. "
+                              "Keep Python-only discovery usable without browser dependencies. The current "
+                              "execution gates require all assigned cases and the extra unit to run without "
+                              "skips in developer and QA. Cite execution_gates for these current gates. "
+                              "For the ticket to request ID mapping cite the actual for_jobs "
                               "node. Cite the current Job timeline graph node for rendering and the "
                               "trace history node for stored history. Keep the requirement sources "
                               "exactly as registered.")
@@ -433,7 +441,7 @@ class Planner:
         nodes = {node["id"]: node["source_file"] for node in state["graph"]["nodes"]}
         sources = {"prior_approved_plan"} if state.get("approved_plan") else set()
         if "export_contract" in self.route["skills"]:
-            sources.add("execution_gates")
+            sources.update(("execution_gates", "registered_contract"))
         return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]), decision_sources=sources)
 
     def validate(self, state):
@@ -503,7 +511,8 @@ class Planner:
         if state.get("approved_plan"):
             result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
         if "export_contract" in self.route["skills"]:
-            result["execution_gates"] = self.execution_gates(self.export_context())
+            result["registered_contract"] = self.export_context()
+            result["execution_gates"] = self.execution_gates(result["registered_contract"])
         self.check()
         checksum = policy.digest(result)
         updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s

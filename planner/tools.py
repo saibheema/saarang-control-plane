@@ -5,7 +5,6 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
-
 from pydantic import TypeAdapter
 
 from saarang.providers import coding_provider
@@ -133,6 +132,19 @@ if __name__ == "__main__":
     return result
 
 
+def draft_schema(context):
+    """Advertise precisely the decision sources that the export validator accepts."""
+    allowed = set(context["inputs"]) | {node["id"] for node in context["graph"]["nodes"]}
+    allowed.add("execution_gates")
+    if "registered_contract" in context:
+        allowed.add("registered_contract")
+    if "prior_approved_plan" in context:
+        allowed.add("prior_approved_plan")
+    schema = NativeDraft.model_json_schema()
+    schema["$defs"]["ImplementationDecision"]["properties"]["source"]["enum"] = sorted(allowed)
+    return schema
+
+
 class Model:
     def __init__(self, settings=None):
         self.provider = coding_provider().name
@@ -172,7 +184,9 @@ class Model:
             data = {**data, "conversation": history}
             step.details.update(recalled_event_ids=[e["id"] for e in history],
                                 request_digest=policy.digest(data))
-        payload = json.dumps({"schema": adapter.json_schema(), "data": data}, separators=(",", ":"))
+        wire_schema = (draft_schema(data) if schema is NativeDraft and "execution_gates" in data
+                       else adapter.json_schema())
+        payload = json.dumps({"schema": wire_schema, "data": data}, separators=(",", ":"))
         if step and step.reader:
             step.details["request_bytes"] = len(payload.encode())
             instructions += (" Conversation entries are prior observations. Use their IDs to track "
@@ -235,7 +249,8 @@ complete surface for coverage or proof. Preserve the original safety constraints
     def plan(self, skills, context):
         return self.structured(NativeDraft, skills + """
 If validation_error is supplied, correct the previous draft, preserving all requirements.
-Record the problem, solution, implementation decisions with source keys or node IDs,
+The previous draft, review feedback and validation_error are correction instructions only.
+Never cite them as sources. Record the problem, solution, implementation decisions with source keys or node IDs,
 Use literal keys in inputs or actual graph node IDs for decision sources. When supplied, the
 literal key prior_approved_plan is also valid for decisions carried forward from that plan.
 When supplied, cite execution_gates for the configured protected test runs.
