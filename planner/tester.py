@@ -704,8 +704,10 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                     "Use 'from saarang_browser import downloads' in independent unittest methods. "
                     "This public test fixture contains actual parsed Chromium download summaries from "
                     "the completed job (41, revision 2, 7 events), held job (77, revision 3, 2 events), "
-                    "then job 41 with a missing first planner ID. Each dict has id, revision, run_id, "
-                    "outcome (complete or held), events (count), digest (file SHA-256) and bytes (count). "
+                    "then job 41 with a missing first planner ID. Each dict has id: int, revision: int, "
+                    "run_id: str, outcome: str, events: int, digest: str, bytes: int. Events and bytes "
+                    "are integer counts. Compare events directly to the expected integer, for example "
+                    "self.assertEqual(downloads[0]['events'], 7). Do not call len() on either count. "
                     "Test the observations directly. No product Python export API is assumed."
                 ]
             try:
@@ -743,6 +745,8 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
             result = developer.run_suite(grants, suite, files, modules,
                                          test, ("qa_read", "qa_test"))
             if not result["passed"]:
+                step.details["diagnostic"] = result["diagnostic"]
+                step.finish("failed", "independent_scenario_failure")
                 raise ValueError("Independent scenarios failed")
             step.details["output_digest"] = result["output_digest"]
             return {"receipt": {**state["receipt"], "independent_cases": cases,
