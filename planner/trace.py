@@ -45,7 +45,7 @@ EXITS = {
     "approve": "Match current intake, policy and spec hash and record the owner",
     "build": "Validate the approved plan, current source, developer policy and image",
     "route_model": "Select a granted model within the remaining task attempt budget",
-    "implement": "Return scoped file replacements within the task attempt budget",
+    "implement": "Apply uniquely anchored edits within the task attempt budget",
     "integrate": "Verify the combined wave and all earlier acceptance checks before saving edits",
     "measure": "Measure every approved target with a protected probe and compare on the host",
     "review": "Accept the scoped change or stop with a concrete defect and a source location",
@@ -53,6 +53,7 @@ EXITS = {
     "test_scenarios": "Execute every independent task scenario in a fresh container",
     "test_design": "Return independent, executable scenarios for the approved behavior",
     "test_wave": "Pass the protected suite, all assigned checks and independent scenarios",
+    "test_browser": "Parse independently downloaded files and verify isolated job history and controls",
     "security_scan": "Scan the entire approved snapshot offline and block incomplete or over-threshold reports",
     "publish": "Verify the approved tree, publish one reviewable PR or reconcile the original intent",
     "watch": "Record new feedback and stop polling when GitHub closes or merges the PR",
@@ -196,8 +197,8 @@ def history(db, scope, job, *, run_id=None, task_id=None):
                                WHERE run_id=%s ORDER BY id""", (run_id,)).fetchall()
         for event in events:
             timeline.append({**context, "id": f"log:{event['id']}", "timestamp": event["timestamp"],
-                             "stage": "control" if event["event"] in ("paused", "resumed") else "delivery",
-                             "agent": "owner" if event["event"] in ("paused", "resumed", "approved") else "delivery",
+                             "stage": "control" if event["event"] in ("paused", "resumed", "approval_continuity") else "delivery",
+                             "agent": "owner" if event["event"] in ("paused", "resumed", "approved", "approval_continuity") else "delivery",
                              "status": event["event"], "task_id": None, "attempt": None})
     timeline.sort(key=lambda entry: datetime.fromisoformat(entry["timestamp"]))
     result = {"run_id": run_id, "steps": steps, "timeline": timeline}

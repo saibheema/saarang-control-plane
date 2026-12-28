@@ -1,5 +1,9 @@
 """Independent acceptance checks in disposable Docker workspaces."""
 import ast
+import hashlib
+import json
+import re
+import subprocess
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -76,6 +80,188 @@ print(report.stdout.decode())
             "passed": all(levels.index(item["severity"]) < levels.index(threshold) for item in findings)}
 
 
+EXPORT_CASES = {"A01": "test_export_completed_browser_download", "A02": "test_export_held_browser_download",
+                "A08": "test_export_missing_first_planner_id_browser"}
+
+
+# This script is part of the versioned tester, independent of candidate-authored tests.
+# Only the approved UI assets are copied into the browser sandbox.
+EXPORT_BROWSER = r"""
+const {chromium} = require("playwright");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const root = "http://127.0.0.1";
+const hash = x => crypto.createHash("sha256").update(x).digest("hex");
+const marker = "PRIVATE_SYNTHETIC_";
+const jobs = [
+  {id: 41, revision: 2, state: "complete", attempt: 1, ticket: "story:" + marker + "FIRST",
+   task: "Normalize a label", story: true, executor: "repository", approval: marker + "APPROVED",
+   plan: {commit: "a".repeat(40), branch: "fixture", files: ["app.py"], scope: ["app.py"],
+          expected_checks: ["case"], checks: ["check"], test_command: "python check.py"},
+   evidence: {before:{checks:{[marker+"CASE"]:false},exit:1}, after:{checks:{case:true},exit:0},
+              diff: marker+"DIFF", review: marker+"REVIEW", candidate:"c".repeat(64), passed:true}},
+  {id: 77, revision: 3, state: "held", attempt: 0, ticket: "story:" + marker + "SECOND",
+   task: "Hold a label", story: true, executor: "repository", approval: marker + "HELD",
+   plan: null, evidence: null}
+];
+const events = [];
+function event(job, id, kind, stage, status, action) {
+  events.push({id,job:job.id,revision:job.revision,attempt:kind==="filed"?0:job.attempt,
+    created:1700000000+id,run_id:hash(job.ticket+job.revision),kind,stage,status,
+    detail:{action,approval:marker+"TOKEN",prompt:marker+"PROMPT"}});
+}
+event(jobs[0],1,"filed","intake","accepted");
+event(jobs[1],2,"filed","intake","accepted");
+event(jobs[0],3,"planning","planner","running");
+event(jobs[1],4,"held","approval","held","takeover");
+event(jobs[0],5,"design","approval","waiting");
+event(jobs[0],6,"approved","approval","approved","approve");
+event(jobs[0],7,"building","developer","running");
+event(jobs[0],8,"review","approval","waiting");
+event(jobs[0],9,"complete","delivery","complete","accept_story");
+const snapshot = {mode:"off",runner:true,generation:1,desktop:true,jobs,events:[...events].reverse(),
+  sample:"Sample",repository:"owner/project",coding_provider:"codex",pending_creations:[],linear_retries:{}};
+const results = [];
+async function download(page, label) {
+  const pending = page.waitForEvent("download",{timeout:5000});
+  await page.getByRole("button",{name:label,exact:true}).click();
+  const file = await pending;
+  assert.equal(await file.failure(),null);
+  const path = await file.path();
+  assert.ok(fs.statSync(path).size <= 262144);
+  return {name:file.suggestedFilename(),bytes:fs.readFileSync(path)};
+}
+async function check(browser, job, missingPlanner) {
+  const page=await browser.newPage({acceptDownloads:true});
+  page.setDefaultTimeout(5000);
+  let writes=0, errors=0, exports=0;
+  page.on("pageerror",()=>errors++);
+  page.on("download",()=>exports++);
+  const sample={...snapshot};
+  if(missingPlanner) sample.planner_timelines={[job.id]:[
+    {id:"first",stage:"context",status:"passed",revision:job.revision,request_id:job.ticket,
+     timestamp:"2026-01-01T00:00:00Z"},
+    {id:"second",stage:"validate",status:"passed",revision:job.revision,request_id:job.ticket,
+     timestamp:"2026-01-01T00:01:00Z",run_id:"d".repeat(64)}]};
+  try {
+    await page.route("**/*",async route=>{
+      const req=route.request(),url=new URL(req.url());
+      if(url.origin!==root) {errors++;return route.abort();}
+      const path=url.pathname;
+      if(path==="/") return route.fulfill({contentType:"text/html",body:fs.readFileSync("saarang/ui/index.html")});
+      if(path==="/app.js") return route.fulfill({contentType:"text/javascript",body:fs.readFileSync("saarang/ui/app.js")});
+      if(path==="/app.css") return route.fulfill({contentType:"text/css",body:""});
+      if(path==="/snapshot" && req.method()==="GET") return route.fulfill({json:sample});
+      if(path==="/story/patch" && req.method()==="POST"){
+        writes++;
+        const data=req.postDataJSON();
+        if(data.id!==job.id || data.approval!==job.approval) errors++;
+        return route.fulfill({json:{patch:"synthetic patch"}});
+      }
+      errors++;
+      return route.abort();
+    });
+    await page.goto(root+"/#synthetic-local-fixture");
+    await page.getByRole("button",{name:"Jobs",exact:true}).click();
+    await page.locator(".card").filter({hasText:job.task}).click();
+    await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
+    const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
+    const file=await download(page,"Export JSON");
+    assert.equal(exports,1);
+    assert.equal(writes,0);
+    assert.deepEqual(await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]),before);
+    assert.match(file.name,/^[a-zA-Z0-9_.-]+\.json$/);
+    const raw=file.bytes.toString("utf8"), parsed=JSON.parse(raw);
+    assert.ok(!raw.includes(marker) && !file.name.includes(marker));
+    const ids=events.filter(e=>e.job===job.id);
+    const other=events.find(e=>e.job!==job.id);
+    assert.ok(!raw.includes(other.run_id));
+    assert.ok(!raw.includes("synthetic patch"));
+    const record=parsed.job || parsed;
+    assert.equal(record.job_id ?? record.id ?? parsed.job_id,job.id);
+    assert.equal(record.revision ?? parsed.revision,job.revision);
+    assert.equal(record.run_id ?? parsed.run_id,ids[0].run_id);
+    assert.equal(parsed.outcome ?? parsed.state ?? record.state,job.state);
+    const history=parsed.events ?? parsed.stages ?? parsed.timeline ?? parsed.journal?.events;
+    assert.ok(Array.isArray(history));
+    assert.deepEqual(history.map(e=>[e.id??e.event_id,e.stage,e.status,e.created??e.timestamp]),
+                     ids.map(e=>[e.id,e.stage,e.status,e.created]));
+    if(missingPlanner) assert.ok(parsed.planner==null && parsed.planner_history==null && !raw.includes("d".repeat(64)));
+    if(job.state==="held"){
+      assert.ok(parsed.evidence==null && !raw.includes("c".repeat(64)));
+      assert.ok(!raw.includes("complete") && !raw.includes("approved"));
+      assert.ok(!parsed.approvals || parsed.approvals.length===0);
+      await page.getByRole("button",{name:"Hand back",exact:true}).waitFor();
+    } else if(!missingPlanner){
+      assert.ok(raw.includes("c".repeat(64)));
+      assert.equal(parsed.approvals?.length,2);
+      const patch=await download(page,"Download patch");
+      assert.equal(patch.bytes.toString(),"synthetic patch");
+      assert.equal(writes,1);
+    }
+    assert.equal(errors,0);
+    results.push({id:job.id,revision:job.revision,run_id:ids[0].run_id,outcome:job.state,
+                  events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length});
+  } finally {await page.close();}
+}
+(async()=>{
+  const browser=await chromium.launch({args:["--disable-gpu","--disable-software-rasterizer",
+    "--renderer-process-limit=1","--disable-threaded-animation","--disable-threaded-scrolling","--num-raster-threads=1"]});
+  try {await check(browser,jobs[0],false);await check(browser,jobs[1],false);await check(browser,jobs[0],true);}
+  finally {await browser.close();}
+  process.stdout.write(JSON.stringify(results));
+})().catch(()=>{process.exitCode=1});
+"""
+
+
+def browser_evidence(grants, files, checks):
+    """The browser owns the download event. Candidate files cannot supply QA receipts."""
+    profile = policy.require(grants, "qa_test", "tool")
+    assigned = {c["id"]: c["test_case"] for c in checks}
+    required = bool(set(assigned.values()) & set(EXPORT_CASES.values()))
+    if not required and not profile.get("browser"):
+        return None
+    if profile.get("browser") != "job_export" or any(assigned.get(k) != v for k, v in EXPORT_CASES.items()):
+        raise PermissionError("Require the approved browser profile and its three named checks")
+    paths = ("saarang/ui/app.js", "saarang/ui/index.html")
+    if not set(paths) <= set(grants["paths"]) or not set(paths) <= files.keys():
+        raise PermissionError("Missing approved browser assets")
+    assets = {k: files[k] for k in paths}
+    runner = developer.WORKSPACE + """
+import subprocess
+result = subprocess.run(["node", "-e", data["browser"]], capture_output=True, timeout=45)
+if result.returncode or len(result.stdout) > 4096:
+    sys.exit(1)
+sys.stdout.buffer.write(result.stdout)
+"""
+    image = grants["images"]["developer"]["image"]
+    try:
+        result = developer.sandbox(image, {"files": assets, "browser": EXPORT_BROWSER}, runner)
+        if result.returncode or len(result.stdout) > 4096:
+            raise ValueError("Browser verification failed")
+        records = json.loads(result.stdout)
+        if not isinstance(records, list) or len(records) != 3:
+            raise ValueError("Missing download records")
+        for item, expected in zip(records, [(41, 2, "complete", 7), (77, 3, "held", 2), (41, 2, "complete", 7)]):
+            if (not isinstance(item, dict) or set(item) != {"id", "revision", "run_id", "outcome", "events", "digest", "bytes"}
+                    or (item["id"], item["revision"], item["outcome"], item["events"]) != expected
+                    or not all(type(item[k]) is int for k in ("id", "revision", "events", "bytes"))
+                    or not 1 <= item["bytes"] <= 262144
+                    or not all(re.fullmatch("[a-f0-9]{64}", item[k]) for k in ("run_id", "digest"))):
+                raise ValueError("Invalid download record")
+        first = hashlib.sha256(b"story:PRIVATE_SYNTHETIC_FIRST2").hexdigest()
+        second = hashlib.sha256(b"story:PRIVATE_SYNTHETIC_SECOND3").hexdigest()
+        if ([item["run_id"] for item in records] != [first, second, first]
+                or records[0]["digest"] == records[1]["digest"]):
+            raise ValueError("Download identity mismatch")
+    except (ValueError, TypeError, OSError, TimeoutError, subprocess.TimeoutExpired):
+        raise ValueError("Independent browser download verification failed") from None
+    return {"profile": "job_export", "candidate": policy.digest(files), "checks": list(EXPORT_CASES),
+            "assets": policy.digest(assets), "downloads": records,
+            "harness": hashlib.sha256(EXPORT_BROWSER.encode()).hexdigest()}
+
+
 def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets, final):
     """Use the immutable candidate and independently authorized test profile."""
     policy.require(grants, "qa_read", "tool")
@@ -111,6 +297,14 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
             if not receipt["passed"]:
                 raise ValueError("Independent regression or acceptance checks failed")
             return {"receipt": {**state["receipt"], **receipt}}
+
+    def browser(state):
+        with trace.step("test_browser", candidate=candidate, tasks=tasks) as step:
+            evidence = browser_evidence(grants, files, checks)
+            if not evidence:
+                raise ValueError("Missing independent browser evidence")
+            step.details.update(evidence)
+            return {"receipt": {**state["receipt"], "browser": evidence}}
 
     def design(state):
         retry = state.get("retry", False)
@@ -174,7 +368,12 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     if final:
         graph.add_node("design", design)
         graph.add_node("scenarios", scenarios)
-        graph.add_edge("regression", "design")
+        if profile.get("browser") or set(EXPORT_CASES.values()) & {c["test_case"] for c in checks}:
+            graph.add_node("browser", browser)
+            graph.add_edge("regression", "browser")
+            graph.add_edge("browser", "design")
+        else:
+            graph.add_edge("regression", "design")
         graph.add_conditional_edges("design", lambda s: "design" if s["retry"] else "scenarios",
                                     ["design", "scenarios"])
         if targets:
@@ -186,7 +385,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     else:
         graph.add_edge("regression", END)
     # The outer graph counts waves. This graph needs up to six steps, including a design retry.
-    result = graph.compile().invoke({}, {"recursion_limit": 7})["receipt"]
+    result = graph.compile().invoke({}, {"recursion_limit": 8})["receipt"]
     for task in tasks:
         memory = Memory(db, run_id, "tester", task_id=task)
         memory.record("qa:" + candidate, "test_wave", "passed" if result["passed"] else "blocked",

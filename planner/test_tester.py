@@ -1,4 +1,7 @@
+import hashlib
 import json
+from pathlib import Path
+import subprocess
 import os
 import unittest
 from unittest.mock import patch
@@ -8,6 +11,88 @@ from .workflow_fixture import EDITS, WorkflowFixture
 
 
 class TesterTests(unittest.TestCase):
+    def browser_inputs(self):
+        checks = [{"id": key, "test_case": value} for key, value in tester.EXPORT_CASES.items()]
+        grants = {"paths": ["saarang/ui/index.html", "saarang/ui/app.js"],
+                  "images": {"developer": {"image": os.getenv("SAARANG_TEST_DEVELOPER_IMAGE", "")}},
+                  "grants": {"qa_test": {"enabled": True, "version": 1, "kind": "tool",
+                                        "settings": {"test_file": "protected.py", "browser": "job_export"}}}}
+        files = {"saarang/ui/index.html": Path("saarang/ui/index.html").read_text(), "saarang/ui/app.js": ""}
+        return grants, files, checks
+
+    def test_browser_gate_rejects_missing_or_forged_receipts(self):
+        grants, files, checks = self.browser_inputs()
+        for result in (subprocess.CompletedProcess([], 1, "", "PRIVATE"),
+                       subprocess.CompletedProcess([], 0, "[]", ""),
+                       subprocess.CompletedProcess([], 0, "PRIVATE", ""),
+                       subprocess.CompletedProcess([], 0, '[{"id":41}]', "")):
+            with patch.object(tester.developer, "sandbox", return_value=result), \
+                    self.assertRaisesRegex(ValueError, "Independent browser"):
+                tester.browser_evidence(grants, files, checks)
+        with self.assertRaises(PermissionError):
+            tester.browser_evidence(grants, files, checks[:2])
+        grants["grants"]["qa_test"]["settings"].pop("browser")
+        with self.assertRaises(PermissionError):
+            tester.browser_evidence(grants, files, checks)
+
+    @unittest.skipUnless(os.getenv("SAARANG_TEST_DEVELOPER_IMAGE"), "Requires a local browser image")
+    def test_independent_browser_requires_actual_distinct_downloads(self):
+        grants, files, checks = self.browser_inputs()
+        # These fixed documents are fixture data. The test page only offers the
+        # prebuilt files; it contains no product serializer or job export logic.
+        def record(job, revision, state, suffix, timeline):
+            run_id = hashlib.sha256(("story:PRIVATE_SYNTHETIC_" + suffix + str(revision)).encode()).hexdigest()
+            return {"job_id": job, "revision": revision, "run_id": run_id, "outcome": state,
+                    "events": [{"id": i,"stage": stage,"status": status,"created": 1700000000+i}
+                               for i,stage,status in timeline]}
+
+        complete = record(41, 2, "complete", "FIRST", [
+            (1,"intake","accepted"),(3,"planner","running"),(5,"approval","waiting"),
+            (6,"approval","approved"),(7,"developer","running"),(8,"approval","waiting"),
+            (9,"delivery","complete")])
+        complete.update(approvals=[6,9], evidence={"candidate":"c"*64})
+        held = record(77, 3, "held", "SECOND", [(2,"intake","accepted"),(4,"approval","held")])
+        stub = """
+        const view=document.querySelector("#view");
+        const add=(name,action,cls="")=>{
+          const b=document.createElement("button");
+          b.textContent=name;b.onclick=action;b.className=cls;view.append(b);
+        };
+        const offer=(data,name)=>{
+          const e=document.createElement("a");e.download=name;
+          e.href=URL.createObjectURL(new Blob([data]));e.click();
+        };
+        document.querySelector('[data-page="Jobs"]').onclick=()=>{
+          view.replaceChildren();
+          for(const [label,documentBytes] of Object.entries(FILES)){
+            add(label,()=>{
+              view.replaceChildren();
+              add("Timeline",()=>{});
+              add("Export JSON",()=>offer(documentBytes,"fixture.json"));
+              if(label.startsWith("Hold")) add("Hand back",()=>{});
+              else add("Download patch",async()=>{
+                const res=await fetch("/story/patch",{method:"POST",body:JSON.stringify({
+                  id:41,approval:"PRIVATE_SYNTHETIC_APPROVED"})});
+                offer((await res.json()).patch,"fixture.patch");
+              });
+            },"card");
+          }
+        };
+        """
+        def page(held_file):
+            return "const FILES="+json.dumps({"Normalize a label":json.dumps(complete),
+                                              "Hold a label":json.dumps(held_file)})+";"+stub
+        files["saarang/ui/app.js"] = page(held)
+        result = tester.browser_evidence(grants, files, checks)
+        self.assertEqual([x["outcome"] for x in result["downloads"]], ["complete", "held", "complete"])
+        self.assertEqual([x["id"] for x in result["downloads"]], [41,77,41])
+        self.assertEqual(result["downloads"][0]["digest"], hashlib.sha256(json.dumps(complete).encode()).hexdigest())
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        for invalid in (complete, {**held, "raw": "PRIVATE_SYNTHETIC_LEAK"}):
+            files["saarang/ui/app.js"] = page(invalid)
+            with self.assertRaisesRegex(ValueError, "Independent browser"):
+                tester.browser_evidence(grants, files, checks)
+
     def test_scenario_requires_exact_task_mapping_and_assertion(self):
         good = tester.Scenarios(source="class Suite:\n    def test_case(self): self.assertEqual(item(), 1)",
                                 cases={"T1": "test_case"})

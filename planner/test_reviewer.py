@@ -20,14 +20,47 @@ class ReviewIntegration(WorkflowFixture):
         checksum = self.plan()["hash"]
         self.approve(checksum)
         self.defect = True
-        with self.assertRaisesRegex(ValueError, "Reviewer requested changes"):
+        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
             self.build(checksum)
         self.assertEqual(self.repo.writes, [])
-        self.assertEqual(self.trace()["steps"][-1]["status"], "blocked")
+        steps = self.trace()["steps"]
+        self.assertEqual([s["status"] for s in steps if s["step"] == "review"], ["blocked"])
+        self.assertEqual(steps[-1]["reason"], "repeated_candidate")
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_checkpoints").fetchone()["n"], 0)
         self.defect = False
-        self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")
-        self.assertEqual([schema for schema, model in self.calls].count("Candidate"), 1)
-        self.assertEqual(len(self.repo.writes), 4)
+        with self.assertRaisesRegex(ValueError, "exhausted"):
+            self.build(checksum)
+        self.assertEqual([schema for schema, model in self.calls].count("Candidate"), 2)
+        self.assertEqual(self.repo.writes, [])
+
+    def test_reviewer_correction_is_bounded_and_retests_a_new_candidate(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        attempts = []
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "Candidate":
+                attempts.append(data["failed_candidate"])
+                if len(attempts) == 1:
+                    return {**answer, "edits": {**EDITS, "app.py": "def value(quantity=1): return 1\n"}}
+            if schema == "Verdict" and len(attempts) == 1:
+                return {"findings": [{"path": "app.py", "line": 1, "defect": "PRIVATE_SYNTHETIC_REVIEW"}]}
+            return answer
+
+        self.response = reply
+        result = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["edits"], EDITS)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[1]["validation"][0]["code"], "review_changes_required")
+        self.assertNotIn("PRIVATE_SYNTHETIC_REVIEW", str(attempts))
+        steps = self.trace()["steps"]
+        self.assertEqual([s["status"] for s in steps if s["step"] == "review"], ["blocked", "passed"])
+        self.assertEqual([s["status"] for s in steps if s["step"] == "sandbox"], ["passed", "passed"])
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_checkpoints").fetchone()["n"], 1)
+        self.assertEqual(self.repo.writes, [])
 
     def test_reviewer_rejects_a_changed_candidate_before_model_call(self):
         self.plan()
@@ -82,9 +115,10 @@ class ReviewIntegration(WorkflowFixture):
 
         self.trace_spec = self.db.execute("SELECT spec FROM planner_runs").fetchone()["spec"]
         self.response = reply
-        with self.assertRaisesRegex(ValueError, "Reviewer requested changes"):
+        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
             self.build(checksum)
-        stages = self.trace()["steps"]
+        stages = [s for s in self.trace()["steps"] if s["step"] in ("sandbox", "review_static", "review")
+                  and s["status"] != "stopped"]
         self.assertEqual([(s["step"], s["status"]) for s in stages[-3:]],
                          [("sandbox", "passed"), ("review_static", "passed"), ("review", "blocked")])
         self.assertEqual(stages[-1]["details"]["findings"][0]["path"], "app.py")
@@ -103,9 +137,10 @@ class ReviewIntegration(WorkflowFixture):
             return answer
 
         self.response = reply
-        with self.assertRaisesRegex(ValueError, "Reviewer requested changes"):
+        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
             self.build(checksum)
-        stages = self.trace()["steps"]
+        stages = [s for s in self.trace()["steps"] if s["step"] in ("sandbox", "review_static")
+                  and s["status"] != "stopped"]
         self.assertEqual((stages[-2]["status"], stages[-1]["reason"]), ("passed", "test_integrity"))
         self.assertIn("test_value", stages[-1]["details"]["findings"][0]["defect"])
         self.assertNotIn("Verdict", [schema for schema, _ in self.calls])

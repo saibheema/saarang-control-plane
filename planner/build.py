@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import ast
 import os
+import re
 import subprocess
 import time
 
@@ -25,26 +26,37 @@ class UnitTest(BaseModel):
     test_case: str = Field(pattern=r"^test_[A-Za-z0-9_]+$")
 
 
+class TextEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    before: StrictStr = Field(min_length=1, max_length=128000)
+    after: StrictStr = Field(max_length=256000)
+
+
 class Candidate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    edits: dict[str, StrictStr] = Field(min_length=1, max_length=20)
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_digest: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
+    edits: dict[str, list[TextEdit]] = Field(min_length=1, max_length=20)
     unit_tests: list[UnitTest] = Field(min_length=1, max_length=30)
 
 
 class Rejection(BaseModel):
     """Safe retry data. Never include rejected values, exception messages or model text."""
     model_config = ConfigDict(extra="forbid", strict=True)
-    category: Literal["response", "schema", "manifest", "transport"]
+    category: Literal["response", "schema", "manifest", "transport", "edit", "review"]
     code: Literal["invalid_json", "incomplete_json", "duplicate_fields", "invalid_json_value",
                   "missing_message", "missing", "empty", "too_many", "wrong_type", "extra_field",
                   "invalid_name", "invalid_shape", "duplicate_unit", "acceptance_overlap",
                   "unit_file_outside_assignment", "unit_file_not_edited", "existing_unit",
                   "unit_not_defined", "duplicate_definition", "invalid_test_syntax",
-                  "provider_failure", "provider_timeout", "provider_unavailable"]
-    field: Literal["response", "edits", "unit_tests", "test_file", "test_case"] = "response"
+                  "provider_failure", "provider_timeout", "provider_unavailable",
+                  "missing_anchor", "ambiguous_anchor", "overlapping_anchors", "empty_patch",
+                  "unchanged_edit", "removed_interface", "baseline_test_changed", "invalid_syntax",
+                  "review_changes_required"]
+    field: Literal["response", "edits", "unit_tests", "test_file", "test_case", "source_digest"] = "response"
     index: int | None = Field(default=None, ge=0, lt=30)
     line: int | None = Field(default=None, ge=1, le=1048576)
     column: int | None = Field(default=None, ge=1, le=1048576)
+    path_index: int | None = Field(default=None, ge=0, lt=20)
 
 
 class UnitManifestError(ValueError):
@@ -63,7 +75,7 @@ def model_rejections(error):
     failures = []
     for item in error.errors(include_input=False, include_context=False, include_url=False)[:4]:
         location = item["loc"]
-        field = location[0] if location and location[0] in ("edits", "unit_tests") else "response"
+        field = location[0] if location and location[0] in ("edits", "unit_tests", "source_digest") else "response"
         index = None
         if field == "unit_tests" and len(location) > 1 and type(location[1]) is int and location[1] < 30:
             index = location[1]
@@ -74,18 +86,93 @@ def model_rejections(error):
     return failures
 
 
-def candidate_contract(handoff):
+class EditError(ValueError):
+    def __init__(self, code, path_index, line=None):
+        super().__init__("Candidate edit rejected")
+        self.rejection = Rejection(category="edit", field="edits", code=code, path_index=path_index, line=line)
+
+
+def apply_edits(handoff, source, response):
+    """Resolve disjoint, unique anchors against the original source before changing any text."""
+    if response.source_digest != policy.digest(source):
+        raise PermissionError("Candidate source digest differs from the approved snapshot")
+    paths = handoff["write_paths"]
+    if not set(response.edits) <= set(paths):
+        raise PermissionError("Candidate exceeds the approved write paths")
+    edits = {}
+    for path, changes in response.edits.items():
+        original = source[path]
+        index = paths.index(path)
+        if not 1 <= len(changes) <= 30:
+            raise EditError("empty_patch" if not changes else "too_many", index)
+        spans = []
+        for change in changes:
+            if "\0" in change.after:
+                raise PermissionError("Invalid replacement text")
+            start = original.find(change.before)
+            if start < 0:
+                raise EditError("missing_anchor", index)
+            if original.find(change.before, start + 1) >= 0:
+                raise EditError("ambiguous_anchor", index)
+            if change.before == change.after:
+                raise EditError("unchanged_edit", index)
+            spans.append((start, start + len(change.before), change.after))
+        spans.sort()
+        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+            raise EditError("overlapping_anchors", index)
+        updated = original
+        for start, end, replacement in reversed(spans):
+            updated = updated[:start] + replacement + updated[end:]
+        if updated == original:
+            raise EditError("unchanged_edit", index)
+        edits[path] = updated
+    return edits
+
+
+def preserve_baseline(handoff, source, edits):
+    """Reject deleted entry points and changed baseline tests before executing candidate code."""
+    for path, text in edits.items():
+        index = handoff["write_paths"].index(path)
+        if path.endswith((".js", ".cjs", ".mjs")):
+            pattern = r"^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\("
+            old = set(re.findall(pattern, source[path], re.MULTILINE))
+            new = set(re.findall(pattern, text, re.MULTILINE))
+            allowed = set(handoff.get("approved_removals", {}).get(path, []))
+            if old - new - allowed:
+                raise EditError("removed_interface", index)
+        if path.endswith(".py") and path in {c["test_file"] for c in handoff["checks"]}:
+            try:
+                old = ast.parse(source[path])
+                new = ast.parse(text)
+            except (ValueError, SyntaxError, RecursionError):
+                raise EditError("invalid_syntax", index) from None
+            existing = {n.name: n for n in ast.walk(old) if isinstance(n, ast.FunctionDef)
+                        and n.name.startswith("test_")}
+            methods = [n for n in ast.walk(new) if isinstance(n, ast.FunctionDef) and n.name in existing]
+            for name, node in existing.items():
+                matches = [method for method in methods if method.name == name]
+                if len(matches) != 1 or ast.dump(matches[0]) != ast.dump(node):
+                    raise EditError("baseline_test_changed", index, node.lineno)
+
+
+def candidate_contract(handoff, source=None):
     """Keep the transport shape and the task-specific manifest rules explicit on every attempt."""
     checks = handoff["checks"]
     return {
-        "edits": "Object mapping only changed write_paths to complete replacement strings. No patches.",
+        "source_digest": policy.digest(source) if source is not None else None,
+        "edits": "Map each changed write path to 1–30 non-overlapping edits. Each edit has before "
+                 "and after strings. before must be an exact, unique fragment of the original file, "
+                 "including whitespace. Replace only that fragment with after. To append, use a "
+                 "unique final fragment and repeat it in after followed by the new content. "
+                 "Everything outside the anchors is retained. Never return a full-file rewrite.",
         "allowed_paths": handoff["write_paths"],
         "required_test_files": sorted({check["test_file"] for check in checks}),
         "acceptance_methods": [{"test_file": c["test_file"], "test_case": c["test_case"]} for c in checks],
         "unit_tests": "Array of 1 to 30 unique objects with exactly test_file and test_case. "
                       "Use only newly added unittest methods in edited required_test_files. "
                       "Each test_case must be a bare test_ name. Exclude all acceptance_methods and existing tests.",
-        "response": "Return exactly edits and unit_tests. Use escaped JSON strings, no prose or fences.",
+        "response": "Return exactly source_digest (copy it verbatim), edits and unit_tests. "
+                    "Use escaped JSON strings, no prose or fences.",
         "preflight": "Check the final JSON parses. Compare the unit manifest to new methods in the "
                      "replacement files. Confirm every assigned acceptance method is present, and "
                      "at least one separate unit method is listed exactly once.",
@@ -243,12 +330,17 @@ class Build:
                     payload["input"] != policy.digest([self.checksum, handoff, source])):
                 raise PermissionError("Task checkpoint changed")
             edits, receipt = payload["edits"], payload["receipt"]
+            if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
+                AND step IN ('review','review_static') AND status='blocked' AND details->>'candidate'=%s""",
+                (self.run_id, task, receipt["candidate"])).fetchone():
+                raise PermissionError("Reviewer rejected this checkpoint")
             if (not set(edits) <= set(handoff["write_paths"]) or not receipt["passed"]
                     or receipt["candidate"] != policy.digest(edits)
                     or receipt["base"] != handoff["base_commit"] or receipt["task"] != task
                     or receipt["developer_image"] != handoff["developer_image"]
                     or receipt["acceptance_ids"] != [check["id"] for check in handoff["checks"]]):
                 raise PermissionError("Invalid task checkpoint")
+            preserve_baseline(handoff, source, edits)
             self.validate_units(handoff, receipt["unit_tests"], edits, source)
             if "review" in receipt and (not receipt["review"]["passed"] or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
@@ -293,7 +385,7 @@ class Build:
                         "handoff": handoff, "source": source, "history": trace.memory.recall(),
                         "failed_candidate": state["previous"], "protected_test": self.test,
                         "metrics": self.spec["metrics"],
-                        "output_contract": candidate_contract(handoff),
+                        "output_contract": candidate_contract(handoff, source),
                     }
 
                     def reject(reason, failures):
@@ -321,14 +413,14 @@ class Build:
                         step.details["validation"] = [Rejection(category="transport", code=code).model_dump(
                             exclude_none=True)]
                         raise
-                    edits = response.edits
-                    if not set(edits) <= set(handoff["write_paths"]) or any(
-                            text == source[path] or "\0" in text for path, text in edits.items()):
-                        raise PermissionError("Require changed text inside the approved write paths")
                     units = [unit.model_dump() for unit in response.unit_tests]
-                    step.details["candidate"] = policy.digest(edits)
                     try:
+                        edits = apply_edits(handoff, source, response)
+                        step.details["candidate"] = policy.digest(edits)
+                        preserve_baseline(handoff, source, edits)
                         self.validate_units(handoff, units, edits, source)
+                    except EditError as error:
+                        return reject("invalid_edit", [error.rejection])
                     except UnitManifestError as error:
                         return reject("invalid_unit_manifest", [error.rejection])
                     return {"edits": edits, "units": units, "retry": False,
@@ -360,7 +452,18 @@ class Build:
                                           *self.instructions["reviewer"], handoff, source,
                                           state["edits"], state["receipt"])
                 if not verdict["passed"]:
-                    raise ValueError("Reviewer requested changes. See the task trace.")
+                    # A tested candidate is provisional. A rejected one must never be restored.
+                    db.execute("DELETE FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
+                               (self.run_id, task))
+                    if state.get("attempt", attempts) >= handoff["max_attempts"]:
+                        raise ValueError("Reviewer requested changes. Task exhausted its candidate attempts.")
+                    locations = [Rejection(category="review", code="review_changes_required", field="edits",
+                                           path_index=handoff["write_paths"].index(f["path"]), line=f["line"]
+                                           ).model_dump(exclude_none=True) for f in verdict["findings"][:4]]
+                    return {"retry": True, "attempt": state.get("attempt", attempts),
+                            "previous": {"issue": "Reviewer rejected the candidate. Recheck the approved "
+                                       "requirements and indicated locations. Preserve all existing behavior.",
+                                       "candidate": verdict["candidate"], "validation": locations}}
                 result = {"edits": state["edits"], "receipt": {**state["receipt"], "review": verdict}}
                 self.checkpoint(db, handoff, source, result)
                 return result
@@ -376,9 +479,10 @@ class Build:
                                         ["route", "verify"])
             graph.add_conditional_edges("verify", lambda s: "route" if s["retry"] else "review",
                                         ["route", "review"])
-            graph.add_edge("review", END)
-            result = graph.compile().invoke(saved or {"attempt": attempts, "previous": None},
-                                            {"recursion_limit": 3 * handoff["max_attempts"] + 2})
+            graph.add_conditional_edges("review", lambda s: "route" if s["retry"] else END, ["route", END])
+            result = graph.compile().invoke({**saved, "attempt": attempts, "retry": False} if saved else
+                                            {"attempt": attempts, "previous": None},
+                                            {"recursion_limit": 4 * handoff["max_attempts"] + 2})
             return result["edits"], result["receipt"]
 
     @staticmethod

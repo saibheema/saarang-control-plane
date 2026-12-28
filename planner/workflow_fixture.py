@@ -21,7 +21,7 @@ from psycopg.rows import dict_row
 from saarang import project
 from saarang.store import Store
 
-from . import __main__, developer, tools
+from . import __main__, developer, tools, policy
 from .github_fixture import GitHub
 
 REPO = "owner/project"
@@ -191,6 +191,25 @@ class WorkflowFixture(unittest.TestCase):
         schema = request["schema"]["title"]
         self.calls.append((schema, command[command.index("--model")+1]))
         answer = self.response(schema, request["data"])
+        # Convert the fixture's expected file contents to anchored wire edits. The real
+        # candidate parser never accepts the legacy full-file response.
+        if schema == "Candidate" and "edits" in answer:
+            source = request["data"]["source"]
+            changes = {}
+            for path, text in answer["edits"].items():
+                if path not in source:
+                    changes[path] = [{"before": "outside scope", "after": text}]
+                    continue
+                original = source[path]
+                before = original
+                after = text
+                if text.startswith(original) and original:
+                    before = original.splitlines(keepends=True)[-1]
+                    if original.count(before) != 1:
+                        before = original
+                    after = before + text[len(original):]
+                changes[path] = [{"before": before, "after": after}]
+            answer = {**answer, "source_digest": policy.digest(source), "edits": changes}
         events = [{"item": {"type": "agent_message", "text": json.dumps(answer)}},
                   {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 20}}]
         return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)))

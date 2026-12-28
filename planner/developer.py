@@ -112,10 +112,13 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
     with trace.step("sandbox", task_id=task_id, developer=handoff["developer"],
                     candidate=candidate, base=handoff["base_commit"]) as step:
         previous = trace.db.execute("""
-            SELECT attempt,status,details->>'candidate' AS candidate FROM planner_steps
-            WHERE run_id=%s AND task_id=%s AND step='sandbox' AND status<>'running'
-            ORDER BY id""", (trace.run_id, task_id)).fetchall()
-        if any(row["status"] == "passed" for row in previous):
+            SELECT s.attempt,s.status,s.details->>'candidate' AS candidate,
+                   EXISTS(SELECT 1 FROM planner_steps r WHERE r.run_id=s.run_id AND r.task_id=s.task_id
+                          AND r.step IN ('review','review_static') AND r.status='blocked'
+                          AND r.details->>'candidate'=s.details->>'candidate' AND r.id>s.id) AS rejected
+            FROM planner_steps s WHERE s.run_id=%s AND s.task_id=%s AND s.step='sandbox' AND s.status<>'running'
+            ORDER BY s.id""", (trace.run_id, task_id)).fetchall()
+        if any(row["status"] == "passed" and not row.get("rejected", False) for row in previous):
             step.finish("stopped", "already_passed")
         elif any(row["status"] in ("stopped", "blocked") for row in previous):
             step.finish("stopped", "prior_terminal_result")

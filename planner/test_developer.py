@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from saarang import project
-from .build import Build, Candidate, UnitManifestError, model_rejections
+from .build import Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, EditError
 from .workflow_fixture import WorkflowFixture
 from . import router, spec, developer, images, policy, trace
 
@@ -46,13 +46,52 @@ class Builder(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.builder.validate_schedule()
 
+    def test_anchored_edits_preserve_unrelated_contents_and_reject_whole_file_strings(self):
+        source = {"app.js": "function home() { return 1; }\nfunction detail() { return 2; }\n",
+                  "test.py": "def test_old(): assert value() == 1\n"}
+        task = {**self.task, "write_paths": list(source)}
+        unit = {"test_file": "test.py", "test_case": "test_extra"}
+        data = {"source_digest": policy.digest(source), "unit_tests": [unit],
+                "edits": {"app.js": [{"before": "return 2;", "after": "return 3;"}],
+                          "test.py": [{"before": "== 1\n", "after": "== 1\ndef test_extra(): assert value() > 0\n"}]}}
+        edits = apply_edits(task, source, Candidate.model_validate(data))
+        preserve_baseline(task, source, edits)
+        self.assertIn("function home() { return 1; }", edits["app.js"])
+        self.assertIn("function detail() { return 3; }", edits["app.js"])
+        self.assertTrue(edits["test.py"].startswith(source["test.py"]))
+        with self.assertRaises(ValidationError):
+            Candidate.model_validate({**data, "edits": {"app.js": "function detail() {}"}})
+        with self.assertRaises(PermissionError):
+            apply_edits(task, source, Candidate.model_validate({**data,"source_digest":"a"*64}))
+        for path, text, code in [("app.js","function detail() {}","removed_interface"),
+                                 ("test.py","def test_extra(): pass","baseline_test_changed")]:
+            with self.assertRaises(EditError) as error:
+                preserve_baseline(task,source,{path:text})
+            self.assertEqual(error.exception.rejection.code,code)
+        preserve_baseline({**task,"approved_removals":{"app.js":["home"]}},source,{"app.js":"function detail() {}"})
+
+    def test_anchors_reject_scope_ambiguity_and_overlap_without_partial_application(self):
+        source = {"app.py": "first middle last middle"}
+        task = {"write_paths": ["app.py"]}
+        data = {"source_digest":policy.digest(source),
+                "unit_tests":[{"test_file":"test.py","test_case":"test_extra"}]}
+        for entries, reason in [
+            ([{"before":"middle","after":"other"}],"ambiguous_anchor"),
+            ([{"before":"not here","after":"other"}],"missing_anchor"),
+            ([{"before":"first middle","after":"other"},{"before":"first","after":"next"}],"overlapping_anchors"),
+        ]:
+            with self.subTest(reason=reason), self.assertRaises(EditError) as raised:
+                apply_edits(task, source, Candidate.model_validate({**data,"edits":{"app.py":entries}}))
+            self.assertEqual(raised.exception.rejection.code,reason)
+            self.assertEqual(source["app.py"],"first middle last middle")
+
     def test_model_output_is_only_file_text(self):
         units = [{"test_file": "test.py", "test_case": "test_extra"}]
         for output in ({"edits": {}, "unit_tests": units}, {"edits": {"left.py": 1}, "unit_tests": units},
                        {"edits": {"left.py": "text"}, "unit_tests": units, "run": "cmd"},
                        {"edits": {"left.py": "text"}}):
             with self.assertRaises(ValueError):
-                Candidate.model_validate(output)
+                Candidate.model_validate({**output, "source_digest": "a"*64})
 
     def test_manifest_reasons_are_specific_and_do_not_echo_untrusted_fields(self):
         task = {**self.task, "write_paths": ["left.py", "test.py"]}
@@ -86,7 +125,8 @@ class Builder(unittest.TestCase):
             ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{}] * 20}, "test_file", "missing"),
         ]:
             with self.subTest(field=field, code=code), self.assertRaises(ValidationError) as raised:
-                Candidate.model_validate(data)
+                Candidate.model_validate({**data, "source_digest": "a"*64,
+                                          "edits": {"test.py": [{"before": "old", "after": "PRIVATE"}]}})
             failures = model_rejections(raised.exception)
             self.assertEqual((failures[0].field, failures[0].code), (field, code))
             self.assertLessEqual(len(failures), 4)

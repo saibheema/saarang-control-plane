@@ -307,7 +307,8 @@ replacement text stay out of the retry. Missing or malformed reports are recorde
 The original attempt limit still applies.
 
 Each developer request includes the exact writable paths and assigned acceptance methods.
-Return a single JSON object with `edits` (complete changed file contents) and `unit_tests`
+Return a single JSON object with the supplied `source_digest`, `edits` (per-path arrays of
+unique, non-overlapping `before` and `after` fragments), and `unit_tests`
 (one to thirty distinct new unittest methods in the edited assigned test files). Existing
 methods, acceptance methods and missing definitions cannot satisfy the additional unit
 requirement. Each proposal counts as one attempt. A rejected proposal records up to four
@@ -316,6 +317,22 @@ attempt gets those codes and any preceding sandbox failure. Transport failures s
 separately. An assertion may include a zero-based ordinal within the named test, when the
 host can match one assertion to that line. Ambiguous locations have no ordinal.
 Structured output is validated locally against the response schema and the approved handoff.
+The host applies anchors against the original snapshot. Omitted text is preserved. Before
+sandbox execution the host rejects missing JavaScript entry points and changed existing tests.
+A reviewer rejection invalidates the provisional checkpoint. A new candidate can be proposed
+only within the original task budget, and must pass the sandbox and review again.
+
+The `qa_test` profile `"browser":"job_export"` requires independent Chromium downloads.
+The versioned tester uses a separate offline workspace, validates parsed bytes and records
+candidate and artifact digests. Missing browser support or evidence blocks integration.
+
+For an explicitly authorized local infrastructure retry, use the ordinary exact-hash
+`approve` command with `--continuation SCHEMA RUN_ID OLD_HASH --repair-proof FILE`.
+Both histories must be in the same PostgreSQL database. The operator supplies the current
+owner decision. The old label alone cannot authenticate anyone or approve a new run.
+The command checks the original approval and failure, current review, unchanged task and
+permissions, and a verified local repair. It records a single-use decision in the same
+transaction as the new approval. This path grants no publication or final acceptance.
 
 The reviewer graph first checks for changed existing tests and missing assertions. It then
 reviews the exact tested candidate against the task, source and requirements. Findings must

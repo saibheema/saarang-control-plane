@@ -141,8 +141,8 @@ class Lifecycle(WorkflowFixture):
     def test_recover_interrupted_step_and_refuse_modified_checkpoint(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)
-        self.defect = True
-        with self.assertRaisesRegex(ValueError, "Reviewer requested changes"):
+        with patch("planner.reviewer.review", side_effect=RuntimeError("Interrupted reviewer")), \
+                self.assertRaisesRegex(RuntimeError, "Interrupted reviewer"):
             self.build(checksum)
         run_id = self.trace()["run_id"]
         self.db.execute("""INSERT INTO planner_steps(run_id,step,task_id,attempt,exit_criteria)

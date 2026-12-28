@@ -36,8 +36,13 @@ def validate_settings(name, settings):
         if settings:
             raise ValueError("Developer file access is defined by the task handoff")
     elif name in ("dev_test", "qa_test"):
-        if "test_file" not in settings or settings.keys() - {"test_file", "image", "metric_file"}:
+        allowed = {"test_file", "image", "metric_file"}
+        if name == "qa_test":
+            allowed.add("browser")
+        if "test_file" not in settings or settings.keys() - allowed:
             raise ValueError("Use an approved Python test file")
+        if "browser" in settings and settings["browser"] != "job_export":
+            raise ValueError("Unknown independent browser profile")
         for key in ("test_file", "metric_file"):
             if key in settings and (not isinstance(settings[key], str)
                                     or not re.fullmatch(r"[A-Za-z0-9_./-]+\.py", settings[key])):

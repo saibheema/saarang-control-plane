@@ -166,12 +166,20 @@ def execute(planner, args, graph):
         result = current.values["result"]
         if policy.digest(result["spec"]) != args.hash:
             raise ValueError("Spec hash mismatch")
-        approved = planner.db.execute("""UPDATE planner_runs SET approved_by=%s
-            WHERE id=%s AND spec_hash=%s AND approved_by IS NULL""",
-            (args.owner, planner.id, args.hash))
-        if not approved.rowcount:
-            raise ValueError("Hash mismatch or already approved")
-        return {"approved": args.hash, "owner": args.owner}
+        decision = None
+        with planner.db.transaction():
+            if args.continuation or args.repair_proof:
+                from . import continuity
+                decision = continuity.record(planner, args, result["spec"])
+            approved = planner.db.execute("""UPDATE planner_runs SET approved_by=%s
+                WHERE id=%s AND spec_hash=%s AND approved_by IS NULL""",
+                (args.owner, planner.id, args.hash))
+            if not approved.rowcount:
+                raise ValueError("Hash mismatch or already approved")
+        answer = {"approved": args.hash, "owner": args.owner}
+        if decision:
+            answer["continuity"] = decision
+        return answer
     if args.answer:
         if not current.interrupts:
             raise ValueError("No question is waiting for an answer")
@@ -300,6 +308,8 @@ def main():
         if name == "approve":
             command.add_argument("hash")
             command.add_argument("owner")
+            command.add_argument("--continuation", nargs=3, metavar=("SCHEMA", "RUN", "HASH"))
+            command.add_argument("--repair-proof", type=Path)
     args = parser.parse_args()
     with psycopg.connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True, row_factory=dict_row) as db:
         if args.command == "init":

@@ -118,6 +118,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS planner_runs_policy_key
 DROP INDEX IF EXISTS planner_runs_mode_key;
 ALTER TABLE planner_runs DROP CONSTRAINT IF EXISTS planner_runs_scope_request_id_revision_key;
 
+-- A continuity decision records an explicit owner authorization for one new hash.
+-- It is never an approval credential and cannot be spent a second time.
+CREATE TABLE IF NOT EXISTS approval_continuity (
+    source_run text PRIMARY KEY,
+    target_run text UNIQUE NOT NULL REFERENCES planner_runs(id),
+    owner text NOT NULL,
+    decision jsonb NOT NULL,
+    digest text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (source_run<>target_run)
+);
+
 CREATE TABLE IF NOT EXISTS planner_events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     run_id text NOT NULL REFERENCES planner_runs(id),
