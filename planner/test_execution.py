@@ -176,6 +176,32 @@ class Independent(unittest.TestCase):
     def local_build(self, spec):
         return self.cli("build", "repo", self.job, spec["hash"], "--db", self.journal)
 
+    def test_export_contract_reaches_intake_before_source_read(self):
+        for name in ("export_contract", "browser_checks"):
+            path = self.request.parent / (name + ".yaml")
+            path.write_text(f"name: {name}\ninstructions: Keep both named downloads.\n")
+            self.cli("register-skill", name, "--file", path)
+            self.db.execute("INSERT INTO agent_grants VALUES ('repo','planner',%s,true)", (name,))
+            self.db.execute("INSERT INTO planner_skills VALUES ('repo','planner','feature',%s)", (name,))
+        original = self.response
+
+        def inspect(schema, data):
+            if schema == "Review":
+                contract = data["registered_contract"]
+                self.assertEqual(contract["contract"], "Keep both named downloads.")
+                self.assertEqual(contract["developer"]["protected_test"], PROTECTED)
+                self.assertEqual(contract["tester"]["browser"], "job_export")
+                self.assertEqual(contract["approved_paths"], sorted(self.source))
+                if "draft" in data:
+                    self.assertIn("def for_jobs(", data["approved_sources"]["planner/trace.py"])
+                    self.assertIn('job["ticket"]', data["approved_sources"]["planner/trace.py"])
+                else:
+                    self.assertNotIn("approved_sources", data)
+            return original(schema, data)
+
+        self.response = inspect
+        self.assertTrue(self.plan()["hash"])
+
     def test_browser_failure_is_corrected_within_the_same_budget(self):
         self.reject_first = False
         plan = self.plan()

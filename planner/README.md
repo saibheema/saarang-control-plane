@@ -351,6 +351,8 @@ A reviewer rejection invalidates the provisional checkpoint. A new candidate can
 only within the original task budget, and must pass the sandbox and review again.
 
 The `qa_test` profile `"browser":"job_export"` requires independent Chromium downloads.
+The active export contract and test profiles reach intake before any repository read. The
+independent handoff review receives the pinned snapshot and ticket-to-timeline mapping.
 For the nine-check Job export contract the developer produces the UI sections and Python
 methods in two bounded responses within one attempt. The host supplies the standalone
 browser and serializer test drivers, anchors the edits and verifies the combined candidate.

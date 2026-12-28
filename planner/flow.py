@@ -147,7 +147,7 @@ class Planner:
                     "saarang/audit.py", "saarang/fixture.py"}
         producers = {"saarang/store.py": {"snapshot", "approval", "record_check", "verification_summary"},
                      "saarang/project.py": {"plan", "build", "verify", "suite_digest"},
-                     "planner/trace.py": {"history"}, "saarang/server.py": {"snapshot"}}
+                     "planner/trace.py": {"history", "for_jobs"}, "saarang/server.py": {"snapshot"}}
         selected = {path: sources[path] for path in complete if path in sources}
         for path, names in producers.items():
             if path in sources:
@@ -157,6 +157,20 @@ class Planner:
         return {"approved_sources": selected, "approved_paths": sorted(sources),
                 "source_excerpts": sorted(producers.keys() & sources.keys())}
 
+    def export_context(self):
+        """Expose the active contract and configured gates before reading any repository files."""
+        if "export_contract" not in self.route["skills"]:
+            return {}
+        context = {"contract": self.grant("export_contract", "skill"),
+                   "approved_paths": sorted(self.policy["paths"])}
+        if "browser_checks" in self.route["skills"]:
+            context["browser_checks"] = self.grant("browser_checks", "skill")
+        for role, tool in (("developer", "dev_test"), ("tester", "qa_test")):
+            grants = policy.resolve(self.db, self.scope, self.job["repository"], agent=role)
+            settings = policy.require(grants, tool, "tool")
+            context[role] = {"protected_test": settings["test_file"], "browser": settings.get("browser")}
+        return context
+
     def review(self, state):
         handoff = bool(state.get("draft"))
         name = "handoff_review" if handoff else "intake_review"
@@ -164,6 +178,16 @@ class Planner:
         if handoff:
             skill += "\n" + self.instructions("review")
         data = {"inputs": state["inputs"], "kind": self.request.kind, "prior_episodes": state["episodes"]}
+        contract = self.export_context()
+        if contract:
+            data["registered_contract"] = contract
+            if not handoff:
+                skill += (" This is the intake stage before the repository read. Review the ticket and "
+                          "registered contract for consistency, scope and safety. The next stage reads "
+                          "the pinned files and checks the actual data producers. The build and QA stages "
+                          "verify the runtime and downloads. Ask for clarification on unresolved product "
+                          "decisions or conflicts. Keep implementation facts for verification against the "
+                          "sources during planning and the independent handoff review.")
         if handoff:
             data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
                         task_order=state["task_order"], **self.planning_sources(state))
