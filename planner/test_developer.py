@@ -8,6 +8,7 @@ from unittest.mock import patch
 from pydantic import ValidationError
 from saarang import project
 from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, limit_issues,
+                    check_review_budget,
                     EditError, discover_units, edit_record, browser_failure)
 from .workflow_fixture import WorkflowFixture
 from . import router, spec, developer, images, policy, trace
@@ -54,6 +55,24 @@ class Builder(unittest.TestCase):
         self.assertEqual(recorded.db.execute.call_args.args[1], ("run", "A", "method:A06", "method:A06"))
         with self.assertRaises(ValueError):
             router.validate({"issue_retries": 3})
+
+    def test_repeated_review_stops_before_a_fourth_proposal(self):
+        from unittest.mock import Mock
+        recorded = Mock(run_id="run")
+        check = dict(self.task["checks"][0], id="A09", when="Run discovery", expect="Preserve Python tests")
+        task = dict(self.task, checks=[check], issue_retries=2)
+        finding = dict(check_id="A09", issue="regression", path="test.py", line=146)
+        rows = [{"findings": [finding, dict(finding, line=147)]},
+                {"findings": [dict(finding, line=148)]}]
+        recorded.db.execute.return_value = rows
+        check_review_budget(recorded, task, trace.Step())
+        rows.append({"findings": [dict(finding, issue="missing_test")]})
+        check_review_budget(recorded, task, trace.Step())
+        rows.append({"findings": [dict(finding, line=149)]})
+        step = trace.Step()
+        with self.assertRaisesRegex(RuntimeError, "A09 regression"):
+            check_review_budget(recorded, task, step)
+        self.assertEqual((step.reason, step.details["failed_corrections"]), ("issue_limit", 2))
 
     def test_browser_timeout_without_node_stage_preserves_candidate(self):
         self.assertTrue(browser_failure({"failures": [{"index": 4, "kind": "timeout"}]}))

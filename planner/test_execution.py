@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import tempfile
 import unittest
 from uuid import uuid4
 from unittest.mock import patch
 
-from . import continuity, images, policy, tester, tools
+from . import build, continuity, images, policy, tester, tools
 from .workflow_fixture import DRAFT, REPO, WorkflowFixture, isolated_database
 
 UI = "saarang/ui/app.js"
@@ -78,6 +80,22 @@ class Downloads(unittest.TestCase):
     def test_distinct_unit(self):
         self.assertGreater(min(r["bytes"] for r in self.records), 0)
 """ + "".join(f"\n    def {CASES[key]}(self):\n        {assertion}\n" for key, assertion in methods.items())
+
+
+class PortableDiscovery(unittest.TestCase):
+    def test_python_only_discovery_preserves_baseline(self):
+        handoff = {"checks": [{"id": key, "test_case": name} for key, name in CASES.items()],
+                   "steps": [], "write_paths": [UI, TEST]}
+        bodies = dict.fromkeys([*CASES, "unit"], "self.assertTrue(_export_downloads())")
+        source = Path(TEST).read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "test_portable.py"
+            target.write_text(source + tester.export_support() + build.export_methods(handoff, bodies))
+            result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", directory],
+                                    env=dict(os.environ, PATH=directory), text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Ran 19 tests", result.stderr)
+        self.assertIn("OK (skipped=10)", result.stderr)
 
 
 @unittest.skipUnless(os.getenv("SAARANG_TEST_DEVELOPER_IMAGE"), "Requires local Chromium sandbox")

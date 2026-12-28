@@ -530,6 +530,28 @@ def export_support():
     runner = export_runner()
     return '''
 import functools
+import shutil
+
+def _export_ready():
+    if not shutil.which("node"):
+        return False
+    probe = """
+try { require.resolve("playwright"); }
+catch (error) {
+  if (error.code === "MODULE_NOT_FOUND") process.exit(2);
+  throw error;
+}
+require("playwright").chromium.launch({timeout: 5000}).then(browser => browser.close()).catch(error => {
+  if (error.message.includes("Executable doesn't exist at")) process.exit(2);
+  throw error;
+});
+"""
+    result = subprocess.run(["node", "-e", probe], cwd=Path(__file__).resolve().parents[1],
+                            capture_output=True, timeout=10)
+    if result.returncode == 2:
+        return False
+    result.check_returncode()
+    return True
 
 def _export_node(script, data):
     result = subprocess.run(["node", "--v8-pool-size=1", "-e", script], input=json.dumps(data), capture_output=True,

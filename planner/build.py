@@ -1,4 +1,5 @@
 """Run an approved plan in isolated developer workspaces, one verified wave at a time."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import ast
 import json
@@ -109,7 +110,8 @@ def export_methods(handoff, bodies):
             raise EditError("invalid_test_definition", handoff["write_paths"].index("tests/test_portable.py"),
                             check_index=index)
         methods.append(method)
-    return "class Export(unittest.TestCase):\n" + "\n\n".join(methods) + "\n"
+    return ('@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")\n'
+            "class Export(unittest.TestCase):\n" + "\n\n".join(methods) + "\n")
 
 
 def save_diagnostic(trace, task, attempt, edits, failure):
@@ -149,6 +151,28 @@ def method_feedback(trace, handoff, step, failure, keys):
     repair_keys = [key for index, key in enumerate(keys) if index in indices]
     limit_issues(trace, handoff, step, ["method:" + key for key in repair_keys] or ["method:assembly"])
     return repair_keys or keys
+
+
+def check_review_budget(trace, handoff, step):
+    """Count each actionable issue once per rejected candidate, including after a restart."""
+    limit = handoff.get("issue_retries")
+    if not limit:
+        return
+    reviews = trace.db.execute("""
+        SELECT details->'findings' AS findings FROM planner_steps
+        WHERE run_id=%s AND task_id=%s AND step='review' AND status='blocked'
+          AND reason='changes_required' ORDER BY id
+    """, (trace.run_id, handoff["task"]))
+    counts = Counter()
+    for row in reviews:
+        findings = reviewer.feedback(handoff, row["findings"])
+        counts.update({(f.get("check_id"), f["issue"], f["path"], f.get("condition")) for f in findings})
+    for (check, issue, path, condition), count in counts.items():
+        if count > limit:
+            step.details.update(check_id=check, issue=issue, path=path, condition=condition,
+                                failed_corrections=count - 1)
+            step.finish("failed", "issue_limit")
+            raise RuntimeError(f"Same review issue remains after the approved corrections: {check} {issue}")
 
 
 def browser_failure(failure):
@@ -316,7 +340,8 @@ uses a Store, create its own temporary directory and local store as in A03.
 Read actual schema and independently check expected results. The actual Store can have non-job
 events. Keep fixture map and array expectations separate. Follow the approved steps for the
 extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
-no extra JS, no dependencies, no skip. Preserve existing ordinary Python discovery.
+no extra JS, no dependencies, no skip. The host gates the generated Export class when
+Node, Playwright or Chromium is absent. The sandbox requires every case to run without skips.
 On correction return only the keys requested in repair_keys. Keep all checks and expectations.
 When the implementation is wrong, identify the discrepancy in the test and keep the failing
 assertion. Never change expected behavior to match an implementation error.
@@ -882,6 +907,7 @@ class Build:
                 self.check(db)
                 attempt = state["attempt"] + 1
                 with trace.step("route_model", task_id=task, attempt_number=attempt) as step:
+                    check_review_budget(trace, handoff, step)
                     if attempt > handoff["max_attempts"]:
                         raise ValueError("Task exhausted its candidate attempts")
                     route = router.choose(self.routing, self.context, handoff, source, attempt)

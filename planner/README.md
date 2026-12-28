@@ -368,10 +368,14 @@ browser and serializer test drivers, anchors the edits and verifies the combined
 Both calls receive the approved steps, deliverable, task-specific graph references and
 the snapshot, verification and timeline functions available within the task's read paths.
 The Python driver passes the snapshot and selected job ID to the JavaScript serializer.
+Ordinary discovery skips only the generated Export class when Node, Playwright or Chromium
+is unavailable. Sandbox and QA reject any skip and require all nine cases and the extra unit.
 For a local build, a developer router with `issue_retries` set to 1 or 2 enables a
 per-issue correction limit. The approved schedule allows one initial proposal and the
 specified corrections for each acceptance method and the extra unit. A recurring failure
-on the same method counts against its own limit, even across proposals. A06 failures
+on the same method counts against its own limit, even across proposals. Repeated review
+findings count once per candidate by check, issue, file and condition, including on resume.
+A06 failures
 trigger one fresh sandbox execution of the same candidate before developer feedback.
 The trace records that execution separately from a new proposal. The protected suite
 and independent review still require the full candidate to pass.
