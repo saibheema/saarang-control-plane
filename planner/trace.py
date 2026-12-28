@@ -186,7 +186,8 @@ class Trace:
             raise
         except BaseException as error:
             # Exception messages may include repository contents, credentials or model responses.
-            record.finish("failed", type(error).__name__)
+            if record.status != "failed":
+                record.finish("failed", type(error).__name__)
             raise
         finally:
             active_step.reset(token)
@@ -199,7 +200,8 @@ class Trace:
                 event = {"status": record.status, "reason": record.reason}
                 for key in ("model", "capability", "candidate", "acceptance_ids", "failed_check_ids",
                             "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
-                            "request_bytes", "reply_digest", "decision"):
+                            "request_bytes", "reply_digest", "decision", "missing_methods",
+                            "received_methods", "requested_methods"):
                     if key in record.details:
                         event[key] = record.details[key]
                 if record.turn is not None:

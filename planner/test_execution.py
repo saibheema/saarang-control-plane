@@ -266,9 +266,17 @@ class Independent(unittest.TestCase):
     def test_control_error_and_missing_store_reach_sol_together(self):
         self.exercise_composer(False, issue_retries=2, multiple_errors=True)
 
-    def exercise_composer(self, retry, issue_retries=0, multiple_errors=False):
+    def test_partial_response_is_completed_without_rewriting_ui_or_retained_methods(self):
+        self.exercise_composer(False, issue_retries=2, partial=True)
+
+    def test_missing_methods_stop_after_two_corrections(self):
+        self.exercise_composer(False, issue_retries=2, partial=True, repeat_missing=True)
+
+    def exercise_composer(self, retry, issue_retries=0, multiple_errors=False, partial=False, repeat_missing=False):
         original = self.response
         test_calls = 0
+        omitted = ["A03", "A04", "A05", "A06", "A07", "A09"]
+        missing_bodies = {}
         failed_body = """job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
            executor="repository", story=True, approval="synthetic")
 snapshot = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
@@ -306,11 +314,11 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                              "  if (jobId !== 41) throw new Error('unknown');",
                              "  if (!snapshot.events.length) throw new Error('missing');",
                              "  return " + fixture_documents()[41] + ";", "}"]
-                if "observation" not in data:
+                if "observation" not in data and not partial:
                     functions.append(")")
-                elif test_calls == 0:
+                elif not partial and test_calls == 0:
                     self.assertEqual(data["observation"]["stage"], "javascript_syntax")
-                else:
+                elif not partial:
                     self.assertEqual(data["observation"]["failures"][0]["browser_case"], 1)
                 return {"functions": functions,
                         "navigation": 'function navigate(destination, id = destination === "Job" ? undefined : null) {',
@@ -327,7 +335,16 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                 self.assertNotIn("implementation", data)
                 self.assertNotIn("_EXPORT_BROWSER = ", data["helpers"])
                 self.assertEqual(data["unit_name"], "test_export_filed_attempt_zero_unit")
+                self.assertEqual(data["requested_methods"], data.get("repair_keys", [*sorted(CASES), "unit"]))
                 if "repair_keys" in data:
+                    if partial:
+                        self.assertEqual(data["repair_keys"], omitted)
+                        self.assertEqual(data["observation"]["missing_methods"], omitted)
+                        self.assertEqual(set(data["previous_tests"]), {"A01", "A02", "A08", "unit"})
+                        self.assertEqual(data["previous_tests"]["A01"], "self.assertEqual(_export_downloads()[0]['job_id'], 41)")
+                        if repeat_missing:
+                            return {"bodies": {"A01": "self.assertEqual(0, 1)"}}
+                        return {"bodies": missing_bodies}
                     if multiple_errors:
                         self.assertEqual(data["repair_keys"], ["A05", "unit"])
                         control, unit = data["observation"]["failures"]
@@ -363,6 +380,9 @@ snapshot["events"] = [dict(id=1, job=41, revision=2, kind="filed", stage="intake
                            status="accepted", created=1700000001, attempt=0, run_id="a"*64)]
 self.assertEqual(_export_control(snapshot)["job_id"], 41)
 """
+                if partial:
+                    bodies["A01"] = "self.assertEqual(_export_downloads()[0]['job_id'], 41)"
+                    missing_bodies.update({key: bodies.pop(key) for key in omitted})
                 if retry:
                     bodies["A01"] = "self.assertEqual(_export_downloads()[0]['job_id'], 41)"
                     bodies["A05"] = failed_body
@@ -376,15 +396,36 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
             return original(schema, data)
         self.response = response
         self.reject_first = False
-        model = "gpt-6.2-sol" if issue_retries else "gpt-6.3-astra"
+        model = "gpt-6.1-terra" if partial else "gpt-6.2-sol" if issue_retries else "gpt-6.3-astra"
         settings = {"advanced": model}
         if issue_retries:
             settings["issue_retries"] = issue_retries
         self.cli("register-tool", "dev_router", "--settings", json.dumps(settings))
         plan = self.plan()
         self.approve(plan["hash"])
+        if repeat_missing:
+            with self.assertRaisesRegex(RuntimeError, "Same issue remains after the approved corrections"):
+                self.local_build(plan)
+            steps = self.trace()["steps"]
+            self.assertEqual([s["reason"] for s in steps if s["step"] == "check_methods"],
+                             ["method_coverage", "method_coverage", "issue_limit"])
+            self.assertEqual(test_calls, 3)
+            self.assertFalse(any(s["step"] in ("sandbox", "review", "test_wave") for s in steps))
+            return
         result = self.local_build(plan)
         self.assertEqual(result["status"], "verified")
+        if partial:
+            steps = self.trace()["steps"]
+            self.assertEqual(sum(s["step"] == "compose_ui" for s in steps), 1)
+            self.assertEqual(test_calls, 2)
+            checks = [s for s in steps if s["step"] == "check_methods"]
+            self.assertEqual(checks[0]["details"]["missing_methods"], omitted)
+            self.assertEqual(checks[1]["details"]["acceptance_ids"], sorted(CASES))
+            self.assertEqual(result["verification"][0]["acceptance_ids"], sorted(CASES))
+            self.assertEqual(result["verification"][0]["unit_count"], 1)
+            self.assertEqual(len(result["verification"][0]["browser"]["downloads"]), 3)
+            self.assertEqual(self.review_count, 1)
+            return
         if retry:
             steps = self.trace()["steps"]
             self.assertEqual([s["status"] for s in steps if s["step"] == "implement"], ["failed", "passed"])

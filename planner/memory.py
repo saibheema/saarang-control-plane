@@ -135,6 +135,7 @@ class Memory:
             # Keep the reviewer's untrusted prose out of the developer's instructions.
             return {"findings": [{k: f[k] for k in ("check_id", "issue", "condition", "path", "line")}
                                   for f in reply["findings"]]}
-        if schema == "ExportTests" and reply["bodies"] == data.get("previous_tests"):
-            return {"provided_as": "previous_tests"}
+        if schema == "ExportTests" and data.get("previous_tests"):
+            if all(data["previous_tests"].get(key) == body for key, body in reply["bodies"].items()):
+                return {"provided_as": "previous_tests", "keys": sorted(reply["bodies"])}
         return reply

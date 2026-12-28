@@ -319,15 +319,37 @@ assertion. Never change expected behavior to match an implementation error.
     bodies = dict(prior.get("tests", {}))
     if prior.get("repair_keys"):
         test_data["repair_keys"] = prior["repair_keys"]
+    keys = [c["id"] for c in handoff["checks"]] + ["unit"]
     for correction in range(2):
-        output = generate("compose_tests", ExportTests, prompt, test_data, correction)
-        keys = [c["id"] for c in handoff["checks"]] + ["unit"]
         requested = test_data.get("repair_keys", keys)
-        if output.bodies.keys() != set(requested):
-            raise EditError("missing_acceptance", handoff["write_paths"].index(test))
-        bodies.update(output.bodies)
+        test_data["requested_methods"] = requested
+        output = generate("compose_tests", ExportTests, prompt + """
+Return exactly the keys listed in requested_methods. Each key requires its own complete
+method body. For a partial response, the host retains supplied methods and requests
+only the missing keys. Do not resend a retained method or substitute a different key.
+""", test_data, correction)
         check()
         with trace.step("check_methods", task_id=task, attempt_number=attempt, correction=correction) as step:
+            unexpected = output.bodies.keys() - set(requested)
+            missing = [key for key in requested if key not in output.bodies]
+            step.details.update(requested_methods=requested, missing_methods=missing,
+                                received_methods=[key for key in requested if key in output.bodies])
+            if unexpected or missing:
+                # An incomplete answer is provisional. Never execute it or overwrite a retained body.
+                if not unexpected:
+                    bodies.update(output.bodies)
+                repair_keys = requested if unexpected else missing
+                failure = {"code": "unexpected_method_keys" if unexpected else "missing_acceptance",
+                           "missing_methods": missing, "unexpected_count": len(unexpected)}
+                step.details["failure"] = failure
+                step.finish("failed", "method_coverage")
+                limit_issues(trace, handoff, step, ["method:" + key for key in repair_keys])
+                test_data.update(previous_tests=bodies, observation=failure, repair_keys=repair_keys)
+                context["prior_sections"] = {"ui": product.model_dump(), "tests": bodies,
+                                             "observation": failure, "repair_keys": repair_keys}
+                index = keys.index(repair_keys[0])
+                continue
+            bodies.update(output.bodies)
             try:
                 addition = support + "\n" + export_methods(handoff, bodies)
                 proposal = Candidate(edits={ui: changes, test: [TextEdit(before=end, after=end + addition)]})

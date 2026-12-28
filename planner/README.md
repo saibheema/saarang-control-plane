@@ -373,6 +373,10 @@ and runs them in order, stopping on the first failure. Each stage permits one fo
 within the same proposal. The complete protected sandbox, browser gate, review and independent
 QA still apply. The planner, router and developer record the same handoff digest. The trace
 records input and instruction digests, assigned checks and graph counts for each developer call.
+For an incomplete method response the host records the requested, received and missing IDs.
+It retains the submitted bodies provisionally and asks for the missing methods before running
+the assembled suite. Unexpected keys cannot overwrite retained methods. Missing methods count
+against the same per-issue correction budget as failing methods.
 When a method fails twice, the next attempt in the same build receives the failed case,
 the previous bodies and the bounded observation. Browser errors carry the zero-based input
 index and failure category. A stalled renderer can restart once before any UI interaction.
