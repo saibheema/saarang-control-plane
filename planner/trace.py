@@ -58,6 +58,7 @@ EXITS = {
     "test_design": "Return independent, executable scenarios for the approved behavior",
     "test_wave": "Pass the protected suite, all assigned checks and independent scenarios",
     "browser_probe": "Report a bounded failure location for the rejected candidate",
+    "browser_diagnostic": "Retain a private diagnostic copy of a failed browser candidate",
     "browser_gate": "Verify real Chromium downloads before review and checkpointing",
     "test_behavior": "Reject source-text assertions in place of browser behavior",
     "test_browser": "Parse independently downloaded files and verify isolated job history and controls",
@@ -181,7 +182,7 @@ def history(db, scope, job, *, run_id=None, task_id=None):
     for step in steps:
         name = step["step"]
         actor = "planner"
-        if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "sandbox", "browser_probe", "browser_gate", "test_behavior",
+        if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
                     "restore", "integrate", "merge_preview"):
             actor = "developer"
         elif name in ("review", "review_static"):

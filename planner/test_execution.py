@@ -251,7 +251,7 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                     if retry:
                         self.assertEqual(data["repair_keys"], ["A05"])
                         failure = data["observation"]["failures"][0]
-                        self.assertEqual((failure["browser_case"], failure["browser_error"]), (1, "other"))
+                        self.assertEqual((failure["browser_case"], failure["browser_error"]), (1, "type_error"))
                         self.assertEqual(data["previous_tests"]["A05"], failed_body)
                         if test_calls == 2:
                             return {"bodies": {"A05": failed_body}}
@@ -291,6 +291,13 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
             self.assertEqual([s["status"] for s in steps if s["step"] == "implement"], ["failed", "passed"])
             self.assertEqual([s["status"] for s in steps if s["step"] == "check_methods"],
                              ["failed", "failed", "passed"])
+            for step in steps:
+                if step["step"] == "check_methods" and step["status"] == "failed":
+                    path = Path(os.environ["SAARANG_ARTIFACT_DIR"]) / "diagnostics" / step["details"]["diagnostic_file"]
+                    saved = json.loads(path.read_text())
+                    self.assertEqual(policy.digest(saved["edits"]), step["details"]["candidate"])
+                    self.assertEqual(saved["failure"], step["details"]["failure"])
+                    self.assertEqual(path.stat().st_mode & 0o077, 0)
             self.assertEqual(test_calls, 3)
             return
         self.assertEqual([s["step"] for s in self.trace()["steps"] if s["step"] in

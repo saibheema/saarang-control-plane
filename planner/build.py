@@ -305,6 +305,8 @@ assertion. Never change expected behavior to match an implementation error.
                 failure = error.rejection.model_dump(exclude_none=True)
                 index = error.rejection.check_index
             step.details["failure"] = failure
+            if any(item.get("browser_stage") for item in failure.get("failures", [])):
+                step.details["diagnostic_file"] = save_browser_failure(trace, task, attempt, edits, failure)
             step.finish("failed", "method_preflight")
             test_data.update(previous_tests=bodies, observation=failure,
                              repair_keys=[keys[index]] if index is not None else keys)
@@ -894,6 +896,12 @@ class Build:
                     raise ValueError("Candidate stopped: " + receipt["reason"])
                 evidence = developer.retry_diagnostic(trace, task, receipt["candidate"],
                                                       len(handoff["checks"]) + len(state["units"]))
+                if self.browser_profile == "job_export" and any(
+                        item.get("browser_stage") for item in evidence["diagnostic"]["failures"]):
+                    with trace.step("browser_diagnostic", task_id=task, attempt_number=state["attempt"],
+                                    candidate=receipt["candidate"]) as step:
+                        step.details["diagnostic_file"] = save_browser_failure(
+                            trace, task, state["attempt"], state["edits"], evidence["diagnostic"])
                 failed = {f["index"] for f in evidence["diagnostic"]["failures"] if "index" in f}
                 if any(i in failed and check["test_case"] in tester.EXPORT_CASES.values()
                        for i, check in enumerate(handoff["checks"])):

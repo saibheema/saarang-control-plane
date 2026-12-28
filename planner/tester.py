@@ -480,8 +480,15 @@ let caseIndex=0;
   } finally {await session.browser.close();}
   process.stdout.write(JSON.stringify(results));
 })().catch(error=>{
+  const message=String(error.message);
   const kind=error.name==="TimeoutError" ? "timeout" :
     error.name==="AssertionError" ? "assertion" :
+    message.includes("ERR_ABORTED") ? "aborted" :
+    message.includes("ERR_FAILED") ? "request_failed" :
+    message.includes("ERR_INSUFFICIENT_RESOURCES") ? "resources" :
+    message.includes("closed") ? "closed" :
+    message.includes("crashed") ? "crashed" :
+    error.name==="TypeError" ? "type_error" :
     error.message==="renderer_startup" ? "renderer_startup" :
     error.message==="navigation_startup" ? "navigation_startup" :
     error.message==="selection_lost" ? "selection_lost" : "other";
