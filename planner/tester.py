@@ -28,6 +28,8 @@ class AcceptanceCase(BaseModel):
     expected: JsonValue
     exact: bool = False
     absent: list[str] = Field(default_factory=list, max_length=24)
+    absent_or_null: list[str] = Field(default_factory=list, max_length=24)
+    forbidden_text: list[str] = Field(default_factory=list, max_length=40)
     defect: str = Field(min_length=8, max_length=300)
     wrong_output: JsonValue
 
@@ -47,9 +49,23 @@ class AcceptanceReview(BaseModel):
 def accepts(case, actual):
     if case.absent and (not isinstance(actual, dict) or any(k in actual for k in case.absent)):
         return False
+    if case.absent_or_null:
+        if not isinstance(actual, dict) or any(actual.get(k) is not None for k in case.absent_or_null):
+            return False
+        actual = {k: v for k, v in actual.items() if k not in case.absent_or_null}
+    if case.forbidden_text and contains_marker(actual, case.forbidden_text):
+        return False
     if case.driver == "python" or case.exact:
         return policy.digest(actual) == policy.digest(case.expected)
     return matches_fields(actual, case.expected)
+
+
+def contains_marker(value, markers):
+    if isinstance(value, str):
+        return any(marker in value for marker in markers)
+    if isinstance(value, dict):
+        return any(contains_marker(k, markers) or contains_marker(v, markers) for k, v in value.items())
+    return isinstance(value, list) and any(contains_marker(item, markers) for item in value)
 
 
 def validate_acceptance(plan, handoff, browser):
@@ -63,9 +79,13 @@ def validate_acceptance(plan, handoff, browser):
     test_paths = {c["test_file"] for c in handoff["checks"]}
     for case in plan.cases:
         inputs = case.inputs
-        if case.absent and (case.driver not in ("serializer", "download") or not isinstance(case.expected, dict)
-                            or set(case.absent).intersection(case.expected)):
+        omitted = case.absent + case.absent_or_null
+        if omitted and (case.driver not in ("serializer", "download") or not isinstance(case.expected, dict)
+                        or set(omitted).intersection(case.expected) or len(set(omitted)) != len(omitted)):
             raise ValueError("Only omitted document fields can be listed as absent")
+        if case.forbidden_text and (case.driver not in ("serializer", "download")
+                                    or not all(case.forbidden_text) or contains_marker(case.expected, case.forbidden_text)):
+            raise ValueError("Use nonempty privacy markers outside the expected result")
         if case.driver == "python":
             if set(inputs) != {"module", "function", "args", "kwargs"}:
                 raise ValueError("Require a public Python call with arguments")
@@ -79,7 +99,14 @@ def validate_acceptance(plan, handoff, browser):
         else:
             if browser != "job_export" or "saarang/ui/app.js" not in handoff["read_paths"]:
                 raise PermissionError("Unapproved browser or serializer driver")
-            if (not isinstance(inputs.get("jobs"), list) or not inputs["jobs"] or
+            if "store_fixture" in inputs:
+                if (case.driver != "serializer" or set(inputs) != {"store_fixture"}
+                        or inputs["store_fixture"] not in ("filed", "review")):
+                    raise ValueError("Store input must select only filed or review for the serializer")
+                required = {"saarang/store.py", "saarang/fixture.py"}
+                if not required <= set(handoff["read_paths"]) - set(handoff["write_paths"]):
+                    raise PermissionError("Store fixture requires pinned read-only dependencies")
+            elif (not isinstance(inputs.get("jobs"), list) or not inputs["jobs"] or
                     not isinstance(inputs["jobs"][0], dict) or not isinstance(inputs.get("events"), list)):
                 raise ValueError("Require a synthetic snapshot with jobs and events")
             if not isinstance(case.expected, dict) or not case.expected:
@@ -133,7 +160,22 @@ def export_contract():
             "Fixture plans can have four checks and five recorded verdicts. Never infer evidence.base from plan.commit.",
             "Use planner_stages for valid stages. Match request_id to ticket and revision, order by timestamp. "
             "Omit planner for invalid identity. Missing evidence can be omitted or null.",
-        ]}
+        ],
+        "driver_observations": {
+            "download": "Real Chromium opens the Job timeline, clicks one button and parses the download. "
+                        "The driver fails on page errors, alerts, side effects or a download count other than one.",
+            "reject": "The browser driver observes alerts and downloads. Expected counts are 1 and 0.",
+            "serializer": "The host checks the entire source snapshot for mutation including array order. "
+                          "Only a thrown rejection produces the driver's {error:true} observation. "
+                          "Returning an error document fails.",
+            "store_inputs": "Use serializer inputs {store_fixture:'filed'} for the extra queued attempt-zero "
+                            "boundary and {store_fixture:'review'} for the A03 actual offline Store. The driver "
+                            "files fixture.TASK, and for review advances, approves and advances again. "
+                            "Both select job 1 revision 1. Assert deterministic fields only, excluding timestamps. "
+                            "Use separate synthetic snapshots for repository maps and recovery actions.",
+            "comparison": "absent forbids a field. absent_or_null accepts omission or null. Keep these keys "
+                          "outside expected. forbidden_text rejects each synthetic sentinel recursively in all "
+                          "keys and string values. exact checks the whole remaining document recursively."}}
 
 
 def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
@@ -335,6 +377,12 @@ Use absent for top-level fields that must be omitted, or exact=true to forbid ex
 For job_export use export_contract.snapshot_example as the input layout and output_fields as the
 wire format. Derive concrete expected values from your synthetic inputs. Never request a real job
 or candidate code. For A01, A02 and A08 use download. Use reject for invalid browser inputs.
+Use export_contract.driver_observations for executable assertions, including both Store inputs.
+For Store cases the entire inputs object is {"store_fixture":"filed"} or {"store_fixture":"review"}.
+For other cases use compact complete snapshots. Enumerate each check's named variants before
+returning. Give each isolated mutation, control and recovery action its own case. Do not substitute
+one negative scenario for another. On correction keep existing case names, fix their assertions and
+add the missing variants as new cases under the original check ID.
 Use serializer for independent structural and privacy fixtures. The developer separately tests the
 actual Store, all named variants and patch download. The host adds phase_local_verdicts and
 all_planner_stages after your reply. Do not reuse these names. Still supply every assigned ID.
@@ -367,7 +415,8 @@ check ID, with a concrete counterexample and expected result, without file or li
 Review the proposed fixtures before implementation. Compare every check with its approved
 given, when and expect. Check exact values, isolation, failure cases, public interfaces and
 the export_contract when supplied. Document expectations match object subsets and full ordered
-lists. exact requires the entire document. absent forbids named top-level fields. A reject
+lists. Inspect driver_observations for checks made by the host on every execution. Verify that
+the selected driver covers each such assertion. exact requires the entire document. A reject
 observation counts alerts and downloads. The host separately checks real download bytes,
 browser side effects and patch compatibility. Check the independent data fixtures for
 whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
@@ -1139,6 +1188,20 @@ def matches_fields(actual, expected):
     return type(actual) is type(expected) and actual == expected
 
 
+STORE_INPUT = """
+from saarang import fixture
+from saarang.store import Store
+store = Store(pathlib.Path("fixture.sqlite"))
+job_id = store.file(fixture.TASK, ticket="ABC-1")
+if data["inputs"]["store_fixture"] == "review":
+    generation = store.power("on")
+    fixture.advance(store, generation)
+    store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"])
+    fixture.advance(store, generation)
+data["inputs"] = store.snapshot()
+"""
+
+
 def observe_acceptance(grants, handoff, files, case):
     """Supply only the fixture inputs to a fresh sandbox. Compare outputs on the host."""
     paths = set(handoff["read_paths"]) - {c["test_file"] for c in handoff["checks"]}
@@ -1159,16 +1222,19 @@ print(json.dumps(value, allow_nan=False))
             code = assets["saarang/ui/app.js"].split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0]
             data["driver"] = code + """
 const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-let value;
+const original = JSON.stringify(input);
+let value, threw = false;
 try { value = serializeJobExport(input, input.jobs[0].id); }
-catch (error) { value = {error:true}; }
+catch (error) { threw = true; value = {error:true}; }
+if (JSON.stringify(input) !== original || (!threw && value?.error === true)) process.exit(1);
 process.stdout.write(JSON.stringify([value]));
 """
         else:
             data["driver"] = export_runner()
             if case.driver == "reject":
                 data["inputs"] = [case.inputs]
-        runner = developer.WORKSPACE + """
+        setup = STORE_INPUT if case.driver == "serializer" and "store_fixture" in case.inputs else ""
+        runner = developer.WORKSPACE + setup + """
 import subprocess
 result = subprocess.run(["node", "--v8-pool-size=1", "-e", data["driver"]], input=json.dumps(data["inputs"]),
                         capture_output=True, text=True, timeout=30)

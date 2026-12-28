@@ -11,6 +11,47 @@ from .workflow_fixture import EDITS, SOURCE, WorkflowFixture
 
 
 class TesterTests(unittest.TestCase):
+    def test_optional_evidence_and_recursive_privacy(self):
+        case = tester.AcceptanceCase(check_id="A02", name="held", driver="download", inputs={},
+                                     absent_or_null=["evidence"], forbidden_text=["sentinel"],
+                                     expected={"outcome": "held"}, defect="Leak another result",
+                                     wrong_output={"outcome": "held", "evidence": {"after": {}}})
+        self.assertTrue(tester.accepts(case, case.expected))
+        self.assertTrue(tester.accepts(case, dict(case.expected, evidence=None)))
+        self.assertFalse(tester.accepts(case, case.wrong_output))
+        for nested in ({"sentinel_key": 1}, [{"label": "ticket:sentinel"}]):
+            self.assertFalse(tester.accepts(case, dict(case.expected, events=[nested])))
+
+    @unittest.skipUnless(os.getenv("SAARANG_TEST_DEVELOPER_IMAGE"), "Requires a local developer image")
+    def test_store_and_serializer_observations_in_docker(self):
+        from .test_execution import READ_ONLY, UI
+        grants, files, _ = self.browser_inputs()
+        files.update({path: Path(path).read_text() for path in READ_ONLY})
+        grants["paths"] = list(files)
+        task = {"read_paths": list(files), "write_paths": [UI],
+                "checks": [{"id": "A03", "test_file": "test.py"}]}
+        case = tester.AcceptanceCase(check_id="A03", name="store", driver="serializer",
+                                     inputs={"store_fixture": "filed"}, expected={"state": "queued", "attempt": 0},
+                                     defect="Skip filed jobs", wrong_output={"state": "held"})
+
+        def observe(body):
+            files[UI] = ("// BEGIN JOB EXPORT\nfunction serializeJobExport(input) {" + body +
+                         "}\n// END JOB EXPORT")
+            tester.validate_acceptance(tester.AcceptancePlan(cases=[case]), task, "job_export")
+            return tester.observe_acceptance(grants, task, files, case)
+
+        self.assertTrue(tester.accepts(case, observe("return input.jobs[0]")))
+        case.inputs = {"store_fixture": "review"}
+        case.expected = {"state": "review", "attempt": 1, "evidence": {
+            "before": {"checks": [False]*4 + [True]}, "after": {"checks": [True]*5}}}
+        self.assertTrue(tester.accepts(case, observe("return input.jobs[0]")))
+        case.inputs = tester.export_contract()["snapshot_example"]
+        case.expected = {"error": True}
+        self.assertTrue(tester.accepts(case, observe("throw Error()")))
+        for body in ("return {error:true}", "input.events.reverse(); throw Error()"):
+            with self.assertRaisesRegex(ValueError, "did not complete"):
+                observe(body)
+
     def test_export_document_comparison_can_require_absence_and_exact_keys(self):
         case = tester.AcceptanceCase(check_id="A08", name="without_planner", driver="download",
                                      inputs={}, expected={"job_id": 41}, absent=["planner"],

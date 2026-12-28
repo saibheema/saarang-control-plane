@@ -345,6 +345,10 @@ bounded validation feedback and a diagnostic filename. Only the private local fi
 For JSON export, test design, review and development share an example snapshot, the output
 field layout and the stage names from the pinned history producer. The tester derives the
 expected values independently and can require absent fields or exact document equality.
+Fixtures can also accept a missing or null field and reject privacy markers recursively.
+The serializer driver detects changes to the input snapshot and distinguishes a thrown
+rejection from a returned error document. A fixture can select a newly filed job or a
+job waiting for review from a temporary offline Store in the existing sandbox.
 
 The developer receives a read-only copy of those fixtures. The host runs them in separate
 containers with the candidate's product files, comparing results against the original expected
