@@ -361,6 +361,7 @@ def repair_export_ui(model, skill, context, effort, trace, task, attempt, saved)
     sections = {"verification": ui[start:end], "planner": ui[planner:boundary]}
     stages = tester.planner_stages(source)
     data = {"sections": sections, "current_ui": ui.split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0],
+            "independent_tests": context.get("independent_tests"),
             "checks": handoff["checks"], "requirements": handoff["requirements"], "steps": handoff["steps"],
             "evidence": context["evidence"], "producers": export_sources(source), "planner_stages": stages,
             "feedback": context["failed_candidate"], "task_feed": trace.memory.task_feed(handoff)}
@@ -446,6 +447,7 @@ def correct_export_boundary(model, skill, context, effort, trace, task, attempt,
     methods = {m.name: ast.get_source_segment(saved[test], m)
                for m in ast.walk(ast.parse(saved[test])) if isinstance(m, ast.FunctionDef)}
     data = {"requirements": handoff["requirements"], "checks": checks, "steps": handoff["steps"],
+            "independent_tests": context.get("independent_tests"),
             "evidence": context["evidence"], "feedback": context["failed_candidate"],
             "requested_methods": ["A09"], "current_ui": code, "downloads": browser["downloads"],
             "existing_methods": {c["id"]: methods[c["test_case"]] for c in checks if c["id"] in ("A05","A09")},
@@ -492,6 +494,7 @@ def correct_export_references(model, skill, context, effort, trace, task, attemp
     methods = {m.name: m for m in ast.walk(tree) if isinstance(m, ast.FunctionDef)}
     selected = {c["id"]: methods[c["test_case"]] for c in checks if c["id"] in ("A01", "A09")}
     data = {"requirements": handoff["requirements"], "checks": checks, "steps": handoff["steps"],
+            "independent_tests": context.get("independent_tests"),
             "evidence": context["evidence"], "feedback": context["failed_candidate"],
             "current_section": evidence, "existing_methods": {key: ast.get_source_segment(saved[test], node)
                                                                 for key, node in selected.items()},
@@ -587,6 +590,7 @@ def reuse_export(model, skill, context, effort, trace, task, attempt, grants, qu
     methods = {m.name: ast.get_source_segment(saved[test], m)
                for m in ast.walk(ast.parse(saved[test])) if isinstance(m, ast.FunctionDef)}
     data = {"requirements": handoff["requirements"], "checks": checks, "steps": handoff["steps"],
+            "independent_tests": context.get("independent_tests"),
             "evidence": context["evidence"], "feedback": context["failed_candidate"],
             "requested_methods": keys, "current_ui": code, "downloads": browser["downloads"],
             "existing_methods": {c["id"]: methods[c["test_case"]] for c in checks if c["id"] in keys},
@@ -669,6 +673,7 @@ def export_candidate(model, skill, context, effort, trace, task, attempt, grants
     sections = export_sections(handoff, source)
     ui, test = "saarang/ui/app.js", "tests/test_portable.py"
     common = {"requirements": handoff["requirements"], "checks": handoff["checks"],
+              "independent_tests": context.get("independent_tests"),
               "action": handoff["action"], "steps": handoff["steps"], "deliverable": handoff["deliverable"],
               "evidence": context["evidence"], "producers": export_sources(source),
               "feedback": context["failed_candidate"], "browser": tester.browser_guidance(),
@@ -895,6 +900,33 @@ def review_feedback(handoff, verdict, edits=None):
                      "locations. Preserve all existing behavior.",
             "candidate": verdict["candidate"], "validation": locations,
             "findings": reviewer.feedback(handoff, findings, edits)}
+
+
+def acceptance_feedback(receipt):
+    return {"issue": "Correct the failed frozen acceptance cases. Preserve their expected outcomes.",
+            "candidate": receipt["candidate"], "failures": receipt["failures"]}
+
+
+def resume_acceptance(trace, handoff, attempt, suite):
+    """Recover only failed fixtures belonging to this proposal and the reviewed suite."""
+    row = trace.db.execute("""
+        SELECT r.details, p.details->>'candidate' AS candidate
+        FROM planner_steps p JOIN planner_steps r ON r.run_id=p.run_id AND r.task_id=p.task_id
+        WHERE p.run_id=%s AND p.task_id=%s AND p.step='implement' AND p.attempt=%s
+          AND r.id>p.id AND r.step='test_acceptance' AND r.status='failed'
+          AND r.details->>'gate'='developer' AND r.reason='independent_acceptance_failed'
+        ORDER BY r.id DESC LIMIT 1
+    """, (trace.run_id, handoff["task"], attempt)).fetchone()
+    if not row:
+        return None
+    details = row["details"]
+    cases = {case["name"]: case["check_id"] for case in suite["cases"]}
+    if (not row["candidate"] or details.get("candidate") != row["candidate"]
+            or details.get("suite_digest") != suite["digest"] or not details.get("failures")
+            or any(cases.get(item["case"]) != item["check_id"] or
+                   not re.fullmatch(r"[a-z_]{1,64}", item["issue"]) for item in details["failures"])):
+        raise PermissionError("Invalid independent acceptance feedback")
+    return acceptance_feedback(details)
 
 
 def resume_review(trace, handoff, attempt):
@@ -1270,6 +1302,22 @@ class Build:
                       SET payload=excluded.payload,digest=excluded.digest""",
                    (self.run_id, handoff["task"], Jsonb(payload), policy.digest(payload)))
 
+    def check_independent_receipt(self, db, handoff, candidate, receipt, gate):
+        suite = tester.acceptance_snapshot(db, self.run_id, handoff, self.browser_profile)
+        match = db.execute("""SELECT details FROM planner_steps WHERE run_id=%s AND task_id=%s
+            AND step='test_acceptance' AND status='passed' AND details->>'gate'=%s
+            AND details->>'candidate'=%s ORDER BY id DESC LIMIT 1""",
+            (self.run_id, handoff["task"], gate, candidate)).fetchone()
+        if (not suite or not match or not isinstance(receipt, dict)
+                or receipt.get("passed") is not True or receipt.get("failures") != []
+                or receipt.get("gate") != gate or receipt.get("candidate") != candidate
+                or receipt.get("suite_digest") != suite["digest"]
+                or receipt.get("case_ids") != [case["name"] for case in suite["cases"]]
+                or match["details"]["suite_digest"] != suite["digest"]
+                or match["details"]["case_ids"] != receipt["case_ids"]
+                or match["details"]["acceptance_ids"] != [c["id"] for c in handoff["checks"]]):
+            raise PermissionError("Missing or mismatched independent acceptance evidence")
+
     def check_browser_receipt(self, db, handoff, files, edits, receipt):
         if self.browser_profile != "job_export":
             return
@@ -1313,6 +1361,8 @@ class Build:
             if discover_units(handoff, source, edits) != receipt["unit_tests"]:
                 raise PermissionError("Checkpoint unit inventory changed")
             self.check_browser_receipt(db, handoff, files, edits, receipt)
+            self.check_independent_receipt(db, handoff, receipt["candidate"],
+                                           receipt.get("independent_acceptance"), "developer")
             if "review" in receipt and (not receipt["review"]["passed"] or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
@@ -1326,6 +1376,9 @@ class Build:
             trace.memory = Memory(db, self.run_id, "developer", task_id=task)
             source = {path: files[path] for path in handoff["read_paths"]}
             self.check(db)
+            suite = tester.acceptance_snapshot(db, self.run_id, handoff, self.browser_profile)
+            if not suite:
+                raise PermissionError("Require independently reviewed tests before implementation")
             saved = self.restore(db, trace, handoff, source, files)
             if saved and "review" in saved["receipt"]:
                 return saved["edits"], saved["receipt"]
@@ -1359,6 +1412,7 @@ class Build:
                                 route=route, skills=versions, attempt_number=state["attempt"]) as step:
                     context = {
                         "handoff": handoff, "source": source,
+                        "independent_tests": suite,
                         "failed_candidate": state["previous"], "protected_test": self.test,
                         "metrics": self.spec["metrics"],
                         "output_contract": candidate_contract(handoff),
@@ -1480,6 +1534,16 @@ class Build:
                             return {"retry": True, "previous": {
                                 "issue": "The named tests assert on source text. Exercise the actual behavior.",
                                 "diagnostic": {"source_only_checks": missing, "candidate": receipt["candidate"]}}}
+                    self.check(db)
+                    independent = tester.run_acceptance(db, self.run_id, self.quality["tester"], handoff,
+                                                        {**files, **state["edits"]}, receipt["candidate"], "developer")
+                    if not independent["passed"]:
+                        with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"]) as step:
+                            step.finish("failed", "independent_acceptance_failed")
+                            limit_issues(trace, handoff, step, sorted({
+                                "acceptance:" + item["check_id"] for item in independent["failures"]}))
+                        return {"retry": True, "previous": acceptance_feedback(independent)}
+                    receipt["independent_acceptance"] = independent
                     result = {"edits": state["edits"], "receipt": {**state["receipt"], **receipt}, "retry": False}
                     self.checkpoint(db, handoff, source, result)
                     return result
@@ -1526,6 +1590,8 @@ class Build:
             def review(state):
                 self.check(db)
                 self.check_browser_receipt(db, handoff, files, state["edits"], state["receipt"])
+                self.check_independent_receipt(db, handoff, state["receipt"]["candidate"],
+                                               state["receipt"].get("independent_acceptance"), "developer")
                 verdict = reviewer.review(db, self.run_id, self.quality["reviewer"],
                                           *self.instructions["reviewer"], handoff, source,
                                           state["edits"], state["receipt"])
@@ -1555,8 +1621,9 @@ class Build:
             graph.add_conditional_edges("review", lambda s: "route" if s["retry"] else END, ["route", END])
             previous = None
             if attempts and not saved:
-                previous = resume_review(trace, handoff, attempts) or developer.resume_feedback(
-                    trace, task, attempts, handoff)
+                previous = (resume_review(trace, handoff, attempts)
+                            or resume_acceptance(trace, handoff, attempts, suite)
+                            or developer.resume_feedback(trace, task, attempts, handoff))
             result = graph.compile().invoke({**saved, "attempt": attempts, "retry": False} if saved else
                                             {"attempt": attempts, "previous": previous},
                                             {"recursion_limit": 4 * handoff["max_attempts"] + 2})
@@ -1605,6 +1672,10 @@ class Build:
 
     def run_wave(self, state):
         wave = self.waves[state["wave"]]
+        for task in wave["handoffs"]:
+            self.check(self.db)
+            tester.design_acceptance(self.db, self.run_id, task, self.checksum, state["files"],
+                                     self.quality, self.instructions, lambda: self.check(self.db))
         with ThreadPoolExecutor(max_workers=len(wave["handoffs"])) as pool:
             results = list(pool.map(lambda task: self.implement(task, state["files"]), wave["handoffs"]))
         return {"edits": {path: text for edits, _ in results for path, text in edits.items()},
@@ -1643,6 +1714,12 @@ class Build:
             raise PermissionError("Verification receipt is stale for this snapshot")
         if not receipt.get("passed") or receipt.get("acceptance_ids") != [c["id"] for c in checks]:
             raise PermissionError("Missing or mismatched verification receipt")
+        tasks = [task for wave in self.waves[:number] for task in wave["handoffs"]]
+        independent = receipt.get("independent_acceptance")
+        if not isinstance(independent, list) or len(independent) != len(tasks):
+            raise PermissionError("Missing independent QA acceptance evidence")
+        for task, evidence in zip(tasks, independent):
+            self.check_independent_receipt(self.db, task, candidate, evidence, "qa")
         profile = policy.require(self.quality["tester"], "qa_test", "tool")
         if number == len(self.waves) and (profile.get("browser") or
                 any(c["test_case"] in tester.EXPORT_CASES.values() for c in checks)):

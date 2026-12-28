@@ -3,3 +3,5 @@ instructions: >-
   Include compatibility and failure cases as appropriate. Preserve the existing interface.
   Prefer a boundary or combination that could distinguish an incomplete implementation
   from a working one.
+  Derive expectations before execution. Include distinct outcomes when order matters and
+  exact membership when a valid record must survive filtering. Observed data is evidence.

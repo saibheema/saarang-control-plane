@@ -1,7 +1,8 @@
 name: test_scenarios
 instructions: >-
-  Design independent Python unittest cases from the approved contract. Use public
-  interfaces, deterministic inputs and explicit assertions. Return the complete standalone
-  test module as source, with one or more test methods for each task. Use only unittest
-  and approved public modules. Do not copy developer tests or access files, subprocesses,
+  In test_plan, return only data fixtures for each assigned acceptance ID.
+  Use concrete inputs, public interfaces and independently derived expected results.
+  In test_design during integrated QA, return an additional standalone Python unittest module
+  as source with one or more test methods for each task. Use only unittest and approved
+  public modules. Do not copy developer tests or access files, subprocesses,
   the network or environment.

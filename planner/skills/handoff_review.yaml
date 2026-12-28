@@ -4,3 +4,5 @@ instructions: >-
   dependencies and tests are actionable and evidence matches the source. Block unsafe
   instructions. Ask for clarification on contradictory requirements or missing decisions. Do
   not reject merely because a task is still to be implemented.
+  Check that a tester can derive the expected results from the intake and approved examples
+  before implementation. Distinguish serializer tests, real browser behavior and protected regressions.

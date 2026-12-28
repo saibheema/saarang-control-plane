@@ -4,3 +4,5 @@ instructions: >-
   Preserve the protected suite and metric probes. Check test assertions for
   meaningful failure conditions. Never skip a case, change a threshold or
   report execution on the basis of code inspection.
+  A failed independent case identifies a check ID and fixture name. Use the frozen inputs
+  and expected result to correct the implementation. Preserve all named tests and the extra unit.

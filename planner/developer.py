@@ -186,7 +186,7 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
             SELECT s.attempt,s.status,s.details->>'candidate' AS candidate,
                    EXISTS(SELECT 1 FROM planner_steps r WHERE r.run_id=s.run_id AND r.task_id=s.task_id
                           AND ((r.step IN ('review','review_static') AND r.status='blocked')
-                               OR (r.step IN ('browser_gate','test_behavior') AND r.status='failed'))
+                               OR (r.step IN ('browser_gate','test_behavior','test_acceptance') AND r.status='failed'))
                           AND r.details->>'candidate'=s.details->>'candidate' AND r.id>s.id) AS rejected
             FROM planner_steps s WHERE s.run_id=%s AND s.task_id=%s AND s.step='sandbox' AND s.status<>'running'
             ORDER BY s.id""", (trace.run_id, task_id)).fetchall()

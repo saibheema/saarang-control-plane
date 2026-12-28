@@ -3,3 +3,4 @@ instructions: >-
   Exercise the full user-visible result across components when dependencies are complete.
   Include a normal path and a meaningful edge case. Avoid assumptions outside the stated
   scope.
+  Separate the pre-implementation fixture design from post-implementation scenario execution.

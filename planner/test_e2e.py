@@ -14,7 +14,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 
-from . import developer, tools, trace
+from . import developer, tester, tools, trace
 from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 
@@ -122,9 +122,10 @@ class Lifecycle(WorkflowFixture):
             preflight clarify intake_review model prepare context repo_read graphify_index memory_read
             triage model draft model check_draft handoff_review model validate dispatch handoff:scheduled
             preflight approve:failed preflight approve
-            build route_model implement:failed route_model implement sandbox review_static review
-            integrate security_scan test_wave test_design test_scenarios measure publish
-            watch recheck security_scan test_wave test_design test_scenarios measure watch watch
+            build test_plan test_plan_review route_model implement:failed route_model implement sandbox
+            test_acceptance review_static review
+            integrate security_scan test_wave test_acceptance test_design test_scenarios measure publish
+            watch recheck security_scan test_wave test_acceptance test_design test_scenarios measure watch watch
         """.split()
         steps = history["steps"]
         self.assertEqual([s["step"] + (":" + s["status"] if s["status"] != "passed" else "")
@@ -173,11 +174,36 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual(self.trace(), history)
         self.assertEqual(len(self.repo.writes), 4)
 
+    def test_pause_during_fixture_review_reuses_design_before_development(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        run_id = self.trace()["run_id"]
+        respond = self.response
+        paused = False
+
+        def reply(schema, data):
+            nonlocal paused
+            if schema == "AcceptanceReview" and not paused:
+                paused = True
+                trace.control(self.db, run_id, True)
+            return respond(schema, data)
+
+        self.response = reply
+        with self.assertRaises(trace.Paused):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertFalse(any(s["step"] == "implement" for s in self.trace()["steps"]))
+        self.cli("resume", run_id)
+        self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        steps = self.trace()["steps"]
+        self.assertEqual(sum(s["step"] == "test_plan" for s in steps), 1)
+        self.assertEqual([s["status"] for s in steps if s["step"] == "test_plan_review"], ["waiting", "passed"])
+        self.assertEqual(sum(s["step"] == "implement" for s in steps), 1)
+
     def test_pause_between_sandbox_and_review_then_resume(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)
         run_id = self.trace()["run_id"]
-        verify = developer.verify_candidate
+        verify = tester.run_acceptance
 
         def pause_after_sandbox(*args, **kwargs):
             result = verify(*args, **kwargs)
@@ -185,11 +211,11 @@ class Lifecycle(WorkflowFixture):
                 trace.control(db, run_id, True)
             return result
 
-        with patch.object(developer, "verify_candidate", pause_after_sandbox), self.assertRaises(trace.Paused):
+        with patch.object(tester, "run_acceptance", pause_after_sandbox), self.assertRaises(trace.Paused):
             self.build(checksum)
         self.assertFalse(self.cli("pause", run_id)["changed"])
         self.assertEqual(self.repo.writes, [])
-        self.assertEqual(self.trace()["steps"][-1]["step"], "sandbox")
+        self.assertEqual(self.trace()["steps"][-1]["step"], "test_acceptance")
         self.assertEqual(self.trace()["timeline"][-1]["reason"], "operator_pause")
         with self.assertRaises(trace.Paused):
             self.build(checksum)
@@ -416,7 +442,7 @@ with patch.object(project, "github_request", lambda path, active, body=None: fix
         result = subprocess.run([sys.executable, "-c", script, str(self.journal), checksum],
                                 capture_output=True, timeout=45)
         self.assertEqual(result.returncode, 73, result.stderr.decode()[-500:])
-        self.assertEqual(self.trace()["steps"][-1]["step"], "sandbox")
+        self.assertEqual(self.trace()["steps"][-1]["step"], "test_acceptance")
         self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_checkpoints").fetchone()["n"], 1)
         self.assertEqual(self.repo.writes, [])
         self.assertEqual(self.build(checksum)["delivery"]["status"], "awaiting_review")

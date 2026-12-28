@@ -217,6 +217,28 @@ class Execution(WorkflowFixture):
             self.cli("register-tool", tool, "--settings", json.dumps(settings))
 
     def response(self, schema, data):
+        if schema == "AcceptancePlan":
+            # The synthetic UI serves fixed documents. Exercise the actual browser button before review.
+            jobs = [{"id": 41, "revision": 2, "state": "complete", "attempt": 1, "task": "First job",
+                     "ticket": "story:fixture", "executor": "repository", "story": True},
+                    {"id": 77, "revision": 3, "state": "held", "attempt": 0, "task": "Second job",
+                     "ticket": "story:fixture2", "executor": "repository", "story": True}]
+            cases = []
+            for check in data["handoff"]["checks"]:
+                job = jobs[1] if check["id"] == "A02" else jobs[0]
+                document = json.loads(fixture_documents()[job["id"]])
+                events = [dict(event, kind="filed" if event["stage"] == "intake" else event["stage"],
+                               job=job["id"], revision=job["revision"], run_id=document["run_id"])
+                          for event in document["events"]]
+                snapshot = dict(mode="off", runner=True, desktop=True, generation=1, sample="Fixture",
+                                repository=REPO, pending_creations=[], linear_retries={}, jobs=[job], events=events)
+                field = {"A01": "outcome", "A02": "outcome", "A03": "events", "A04": "revision",
+                         "A05": "run_id", "A06": "evidence", "A07": "run_id", "A08": "job_id",
+                         "A09": "approvals"}[check["id"]]
+                cases.append({"check_id": check["id"], "name": "fixture_" + check["id"].lower(),
+                              "driver": "download", "inputs": snapshot,
+                              "expected": {field: document[field]}})
+            return {"cases": cases}
         if schema == "NativeDraft":
             draft = copy.deepcopy(DRAFT)
             draft.update(goal="Verify fixture downloads", problem="The two fixture files are unavailable.",

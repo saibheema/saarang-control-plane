@@ -56,6 +56,9 @@ EXITS = {
     "review": "Accept the scoped change or stop with a concrete defect and a source location",
     "review_static": "Preserve existing tests and check that new test methods contain assertions",
     "test_scenarios": "Execute every independent task scenario in a fresh container",
+    "test_plan": "Design independent input and expected-output fixtures for every assigned check",
+    "test_plan_review": "Review fixture coverage and expected outcomes before implementation",
+    "test_acceptance": "Run the reviewed fixtures against the exact candidate in an isolated workspace",
     "test_design": "Return independent, executable scenarios for the approved behavior",
     "test_wave": "Pass the protected suite, all assigned checks and independent scenarios",
     "browser_probe": "Report a bounded failure location for the rejected candidate",
@@ -119,7 +122,7 @@ def agent_for(name):
     if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "method_feedback", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
                 "restore", "integrate", "merge_preview"):
         actor = "developer"
-    elif name in ("review", "review_static"):
+    elif name in ("review", "review_static", "test_plan_review"):
         actor = "reviewer"
     elif name.startswith("test_") or name in ("security_scan", "measure"):
         actor = "tester"
@@ -201,7 +204,7 @@ class Trace:
                 for key in ("model", "capability", "candidate", "acceptance_ids", "failed_check_ids",
                             "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
                             "request_bytes", "reply_digest", "decision", "missing_methods",
-                            "received_methods", "requested_methods"):
+                            "received_methods", "requested_methods", "suite_digest", "case_ids"):
                     if key in record.details:
                         event[key] = record.details[key]
                 if record.turn is not None:

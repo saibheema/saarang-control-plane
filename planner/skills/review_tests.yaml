@@ -3,3 +3,6 @@ instructions: >-
   Check that named methods assert the expected behavior and exercise the real interface.
   Flag weakened assertions, hidden skips, tautologies and missing failure paths. Keep
   existing regression coverage intact.
+  Before implementation, check every proposed fixture against the approved input, action and
+  expected result. Reject repeated or incomplete fixtures that cannot distinguish a wrong result.
+  During candidate review, check the independent receipt and the developer's own assertions.

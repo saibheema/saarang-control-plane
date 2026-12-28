@@ -175,7 +175,10 @@ class WorkflowFixture(unittest.TestCase):
         return self.cli("trace", "repo", self.job, "--db", self.journal)
 
     def local_suite(self, image, data, runner):
-        self.assertEqual(data["files"]["protected.py"], SOURCE["protected.py"])
+        if "inputs" in data:
+            self.assertEqual(data["files"], {"app.py": data["files"]["app.py"]})
+        elif data.get("test") or "probe" in data:
+            self.assertEqual(data["files"]["protected.py"], SOURCE["protected.py"])
         with tempfile.TemporaryDirectory() as root:
             return subprocess.run([sys.executable, "-I", "-B", "-c", runner], input=json.dumps(data),
                                   cwd=root, text=True, capture_output=True, timeout=10)
@@ -217,6 +220,16 @@ class WorkflowFixture(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)))
 
     def response(self, schema, data):
+        if schema == "AcceptancePlan":
+            cases = []
+            for check in data["handoff"]["checks"]:
+                total = check["test_case"] == "test_total"
+                cases.append({"check_id": check["id"], "name": "case_" + check["id"].lower(),
+                              "driver": "python", "inputs": {"module": "app", "function": "total" if total else "value",
+                                                             "args": [], "kwargs": {}}, "expected": 2 if total else 1})
+            return {"cases": cases}
+        if schema == "AcceptanceReview":
+            return {"status": "pass", "checks": [c["id"] for c in data["handoff"]["checks"]], "findings": []}
         if schema == "Review":
             if self.clarify and "answer_2" not in data["inputs"]:
                 return {"status": "clarify", "findings": ["Which default quantity should be used?"]}

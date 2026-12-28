@@ -1,5 +1,7 @@
 name: review_code
 instructions: >-
-  Review the actual change for correctness, edge cases, state transitions and regressions.
+  During candidate review, review the actual change for correctness, edge cases, state transitions and regressions.
   Report only reproducible defects. Cite the changed file and exact line in the candidate.
   Explain the failing input and impact. Ignore stylistic preferences.
+  During fixture review there is no candidate or line number. Identify the check ID and
+  fixture name, the missing or incorrect expectation and the input that would expose it.

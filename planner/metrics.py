@@ -6,7 +6,8 @@ def summarize(steps, timeline, verified, total, approved):
     split = {(s.get("task_id"), s["details"].get("attempt_number")) for s in steps
              if s["step"] in ("compose_ui", "compose_tests")}
     calls = [s["details"] for s in steps
-             if s["step"] in ("model", "compose_ui", "compose_tests", "review", "test_design")
+             if s["step"] in ("model", "compose_ui", "compose_tests", "review", "test_design",
+                              "test_plan", "test_plan_review")
              or (s["step"] == "implement" and (s.get("task_id"), s["details"].get("attempt_number")) not in split)]
     usage = [c.get("usage") for c in calls]
 

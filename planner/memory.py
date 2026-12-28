@@ -151,9 +151,10 @@ class Memory:
                 if self.agent == "tester" or row["task_id"] in (None, self.task_id):
                     item["reply"] = self.project_reply(turn, data)
             elif payload["step"] in ("check_ui", "check_methods", "sandbox", "browser_gate", "test_wave",
-                                     "test_browser", "test_scenarios", "handoff", "approve", "clarify"):
+                                     "test_browser", "test_scenarios", "test_acceptance", "handoff", "approve", "clarify"):
                 item.update({k: payload[k] for k in ("candidate", "acceptance_ids", "failed_check_ids",
-                                                     "handoff_digest", "spec_hash") if k in payload})
+                                                     "handoff_digest", "spec_hash", "suite_digest", "case_ids")
+                             if k in payload})
             else:
                 continue
             history.append(item)
@@ -170,6 +171,8 @@ class Memory:
             # Required checks are already in the handoff. Preserve the planner's reasoning and links.
             return {k: reply[k] for k in ("goal", "problem", "solution", "decisions", "exclusions",
                                          "scenarios", "test_boundary")}
+        if schema == "AcceptancePlan" and self.agent == "developer" and "independent_tests" in data:
+            return {"provided_as": "independent_tests"}
         if schema == "Verdict" and self.agent == "developer":
             # Keep the reviewer's untrusted prose out of the developer's instructions.
             return {"findings": [{k: f[k] for k in ("check_id", "issue", "condition", "path", "line")}

@@ -6,11 +6,37 @@ import os
 import unittest
 from unittest.mock import patch
 
-from . import tester, tools
+from . import router, tester, tools
 from .workflow_fixture import EDITS, WorkflowFixture
 
 
 class TesterTests(unittest.TestCase):
+    def test_acceptance_plan_requires_covered_public_interfaces(self):
+        handoff = {"checks": [{"id": "A1", "test_file": "test_app.py"}, {"id": "A2", "test_file": "test_app.py"}],
+                   "read_paths": ["app.py", "test_app.py"]}
+        case = tester.AcceptanceCase(check_id="A1", name="boundary", driver="python", expected=1,
+                                     inputs={"module": "app", "function": "value", "args": [], "kwargs": {}})
+        with self.assertRaisesRegex(ValueError, "every assigned check"):
+            tester.validate_acceptance(tester.AcceptancePlan(cases=[case]), handoff, None)
+        for inputs in ({"module": "test_app"}, {"module": "unapproved"}, {"function": "_internal"},
+                       {"script": "print(1)"}):
+            other = case.model_copy(update={"check_id": "A2", "name": "negative", "inputs": {**case.inputs, **inputs}})
+            with self.assertRaises(ValueError):
+                tester.validate_acceptance(tester.AcceptancePlan(cases=[case, other]), handoff, None)
+
+    def test_ordered_observations_distinguish_reversed_verdicts_and_missing_entries(self):
+        expected = {"verification_history": [
+            {"position": 0, "passed": None}, {"position": 0, "passed": True},
+            {"position": 1, "passed": None}, {"position": 1, "passed": False}],
+            "evidence": {"after": {"checks": [True, False]}},
+            "planner": {"timeline": [{"stage": "handoff"}, {"stage": "review"}]}}
+        self.assertTrue(tester.matches_fields({**expected, "revision": 2}, expected))
+        swapped = [{**row, "position": 1 - row["position"]} for row in expected["verification_history"]]
+        self.assertFalse(tester.matches_fields({**expected, "verification_history": swapped}, expected))
+        self.assertFalse(tester.matches_fields({**expected, "evidence": {"after": {"checks": [False, True]}}}, expected))
+        self.assertFalse(tester.matches_fields({**expected, "planner": {"timeline": [{"stage": "review"}]}}, expected))
+        self.assertFalse(tester.matches_fields({"passed": 1}, {"passed": True}))
+
     def browser_inputs(self):
         checks = [{"id": key, "test_case": value} for key, value in tester.EXPORT_CASES.items()]
         grants = {"paths": ["saarang/ui/index.html", "saarang/ui/app.js"],
@@ -140,6 +166,91 @@ class TesterTests(unittest.TestCase):
 
 
 class TesterIntegration(WorkflowFixture):
+    def test_quality_rejection_stops_before_the_first_developer_call(self):
+        plan = self.plan()
+        self.approve(plan["hash"])
+        respond = self.response
+        def review(schema, data):
+            if schema == "AcceptanceReview":
+                self.assertNotIn("edits", data)
+                self.assertEqual(data["fixtures"]["cases"][0]["expected"], 1)
+                return {"status": "block", "checks": ["A1"], "findings": ["Missing an edge case."]}
+            return respond(schema, data)
+        self.response = review
+        with self.assertRaisesRegex(ValueError, "test design"):
+            self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+        steps = self.trace()["steps"]
+        self.assertEqual(steps[-1]["step"], "test_plan_review")
+        self.assertEqual(steps[-1]["status"], "blocked")
+        self.assertFalse(any(s["step"] == "implement" for s in steps))
+        self.assertEqual(self.repo.writes, [])
+
+    def test_frozen_expectation_rejects_a_green_but_wrong_developer_test(self):
+        plan = self.plan()
+        self.approve(plan["hash"])
+        respond = self.response
+        digests = []
+        def reply(schema, data):
+            result = respond(schema, data)
+            if schema == "Candidate":
+                digests.append(data["independent_tests"]["digest"])
+                if len(digests) == 1:
+                    return {"edits": {k: v.replace("return 1", "return 2").replace("value(), 1", "value(), 2")
+                                      for k, v in EDITS.items()}}
+                self.assertEqual(data["failed_candidate"]["failures"][0]["check_id"], "A1")
+            return result
+        self.response = reply
+        result = self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+        self.assertEqual(result["edits"], EDITS)
+        self.assertEqual(len(digests), 2)
+        self.assertEqual(len(set(digests)), 1)
+        steps = self.trace()["steps"]
+        self.assertEqual([s["status"] for s in steps if s["step"] == "test_acceptance"],
+                         ["failed", "passed", "passed"])
+        self.assertEqual([s["status"] for s in steps if s["step"] == "sandbox"], ["passed", "passed"])
+        self.assertEqual(sum(s["step"] == "test_plan" for s in steps), 1)
+        self.assertEqual(sum(s["step"] == "review" for s in steps), 1)
+        self.assertEqual(result["verification"][0]["independent_acceptance"][0]["suite_digest"], digests[0])
+
+    def test_restart_recovers_failed_independent_case(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        attempts = []
+
+        def reply(schema, data):
+            result = respond(schema, data)
+            if schema == "Candidate":
+                attempts.append(data)
+                if len(attempts) == 1:
+                    return {"edits": {k: v.replace("return 1", "return 2").replace("value(), 1", "value(), 2")
+                                      for k, v in EDITS.items()}}
+            return result
+
+        self.response = reply
+        choose = router.choose
+
+        def interrupt(settings, context, handoff, source, attempt):
+            if attempt == 2:
+                raise RuntimeError("interrupted")
+            return choose(settings, context, handoff, source, attempt)
+
+        with patch.object(router, "choose", side_effect=interrupt), self.assertRaisesRegex(RuntimeError, "interrupted"):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertEqual(attempts[0]["independent_tests"], attempts[1]["independent_tests"])
+        self.assertEqual(attempts[1]["failed_candidate"]["failures"],
+                         [{"check_id": "A1", "case": "case_a1", "issue": "incorrect_result"}])
+
+    def test_changed_reviewed_fixture_cannot_be_restored(self):
+        plan = self.plan()
+        self.approve(plan["hash"])
+        self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+        self.db.execute("""UPDATE agent_events SET payload=jsonb_set(payload,
+            '{turn,reply,cases,0,expected}', '2') WHERE payload->>'step'='test_plan' AND phase='finished'""")
+        with self.assertRaisesRegex(PermissionError, "independent test evidence"):
+            self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+
     def test_scanner_blocks_before_suite_or_publication(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)
@@ -215,6 +326,9 @@ class TesterIntegration(WorkflowFixture):
 
         def reply(schema, data):
             answer = original(schema, data)
+            if schema == "AcceptancePlan":
+                # Keep the protected regression distinct from this synthetic acceptance case.
+                answer["cases"][0]["expected"] = True
             if schema == "Candidate":
                 return {**answer, "edits": {**EDITS, "app.py": "def value(): return True\n"}}
             return answer
@@ -225,7 +339,8 @@ class TesterIntegration(WorkflowFixture):
         self.assertEqual(self.repo.writes, [])
         self.assertEqual(self.trace()["steps"][-1]["step"], "test_wave")
         self.assertEqual(self.trace()["steps"][-1]["status"], "failed")
-        episode = self.db.execute("SELECT task_id,outcome FROM agent_memory WHERE agent='tester'").fetchone()
+        episode = self.db.execute("SELECT task_id,outcome FROM agent_memory WHERE agent='tester' "
+                                  "AND action='test_wave'").fetchone()
         self.assertEqual(episode, {"task_id": "T1", "outcome": "blocked"})
         self.assertEqual(self.trace()["metrics"]["verified"], 0)
 

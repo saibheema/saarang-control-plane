@@ -329,6 +329,17 @@ regression checks. Review the actual assertions and the candidate before using i
 
 ### Role graphs and exit conditions
 
+After approval, the tester designs independent input and expected-output fixtures for each task
+in the next wave. The reviewer checks coverage, expected outcomes and negative controls before
+the first developer call. The host validates data-only fixtures for approved Python functions
+or the configured browser profile. It binds the reviewed suite to the run, spec and handoff
+in the task event log. Missing or changed review evidence blocks implementation and recovery.
+
+The developer receives a read-only copy of those fixtures. The host runs them in separate
+containers with the candidate's product files, comparing results against the original expected
+values outside the container. A failure identifies the check and fixture for correction within
+the approved attempt limit. The trace records the suite digest, candidate and case names.
+
 The developer graph routes the model, proposes scoped replacements and runs unit and
 acceptance tests. Invalid model output, missing tests or a failed check returns to routing within
 the approved attempt limit. Repeated candidates, denied access and exhaustion stop work.
@@ -451,7 +462,8 @@ A finding blocks the wave. The reviewer cannot edit files.
 
 The tester graph starts each wave with Safe-anything, then uses the read-only QA profile
 to rerun all completed tasks' named checks,
-extra units and the protected regression suite. At the final wave it designs separate
+extra units and the protected regression suite. It then replays the frozen fixtures for every
+completed task against the combined snapshot. At the final wave it designs separate
 scenarios from the approved contracts and public signatures, executes them in a fresh
 container and measures any numeric targets. A malformed scenario design gets one retry.
 The scenario module stays in the sandbox.

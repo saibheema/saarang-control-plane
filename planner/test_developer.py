@@ -486,7 +486,12 @@ class DeveloperIntegration(WorkflowFixture):
     def test_transport_failure_does_not_become_an_invalid_candidate_or_trigger_retry(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)
-        with patch.object(project, "run", side_effect=project.PlanningError("PRIVATE")):
+        def fail_developer(*args, **options):
+            if json.loads(options["payload"].splitlines()[-1])["schema"]["title"] == "Candidate":
+                raise project.PlanningError("PRIVATE")
+            return self.codex(*args, **options)
+
+        with patch.object(project, "run", side_effect=fail_developer):
             with self.assertRaises(project.PlanningError):
                 self.cli("build", "repo", self.job, checksum, "--db", self.journal)
         steps = self.trace()["steps"]
