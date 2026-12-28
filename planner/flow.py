@@ -352,6 +352,11 @@ class Planner:
                                          max_attempts=handoff["max_attempts"], pattern=handoff["pattern"],
                                          depends_on=handoff["depends_on"]) as task:
                         handoff["developer_image"] = execution["developer_image"]
+                        task.details.update(handoff_digest=policy.digest(handoff),
+                                            check_ids=[c["id"] for c in handoff["checks"]],
+                                            requirements=[r["id"] for r in handoff["requirements"]],
+                                            steps=len(handoff["steps"]), read_paths=handoff["read_paths"],
+                                            write_paths=handoff["write_paths"])
                         task.finish("scheduled", "awaiting_approval")
             step.details.update(waves=len(execution["waves"]), developers=execution["developer_count"])
             self.event("dispatch", "scheduled")

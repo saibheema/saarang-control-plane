@@ -305,6 +305,45 @@ def browser_guidance():
     }
 
 
+def export_preflight(grants, files, code):
+    """Check the assembled UI and pure serializer in the pinned offline developer image."""
+    policy.require(grants, "dev_test", "tool")
+    policy.require(grants, "dev_read", "tool")
+    policy.require(grants, "dev_write", "tool")
+    path = "saarang/ui/app.js"
+    if path not in grants["paths"]:
+        raise PermissionError("Missing export UI permission")
+    probe = EXPORT_BROWSER.split("const results = [];")[0] + "\n" + code + """
+const selected = jobs[0];
+const copy = JSON.stringify(snapshot);
+const doc = serializeJobExport(selected, snapshot);
+assert.equal(doc.job_id, selected.id);
+assert.equal(doc.revision, selected.revision);
+assert.equal(doc.run_id, events[0].run_id);
+assert.deepEqual(doc.events.map(e=>e.id), [1,3,5,6,7,8,9]);
+assert.equal(JSON.stringify(snapshot), copy);
+assert.throws(()=>serializeJobExport(selected, {...snapshot, events:[]}));
+"""
+    runner = developer.WORKSPACE + """
+import subprocess
+for stage, args in [("javascript_syntax", ["--check", "saarang/ui/app.js"]),
+                    ("serializer", ["-e", data["probe"]])]:
+    result = subprocess.run(["node", *args], capture_output=True, timeout=10)
+    if result.returncode:
+        print(stage)
+        sys.exit(1)
+print("ok")
+"""
+    result = developer.sandbox(grants["images"]["developer"]["image"],
+                               {"files": {path: files[path]}, "probe": probe}, runner)
+    stage = result.stdout.strip()
+    if result.returncode == 0 and stage == "ok":
+        return None
+    if result.returncode == 1 and stage in ("javascript_syntax", "serializer"):
+        return stage
+    raise RuntimeError("Export preflight unavailable")
+
+
 def export_support():
     """Standalone local test drivers for the assigned Python file. No product logic."""
     browser, _ = EXPORT_BROWSER.rsplit("(async()=>{", 1)

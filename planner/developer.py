@@ -255,7 +255,7 @@ def _verify_candidate(grants, handoff, snapshot, edits):
     return run_suite(grants, handoff, snapshot, edits, test, ("dev_read", "dev_write", "dev_test"))
 
 
-def run_suite(grants, handoff, snapshot, edits, test, capabilities):
+def run_suite(grants, handoff, snapshot, edits, test, capabilities, *, incremental=False):
     """Execute one approved suite. Callers enforce role-specific access before launch."""
     binding = grants["images"]["developer"]
     image = images.validate(binding["image"])
@@ -279,7 +279,7 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities):
                                 for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
                                 and node.name.startswith("test_"))
     data = {"files": {**snapshot, **edits}, "test": None if task_only else test,
-            "checks": checks + units, "baseline": baseline}
+            "checks": checks + units, "baseline": baseline, "incremental": incremental}
     runner = WORKSPACE + """
 import subprocess
 import time
@@ -362,11 +362,17 @@ class Report(unittest.TextTestResult):
 
 def run_tests(path, names):
     test = pathlib.Path(path)
-    suite = unittest.TestLoader().discover(str(test.parent), pattern=test.name)
-    runner = unittest.TextTestRunner(resultclass=Report)
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(test.parent), pattern=test.name)
+    if data["incremental"]:
+        cases = {case.id().split(".")[-1]: case for group in suite for cls in group for case in cls}
+        suite = unittest.TestSuite(cases[name] for file, name in data["checks"] if file == path)
+    runner = unittest.TextTestRunner(resultclass=Report, failfast=data["incremental"])
     Report.executed = []
     Report.path = path
     result = runner.run(suite)
+    if data["incremental"] and not result.wasSuccessful():
+        return False
     if not result.testsRun:
         record("empty_suite")
     for name in sorted(names):
@@ -391,7 +397,8 @@ try:
         stop()
     for path in sorted({file for file, _ in data["checks"]}):
         names = {name for file, name in data["checks"] if file == path}
-        names.update(data["baseline"].get(path, ()))
+        if not data["incremental"]:
+            names.update(data["baseline"].get(path, ()))
         if not run_tests(path, names):
             stop()
 except Exception:

@@ -330,6 +330,12 @@ browser and serializer test drivers, anchors the edits and verifies the combined
 Both calls receive the approved steps, deliverable, task-specific graph references and
 the snapshot, verification and timeline functions available within the task's read paths.
 The Python driver calls the JavaScript serializer with the selected job first.
+The developer checks JavaScript syntax, the serializer and real Chromium downloads before
+the test-writing call. The host binds test bodies to the approved names, compiles each method
+and runs them in order, stopping on the first failure. Each stage permits one focused correction
+within the same proposal. The complete protected sandbox, browser gate, review and independent
+QA still apply. The planner, router and developer record the same handoff digest. The trace
+records input and instruction digests, assigned checks and graph counts for each developer call.
 The developer receives the preceding UI and test sections in memory within the same task.
 Failed code stays out of persisted diagnostics. Python syntax failures include the line,
 column and a bounded category. Model usage counts the two responses individually. The runner records elapsed milliseconds per

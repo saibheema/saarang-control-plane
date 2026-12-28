@@ -212,40 +212,60 @@ class Independent(unittest.TestCase):
                 self.assertNotIn("saarang/server.py", data)
                 action = fixture_control().splitlines()[1:]
                 action.insert(2, '    if (!data.events.length) return window.alert("Invalid input");')
-                return {"functions": ["function serializeJobExport(job, snapshot) { return job.id; }"],
-                        "timeline": data["sections"]["timeline"].replace(
+                functions = ["function serializeJobExport(job, snapshot) {",
+                             "  if (!snapshot.events.length) throw new Error('missing');",
+                             "  return " + fixture_documents()[41] + ";", "}"]
+                if "observation" not in data:
+                    functions.append(")")
+                else:
+                    self.assertEqual(data["observation"]["stage"], "javascript_syntax")
+                return {"functions": functions, "timeline": data["sections"]["timeline"].replace(
                             "planner[0].run_id.slice", "(planner[0].run_id || '').slice").splitlines(),
                         "action": action}
             if schema == "ExportTests":
-                return {"lines": ("""
-class Driver(unittest.TestCase):
-    def test_distinct_unit(self):
-        self.assertEqual(_export_serialize({}, {"id": 41}), 41)
-
-    def test_export_privacy_allowlist_unit(self):
-        self.assertNotIn("PRIVATE_SYNTHETIC_", json.dumps(_export_downloads()))
-
-    def test_fixture_boundary_5(self):
-        job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
-                   executor="repository", story=True, approval="synthetic")
-        snapshot = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
-                        sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
-        self.assertEqual(_export_rejections([snapshot]), [{"alerts": ["Invalid input"], "downloads": 0}])
-        snapshot["events"] = [dict(id=1, job=41, revision=2, kind="filed", stage="intake",
-                                   status="accepted", created=1700000001, attempt=0, run_id="a"*64)]
-        self.assertEqual(_export_control(snapshot)["job_id"], 41)
-""" + "".join(f"    def {name}(self):\n        self.assertEqual(_export_downloads()[0]['job_id'], 41)\n"
-               for key, name in sorted(CASES.items()) if key not in ("A05", "A09"))).splitlines()}
+                self.assertEqual(len(data["downloads"]), 3)
+                self.assertIn("def _export_serialize", data["helpers"])
+                if "repair_keys" in data:
+                    self.assertEqual(data["repair_keys"], ["A01"])
+                    self.assertEqual(data["observation"]["failures"][0]["assertion_kind"], "equal")
+                    return {"bodies": {"A01": "self.assertEqual(_export_downloads()[0]['job_id'], 41)"}}
+                bodies = {key: "self.assertEqual(_export_downloads()[0]['job_id'], 41)" for key in CASES}
+                bodies["A01"] = "self.assertEqual(_export_downloads()[0]['job_id'], 77)"
+                bodies["unit"] = "self.assertEqual(_export_serialize({'events':[{}]}, {'id':41})['job_id'], 41)"
+                bodies["A09"] = "self.assertNotIn('PRIVATE_SYNTHETIC_', json.dumps(_export_downloads()))"
+                bodies["A05"] = """
+job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
+           executor="repository", story=True, approval="synthetic")
+snapshot = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
+                sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
+self.assertEqual(_export_rejections([snapshot]), [{"alerts": ["Invalid input"], "downloads": 0}])
+snapshot["events"] = [dict(id=1, job=41, revision=2, kind="filed", stage="intake",
+                           status="accepted", created=1700000001, attempt=0, run_id="a"*64)]
+self.assertEqual(_export_control(snapshot)["job_id"], 41)
+"""
+                return {"bodies": bodies}
             return original(schema, data)
         self.response = response
         self.reject_first = False
+        self.cli("register-tool", "dev_router", "--settings", json.dumps({"advanced": "gpt-6.3-astra"}))
         plan = self.plan()
         self.approve(plan["hash"])
         result = self.local_build(plan)
         self.assertEqual(result["status"], "verified")
         self.assertEqual([s["step"] for s in self.trace()["steps"] if s["step"] in
-                          ("implement", "compose_ui", "compose_tests", "sandbox", "browser_gate", "review", "test_browser")],
-                         ["implement", "compose_ui", "compose_tests", "sandbox", "browser_gate", "review", "test_browser"])
+                          ("implement", "compose_ui", "check_ui", "compose_tests", "check_methods",
+                           "sandbox", "browser_gate", "review", "test_browser")],
+                         ["implement", "compose_ui", "check_ui", "compose_ui", "check_ui",
+                          "compose_tests", "check_methods", "compose_tests", "check_methods",
+                          "sandbox", "browser_gate", "review", "test_browser"])
+        self.assertEqual([model for schema, model in self.calls if schema in ("ExportUI", "ExportTests")],
+                         ["gpt-6.3-astra"] * 4)
+        steps = self.trace()["steps"]
+        digest = policy.digest(plan["spec"]["execution"]["waves"][0]["handoffs"][0])
+        self.assertTrue(all(s["details"]["handoff_digest"] == digest for s in steps if s["step"] in
+                            ("handoff", "route_model", "implement", "compose_ui", "compose_tests")))
+        self.assertEqual([len(s["details"]["test_timings"]) for s in steps if s["step"] == "check_methods"],
+                         [1, 10])
         self.assertTrue(result["edits"][TEST].startswith(self.source[TEST]))
         metrics = self.trace()["metrics"]
         self.assertEqual(metrics["calls"], len(self.calls))
