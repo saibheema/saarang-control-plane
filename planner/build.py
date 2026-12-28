@@ -15,8 +15,8 @@ from langgraph.graph import END, START, StateGraph
 from psycopg import connect
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
-from typing import Literal, TypedDict
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, WithJsonSchema
+from typing import Annotated, Literal, TypedDict
 
 from saarang import project
 
@@ -47,6 +47,77 @@ class ExportUI(BaseModel):
 class ExportTests(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     bodies: dict[str, StrictStr] = Field(min_length=1, max_length=10)
+
+
+def export_test_schema(requested):
+    """Require each requested method on the wire. Keep partial replies available for coverage repair."""
+    schema = ExportTests.model_json_schema()
+    schema["properties"]["bodies"] = {
+        "type": "object",
+        "properties": {key: {"type": "string", "minLength": 1} for key in requested},
+        "required": requested,
+        "additionalProperties": False,
+    }
+    return Annotated[ExportTests, WithJsonSchema(schema)]
+
+
+def export_test_instructions(skill, requested):
+    prompt = skill + """
+This is the Python stage. The host writes the class and exact method headers. The bodies
+schema supersedes the general edit format. Each value is only a Python method body, a single
+string with escaped newlines, starting at column zero. Use normal Python indentation within
+blocks. No def, class or shared state. Each body must contain meaningful unittest assertions.
+Keep every named variant and use independent expected values. Use the supplied helpers directly.
+A01, A02 and A08 call _export_downloads() which caches the actual completed, held and missing
+first planner ID downloads, checking patch, identity, privacy, controls, storage and requests.
+Use the exact synthetic records in browser_fixture for expected event tuples. For A01 and A02
+the recorded hashes are in downloads. The missing-first case uses the same job as A01.
+For A01 the browser fixture has plan.commit but no evidence.base. Check the recorded candidate
+and positional results. Do not infer a current evidence digest from a planned commit.
+Use completed_fields to distinguish fields present in the synthetic input from fields observed
+in the actual downloaded JSON. These observations describe the candidate, not the expected result.
+Use current_ui for the current proposal. previous_ui, when present, is the earlier proposal.
+Exercise valid evidence.base references in the repository-map and privacy inputs that supply them.
+A05 and A06 call _export_rejections(snapshots) once each, with a list of full independent
+snapshots. Use valid defaults from browser_fixture, including mode, runner, desktop, generation,
+sample, repository, pending_creations, linear_retries, jobs, events and a visible task.
+The helper returns one dictionary per snapshot in input order. Its alerts field is a list of
+strings and its downloads field is an integer count. Use named subtests for each case.
+Assert len(result["alerts"]) == 1 and result["downloads"] == 0 directly. Never take the
+length of the download count. Check this interface in both methods, including on correction.
+A05 includes an omitted job.id, not just null. Keep job.task nonempty and job.state="held".
+For A05 and A06 start every event, including foreign jobs and older revisions, with complete
+display fields: kind, stage, status, created and detail. Mutate only the field under test.
+Job navigation renders all revisions for the selected job and calls event.kind.startsWith.
+For control_navigation/type_error inspect the valid control's event kinds before changing the UI.
+A06 use kind="verification check", detail={revision,attempt,build,passed,phase,case}.
+Make missing_build omit the key. For later_build, include the real building event with a higher id.
+For a foreign build, mutate the building event only. Use independent deep copies for each input.
+Use _export_control(snapshot) for unrelated-event and valid controls, including a valid earlier build.
+It returns the parsed export document directly. Read its job_id, events and verification_history
+fields as appropriate. It has no raw field and needs no second JSON parse.
+For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
+Always include the selected job in snapshot["jobs"]. The helper passes its ID to the serializer.
+For A03 use Store(Path(directory)/"jobs.sqlite") in tempfile.TemporaryDirectory(), then
+job_id = store.file(fixture.TASK, ticket="ABC-1"), generation = store.power("on"),
+fixture.advance(store, generation), store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"]),
+fixture.advance(store, generation), snapshot = store.snapshot(). Select snapshot["jobs"][0].
+Each method runs on a fresh unittest.TestCase with no setUp or self.store. If the extra unit
+uses a Store, create its own temporary directory and local store as in A03.
+Read actual schema and independently check expected results. The actual Store can have non-job
+events. Keep fixture map and array expectations separate. Follow the approved steps for the
+extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
+no extra JS, no dependencies, no skip. The host gates the generated Export class when
+Node, Playwright or Chromium is absent. The sandbox requires every case to run without skips.
+Keep all checks and expectations.
+When the implementation is wrong, identify the discrepancy in the test and keep the failing
+assertion. Never change expected behavior to match an implementation error.
+"""
+    checklist = ", ".join(requested)
+    return prompt + (
+        f"Return all {len(requested)} required bodies in this single response, in order: {checklist}. "
+        "Before returning, compare the keys with requested_methods. Each must appear once with a "
+        "complete method body. Do not omit a key, include a retained method or add another key.")
 
 
 def export_sections(handoff, source):
@@ -295,57 +366,6 @@ Use the condition to reproduce the issue against the stated acceptance outcome.
                  "helpers": support.split("_EXPORT_BROWSER = ", 1)[0],
                  "unit_name": export_unit(handoff),
                  "downloads": browser["downloads"], "previous_tests": prior.get("tests")}
-    prompt = skill + """
-This is the Python stage. The host writes the class and exact method headers. Return a bodies
-object keyed by A01 through A09 and unit. Each value is only a Python method body, a single
-string with escaped newlines, starting at column zero. Use normal Python indentation within
-blocks. No def, class or shared state. Each body must contain meaningful unittest assertions.
-Keep every named variant and use independent expected values. Use the supplied helpers directly.
-A01, A02 and A08 call _export_downloads() which caches the actual completed, held and missing
-first planner ID downloads, checking patch, identity, privacy, controls, storage and requests.
-Use the exact synthetic records in browser_fixture for expected event tuples. For A01 and A02
-the recorded hashes are in downloads. The missing-first case uses the same job as A01.
-For A01 the browser fixture has plan.commit but no evidence.base. Check the recorded candidate
-and positional results. Do not infer a current evidence digest from a planned commit.
-Use completed_fields to distinguish fields present in the synthetic input from fields observed
-in the actual downloaded JSON. These observations describe the candidate, not the expected result.
-Use current_ui for the current proposal. previous_ui, when present, is the earlier proposal.
-Exercise valid evidence.base references in the repository-map and privacy inputs that supply them.
-A05 and A06 call _export_rejections(snapshots) once each, with a list of full independent
-snapshots. Use valid defaults from browser_fixture, including mode, runner, desktop, generation,
-sample, repository, pending_creations, linear_retries, jobs, events and a visible task.
-The helper returns one dictionary per snapshot in input order. Its alerts field is a list of
-strings and its downloads field is an integer count. Use named subtests for each case.
-Assert len(result["alerts"]) == 1 and result["downloads"] == 0 directly. Never take the
-length of the download count. Check this interface in both methods, including on correction.
-A05 includes an omitted job.id, not just null. Keep job.task nonempty and job.state="held".
-For A05 and A06 start every event, including foreign jobs and older revisions, with complete
-display fields: kind, stage, status, created and detail. Mutate only the field under test.
-Job navigation renders all revisions for the selected job and calls event.kind.startsWith.
-For control_navigation/type_error inspect the valid control's event kinds before changing the UI.
-A06 use kind="verification check", detail={revision,attempt,build,passed,phase,case}.
-Make missing_build omit the key. For later_build, include the real building event with a higher id.
-For a foreign build, mutate the building event only. Use independent deep copies for each input.
-Use _export_control(snapshot) for unrelated-event and valid controls, including a valid earlier build.
-It returns the parsed export document directly. Read its job_id, events and verification_history
-fields as appropriate. It has no raw field and needs no second JSON parse.
-For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
-Always include the selected job in snapshot["jobs"]. The helper passes its ID to the serializer.
-For A03 use Store(Path(directory)/"jobs.sqlite") in tempfile.TemporaryDirectory(), then
-job_id = store.file(fixture.TASK, ticket="ABC-1"), generation = store.power("on"),
-fixture.advance(store, generation), store.act(job_id, "approve", store.snapshot()["jobs"][0]["approval"]),
-fixture.advance(store, generation), snapshot = store.snapshot(). Select snapshot["jobs"][0].
-Each method runs on a fresh unittest.TestCase with no setUp or self.store. If the extra unit
-uses a Store, create its own temporary directory and local store as in A03.
-Read actual schema and independently check expected results. The actual Store can have non-job
-events. Keep fixture map and array expectations separate. Follow the approved steps for the
-extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
-no extra JS, no dependencies, no skip. The host gates the generated Export class when
-Node, Playwright or Chromium is absent. The sandbox requires every case to run without skips.
-On correction return only the keys requested in repair_keys. Keep all checks and expectations.
-When the implementation is wrong, identify the discrepancy in the test and keep the failing
-assertion. Never change expected behavior to match an implementation error.
-"""
     bodies = dict(prior.get("tests", {}))
     if prior.get("repair_keys"):
         test_data["repair_keys"] = prior["repair_keys"]
@@ -353,11 +373,8 @@ assertion. Never change expected behavior to match an implementation error.
     for correction in range(2):
         requested = test_data.get("repair_keys", keys)
         test_data["requested_methods"] = requested
-        output = generate("compose_tests", ExportTests, prompt + """
-Return exactly the keys listed in requested_methods. Each key requires its own complete
-method body. For a partial response, the host retains supplied methods and requests
-only the missing keys. Do not resend a retained method or substitute a different key.
-""", test_data, correction)
+        instructions = export_test_instructions(skill, requested)
+        output = generate("compose_tests", export_test_schema(requested), instructions, test_data, correction)
         check()
         with trace.step("check_methods", task_id=task, attempt_number=attempt, correction=correction) as step:
             unexpected = output.bodies.keys() - set(requested)

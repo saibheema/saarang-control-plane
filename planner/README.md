@@ -380,6 +380,9 @@ trigger one fresh sandbox execution of the same candidate before developer feedb
 The trace records that execution separately from a new proposal. The protected suite
 and independent review still require the full candidate to pass.
 The host binds the additional unit to the name in the approved steps when supplied.
+The Python response schema requires each assigned ID and the extra unit by name. A focused
+correction requires only its requested IDs. The host retains partial responses provisionally
+and checks complete coverage before any tests can run.
 The developer checks JavaScript syntax, the serializer and real Chromium downloads before
 the test-writing call. The host binds test bodies to the approved names, compiles each method
 and runs them in order, stopping on the first failure. Each stage permits one focused correction

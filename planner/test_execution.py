@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from uuid import uuid4
 from unittest.mock import patch
+from pydantic import TypeAdapter
 
 from . import build, continuity, images, policy, tester, tools
 from .workflow_fixture import DRAFT, REPO, WorkflowFixture, isolated_database
@@ -83,6 +84,19 @@ class Downloads(unittest.TestCase):
 
 
 class PortableDiscovery(unittest.TestCase):
+    def test_model_schema_requires_all_assigned_methods_and_only_requested_repairs(self):
+        for keys in ([*CASES, "unit"], ["A05", "A06"]):
+            adapter = TypeAdapter(build.export_test_schema(keys))
+            schema = adapter.json_schema()
+            self.assertEqual(schema["title"], "ExportTests")
+            bodies = schema["properties"]["bodies"]
+            self.assertEqual(bodies["required"], keys)
+            self.assertEqual(set(bodies["properties"]), set(keys))
+            self.assertFalse(bodies["additionalProperties"])
+            # Preserve the response for the host's targeted recovery if the model omits a key.
+            partial = {"bodies": {keys[0]: "self.assertTrue(_export_downloads())"}}
+            self.assertEqual(adapter.validate_python(partial).model_dump(), partial)
+
     def test_python_only_discovery_preserves_baseline(self):
         handoff = {"checks": [{"id": key, "test_case": name} for key, name in CASES.items()],
                    "steps": [], "write_paths": [UI, TEST]}
