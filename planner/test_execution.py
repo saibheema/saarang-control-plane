@@ -130,6 +130,7 @@ class Execution(WorkflowFixture):
                                    for k in sorted(CASES)]
             return draft
         if schema == "Candidate":
+            self.assertEqual(data["browser_contract"]["test_harness"], tester.EXPORT_BROWSER)
             self.feedback.append(data["failed_candidate"])
             mode = self.responses.pop(0)
             if mode == "invalid":
@@ -143,6 +144,10 @@ class Execution(WorkflowFixture):
                                       'self.assertEqual(self.records[2]["id"], 77)')
             if mode == "review":
                 control += "\n  // Provisional fixture"
+            if mode == "source":
+                tests = tests.replace('self.assertEqual(self.records[0]["outcome"], "complete")',
+                                      'self.assertIn("Export JSON", Path("saarang/ui/app.js").read_text())')
+                tests = "from pathlib import Path\n" + tests
             ui = self.source[UI].replace(ANCHOR, control)
             if mode not in ("missing", "fake"):
                 # Simulate an existing compatibility shim on the fixture alone.
@@ -151,7 +156,9 @@ class Execution(WorkflowFixture):
                               TEST: self.source[TEST] + tests}}
         if schema == "Verdict":
             self.review_count += 1
-            return {"findings": [{"path": UI, "line": 323, "defect": "Remove the provisional marker."}]
+            self.assertEqual(len(data["receipt"]["browser"]["downloads"]), 3)
+            return {"findings": [{"path": UI, "line": 323, "defect": "Remove the provisional marker.",
+                                  "issue": "regression", "check_id": "A01"}]
                     if self.reject_first and self.review_count == 1 else []}
         if schema == "Scenarios":
             self.assertIn("saarang_browser.py", data["interfaces"])
@@ -191,16 +198,31 @@ class Independent(unittest.TestCase):
         self.reject_first = False
         plan = self.plan()
         self.approve(plan["hash"])
-        self.responses = ["fake"]
-        with self.assertRaises(tester.BrowserFailure):
+        self.responses = ["fake", "source", "invalid"]
+        with self.assertRaisesRegex(ValueError, "exhausted"):
             self.local_build(plan)
         steps = self.trace()["steps"]
-        self.assertEqual([s["status"] for s in steps if s["step"] in ("sandbox", "review", "test_wave")],
-                         ["passed", "passed", "passed"])
-        self.assertEqual([s["details"]["failure"] for s in steps if s["step"] == "test_browser"],
-                         ["missing_planner_navigation"])
+        self.assertEqual([s["status"] for s in steps if s["step"] == "browser_gate"], ["failed", "passed"])
+        self.assertEqual(self.feedback[1]["diagnostic"]["browser_gate"], "missing_planner_navigation")
+        self.assertEqual(self.feedback[2]["diagnostic"]["source_only_checks"], ["A01"])
+        self.assertFalse(any(s["step"] in ("review_static", "review", "integrate", "test_wave") for s in steps))
+        self.assertFalse(self.db.execute("SELECT 1 FROM build_checkpoints").fetchone())
         self.assertFalse(self.db.execute("SELECT 1 FROM build_waves").fetchone())
         self.assertEqual(self.repo.writes, [])
+
+    def test_restore_requires_pre_review_downloads(self):
+        plan = self.plan()
+        self.approve(plan["hash"])
+        self.responses = ["corrected"]
+        with patch("planner.reviewer.review", side_effect=RuntimeError("interrupted")), self.assertRaises(RuntimeError):
+            self.local_build(plan)
+        row = self.db.execute("SELECT payload FROM build_checkpoints").fetchone()["payload"]
+        del row["receipt"]["browser"]
+        from psycopg.types.json import Jsonb
+        self.db.execute("UPDATE build_checkpoints SET payload=%s,digest=%s", (Jsonb(row), policy.digest(row)))
+        with self.assertRaisesRegex(PermissionError, "pre-review browser evidence"):
+            self.local_build(plan)
+        self.assertEqual(self.review_count, 0)
 
     def test_repaired_flow(self):
         old = self.plan()
@@ -259,12 +281,15 @@ class Independent(unittest.TestCase):
         self.assertEqual(result["verification"][0]["acceptance_ids"], sorted(CASES))
         self.assertEqual(receipt["candidate"], policy.digest({**self.source, **result["edits"]}))
         self.assertEqual(self.feedback[-1]["validation"][0]["code"], "review_changes_required")
+        feedback = self.feedback[-1]["findings"][0]
+        self.assertEqual((feedback["issue"], feedback["check_id"], feedback["expect"]),
+                         ("regression", "A01", fresh["spec"]["acceptance"][0]["expect"]))
         steps = self.trace()["steps"]
         self.assertEqual([s["step"] for s in steps if s["step"] in {
-            "approve", "implement", "sandbox", "review", "integrate", "security_scan", "test_wave",
+            "approve", "implement", "sandbox", "browser_gate", "review", "integrate", "security_scan", "test_wave",
             "test_browser", "test_design", "test_scenarios", "publish"}],
-            ["approve", "implement", "implement", "sandbox", "review", "implement", "sandbox",
-             "review", "integrate", "security_scan", "test_wave", "test_browser", "test_design", "test_scenarios"])
+            ["approve", "implement", "implement", "sandbox", "browser_gate", "review", "implement", "sandbox",
+             "browser_gate", "review", "integrate", "security_scan", "test_wave", "test_browser", "test_design", "test_scenarios"])
         self.assertEqual([s["status"] for s in steps if s["step"] == "review"], ["blocked", "passed"])
         self.assertEqual([s["details"]["test"] for s in steps if s["step"] == "sandbox"], [PROTECTED]*2)
         proposal = [s for s in steps if s["step"] == "implement"][-1]

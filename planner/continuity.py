@@ -12,7 +12,7 @@ from . import policy
 
 ROLES = ("planner", "developer", "reviewer", "tester", "delivery")
 REPAIR_FILES = {
-    "planner/build.py", "planner/developer.py", "planner/tester.py", "planner/tools.py",
+    "planner/build.py", "planner/developer.py", "planner/tester.py", "planner/tools.py", "planner/reviewer.py",
     "planner/trace.py", "planner/workflow_fixture.py", "planner/assertions.py",
     "planner/skills/dev_implementation.yaml", "planner/skills/dev_unit_tests.yaml",
     "planner/__main__.py", "planner/schema.sql", "planner/continuity.py", "planner/README.md",
@@ -128,6 +128,32 @@ def exhausted_checks(steps, handoff):
             and stop["details"].get("attempt_number") == cap + 1)
 
 
+def exhausted_review(steps, handoff, checkpoint):
+    """A failed review transport or location cannot turn a provisional candidate into a pass."""
+    proposals = [s for s in steps if s["step"] == "implement"]
+    if (not checkpoint or len(proposals) != handoff["max_attempts"] or
+            any(s["task_id"] != handoff["task"] or s["attempt"] != i
+                for i, s in enumerate(proposals, 1)) or
+            any(s["step"] in ("integrate", "test_wave", "test_browser") for s in steps)):
+        return False
+    final = proposals[-1]
+    tail = steps[steps.index(final):]
+    if [s["step"] for s in tail] != ["implement", "sandbox", "review_static", "review"]:
+        return False
+    candidate = final["details"].get("candidate")
+    if (not candidate or any(s["task_id"] != handoff["task"] or s["details"].get("candidate") != candidate
+                             for s in tail) or [s["status"] for s in tail] != ["passed"]*3 + ["failed"] or
+            tail[-1]["reason"] != "ValueError" or tail[-1]["details"].get("findings") or
+            any(s["step"] == "review" and s["status"] == "passed" for s in steps)):
+        return False
+    payload = checkpoint["payload"]
+    receipt = payload["receipt"]
+    return (policy.digest(payload) == checkpoint["digest"] and policy.digest(payload["edits"]) == candidate
+            and receipt["candidate"] == candidate and receipt["passed"] and "review" not in receipt
+            and receipt["task"] == handoff["task"] and receipt["base"] == handoff["base_commit"]
+            and receipt["acceptance_ids"] == [c["id"] for c in handoff["checks"]])
+
+
 def verify_history(db, row, owner, approved):
     require(row and row["mode"] == "plan" and row["approved_by"] == (owner if approved else None)
             and not row["paused"] and row["spec"] and row["spec_hash"] == policy.digest(row["spec"])
@@ -145,7 +171,12 @@ def verify_history(db, row, owner, approved):
         require(not any(s["status"] == "waiting" and s["step"] in ("approve","build","review","review_static")
                         for s in steps), "Original run requires an owner decision")
         integrity = any(s["step"] == "review_static" and s["reason"] == "test_integrity" for s in steps)
-        exhausted = exhausted_checks(steps, row["spec"]["execution"]["waves"][0]["handoffs"][0])
+        handoff = row["spec"]["execution"]["waves"][0]["handoffs"][0]
+        exhausted = exhausted_checks(steps, handoff)
+        if not exhausted and not integrity and steps[-1]["step"] == "review":
+            checkpoint = db.execute("SELECT payload,digest FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
+                                    (row["id"], handoff["task"])).fetchone()
+            exhausted = exhausted_review(steps, handoff, checkpoint)
         require(sum(s["step"] == "approve" and s["status"] == "passed" for s in steps) == 1
                 and any(s["step"] == "build" and s["status"] == "failed" for s in steps)
                 and (integrity or exhausted)

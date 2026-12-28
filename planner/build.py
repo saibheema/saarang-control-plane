@@ -381,7 +381,23 @@ class Build:
                       SET payload=excluded.payload,digest=excluded.digest""",
                    (self.run_id, handoff["task"], Jsonb(payload), policy.digest(payload)))
 
-    def restore(self, db, trace, handoff, source):
+    def check_browser_receipt(self, db, handoff, files, edits, receipt):
+        if self.browser_profile != "job_export":
+            return
+        candidate = policy.digest(edits)
+        match = db.execute("""SELECT details FROM planner_steps
+            WHERE run_id=%s AND task_id=%s AND step='browser_gate' AND status='passed'
+            AND details->>'candidate'=%s ORDER BY id DESC LIMIT 1""",
+            (self.run_id, handoff["task"], candidate)).fetchone()
+        browser = receipt.get("browser")
+        if (not match or not isinstance(browser, dict) or match["details"].get("browser") != browser
+                or browser.get("candidate") != policy.digest({**files, **edits})
+                or browser.get("checks") != list(tester.EXPORT_CASES)
+                or browser.get("profile") != "job_export" or not isinstance(browser.get("downloads"), list)
+                or len(browser["downloads"]) != 3):
+            raise PermissionError("Missing or mismatched pre-review browser evidence")
+
+    def restore(self, db, trace, handoff, source, files):
         task = handoff["task"]
         saved = db.execute("SELECT payload,digest FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
                            (self.run_id, task)).fetchone()
@@ -407,6 +423,7 @@ class Build:
             preserve_baseline(handoff, source, edits)
             if discover_units(handoff, source, edits) != receipt["unit_tests"]:
                 raise PermissionError("Checkpoint unit inventory changed")
+            self.check_browser_receipt(db, handoff, files, edits, receipt)
             if "review" in receipt and (not receipt["review"]["passed"] or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
@@ -420,7 +437,7 @@ class Build:
             trace.memory = Memory(db, self.run_id, "developer", task_id=task)
             source = {path: files[path] for path in handoff["read_paths"]}
             self.check(db)
-            saved = self.restore(db, trace, handoff, source)
+            saved = self.restore(db, trace, handoff, source, files)
             if saved and "review" in saved["receipt"]:
                 return saved["edits"], saved["receipt"]
             attempts = db.execute("""SELECT count(*) AS used FROM planner_steps
@@ -433,6 +450,8 @@ class Build:
                     if attempt > handoff["max_attempts"]:
                         raise ValueError("Task exhausted its candidate attempts")
                     route = router.choose(self.routing, self.context, handoff, source, attempt)
+                    if self.browser_profile == "job_export":
+                        route["effort"] = "high"
                     if self.model_settings.get("name", route["model"]) != route["model"]:
                         raise PermissionError("Selected model exceeds developer grant")
                     step.details.update(route)
@@ -452,6 +471,11 @@ class Build:
                         "metrics": self.spec["metrics"],
                         "output_contract": candidate_contract(handoff),
                     }
+                    if self.browser_profile == "job_export":
+                        context["browser_contract"] = tester.browser_guidance()
+                        context["output_contract"]["preflight"] += (
+                            " Check each given/when/expect against actual behavior. Include executable "
+                            "tests for all checks. Source-string assertions cannot demonstrate behavior.")
 
                     def reject(reason, failures):
                         records = [item.model_dump(exclude_none=True) for item in failures]
@@ -502,6 +526,32 @@ class Build:
                 receipt = developer.verify_candidate(self.grants, sandbox, {**source, self.test: files[self.test]},
                                                      state["edits"], trace=trace)
                 if receipt["passed"]:
+                    if self.browser_profile == "job_export":
+                        with trace.step("browser_gate", task_id=task, candidate=receipt["candidate"],
+                                        attempt_number=state["attempt"]) as step:
+                            try:
+                                browser = tester.browser_evidence(self.quality["tester"],
+                                                                  {**files, **state["edits"]}, handoff["checks"])
+                            except tester.BrowserFailure as error:
+                                step.details["failure"] = error.code
+                                step.finish("failed", "browser_" + error.code)
+                                return {"retry": True, "previous": {
+                                    "issue": "Independent Chromium verification failed before review. "
+                                             "Correct the behavior and exercise the actual downloads.",
+                                    "diagnostic": {"browser_gate": error.code, "candidate": receipt["candidate"]}}}
+                            if not browser:
+                                raise PermissionError("Missing pre-review browser evidence")
+                            step.details["browser"] = browser
+                            receipt["browser"] = browser
+                        self.check_browser_receipt(db, handoff, files, state["edits"], receipt)
+                        missing = tester.source_only_checks(handoff["checks"], state["edits"])
+                        if missing:
+                            with trace.step("test_behavior", task_id=task, candidate=receipt["candidate"],
+                                            failed_check_ids=missing) as step:
+                                step.finish("failed", "source_only_tests")
+                            return {"retry": True, "previous": {
+                                "issue": "The named tests assert on source text. Exercise the actual behavior.",
+                                "diagnostic": {"source_only_checks": missing, "candidate": receipt["candidate"]}}}
                     result = {"edits": state["edits"], "receipt": {**state["receipt"], **receipt}, "retry": False}
                     self.checkpoint(db, handoff, source, result)
                     return result
@@ -535,6 +585,7 @@ class Build:
 
             def review(state):
                 self.check(db)
+                self.check_browser_receipt(db, handoff, files, state["edits"], state["receipt"])
                 verdict = reviewer.review(db, self.run_id, self.quality["reviewer"],
                                           *self.instructions["reviewer"], handoff, source,
                                           state["edits"], state["receipt"])
@@ -550,7 +601,8 @@ class Build:
                     return {"retry": True, "attempt": state.get("attempt", attempts),
                             "previous": {"issue": "Reviewer rejected the candidate. Recheck the approved "
                                        "requirements and indicated locations. Preserve all existing behavior.",
-                                       "candidate": verdict["candidate"], "validation": locations}}
+                                       "candidate": verdict["candidate"], "validation": locations,
+                                       "findings": reviewer.feedback(handoff, verdict["findings"])}}
                 result = {"edits": state["edits"], "receipt": {**state["receipt"], "review": verdict}}
                 self.checkpoint(db, handoff, source, result)
                 return result

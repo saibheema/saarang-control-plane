@@ -245,6 +245,73 @@ class BrowserFailure(RuntimeError):
         self.code = code
 
 
+def source_only_checks(checks, edits):
+    """Identify direct source inspections in browser cases, including local helper calls."""
+    failures = []
+    for check in checks:
+        if check["test_case"] not in EXPORT_CASES.values():
+            continue
+        tree = ast.parse(edits[check["test_file"]])
+        methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        pending = [check["test_case"]]
+        visited = set()
+        reads_source = runs_process = False
+        while pending:
+            name = pending.pop()
+            if name in visited or name not in methods:
+                continue
+            visited.add(name)
+            for node in ast.walk(methods[name]):
+                if not isinstance(node, ast.Call):
+                    continue
+                target = node.func
+                if isinstance(target, ast.Name):
+                    pending.append(target.id)
+                elif isinstance(target, ast.Attribute):
+                    pending.append(target.attr)
+                    reads_source |= target.attr in {"read_text", "read_bytes"}
+                    runs_process |= target.attr in {"run", "check_output", "Popen", "launch"}
+        if reads_source and not runs_process:
+            failures.append(check["id"])
+    return failures
+
+
+def browser_guidance():
+    """Supply the actual harness and output contract so developers can test against it."""
+    return {
+        "required": "The host runs this exact JS in a fresh Chromium container before review and again "
+                    "in QA. Read the assertions. Match the parsed JSON shape directly. The journal run_id "
+                    "must be present in the document. Use numeric positions for checks. Preserve before "
+                    "and after separately, including exits. Keep the candidate evidence digest. Guard the "
+                    "existing Timeline rendering itself against a missing first planner ID.",
+        "test_harness": EXPORT_BROWSER,
+        "test_runner": "For the three positive cases adapt test_harness: include parsed in results.push, "
+                       "then in Python call json.loads(subprocess.check_output(['node','-e', SCRIPT], "
+                       "cwd=Path(__file__).resolve().parents[1], timeout=45)). Assert the fields of each "
+                       "parsed document in its own named method. Use a shared lazy helper to avoid "
+                       "starting Chromium for ordinary Python tests. For invalid cases use the same "
+                       "intercepted page, mutate a fresh copy of the snapshot, handle page.on('dialog') "
+                       "and count downloads. Use a single Chromium session for the variants.",
+        "source_facts": "The UI has a Timeline and a Download patch button. The top-level journal "
+                        "run_id is the already recorded value, not a new hash. The actual Store records "
+                        "verification check with detail.case as a label. Derive a per-phase position, "
+                        "never copy the label. Planner entry IDs are strings. Guard timeline() as well "
+                        "as the serializer. The existing Python fixture uses fixture.advance(store, "
+                        "generation) twice with approval between the calls. Use its snapshot for A03.",
+        "tests": "Use the supplied browser harness as a starting point for standalone test code. "
+                 "Embed its JS in the assigned Python test file, with Node subprocess execution only "
+                 "inside browser tests. Exercise A01, A02 and A08 by navigating the actual UI and parsing "
+                 "downloaded bytes. Extend the harness to check the full contract, including positional "
+                 "verdicts. Use a shared helper for clicking and observing dialogs for A05 and A06. "
+                 "Use independent inputs and expected results for the other cases. Exercise the real "
+                 "serializer for A09 and the extra unit. Do not assert on source text or hardcoded "
+                 "output. Group variants with named subTest cases. Keep every assigned check.",
+        "diagnosis": "For a failed browser stage inspect the corresponding assertions in test_harness. "
+                     "A passing named method is insufficient. Return the complete corrected edits against "
+                     "the original snapshot, including the tests."
+    }
+
+
 def browser_evidence(grants, files, checks):
     """The browser owns the download event. Candidate files cannot supply QA receipts."""
     profile = policy.require(grants, "qa_test", "tool")

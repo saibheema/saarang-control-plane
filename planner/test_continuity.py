@@ -9,6 +9,23 @@ from .workflow_fixture import EDITS, REPO, SOURCE, WorkflowFixture, isolated_dat
 
 
 class FailureHistory(unittest.TestCase):
+    def test_terminal_review_failure_requires_the_exact_unreviewed_checkpoint(self):
+        task = {"task": "T1", "base_commit": "a"*40, "max_attempts": 2, "checks": [{"id": "A1"}]}
+        edits = {"app.py": "value = 1"}
+        candidate = policy.digest(edits)
+        receipt = dict(candidate=candidate, passed=True, task="T1", base=task["base_commit"], acceptance_ids=["A1"])
+        payload = dict(edits=edits, receipt=receipt)
+        checkpoint = dict(payload=payload, digest=policy.digest(payload))
+        steps = [dict(step=name, task_id="T1", status="passed", attempt=2, details=dict(candidate=candidate))
+                 for name in ("implement", "sandbox", "review_static", "review")]
+        steps[-1].update(status="failed", reason="ValueError")
+        steps.insert(0, dict(steps[0], attempt=1))
+        self.assertTrue(continuity.exhausted_review(steps, task, checkpoint))
+        self.assertFalse(continuity.exhausted_review(steps[1:], task, checkpoint))
+        self.assertFalse(continuity.exhausted_review(steps, task, dict(checkpoint, digest="wrong")))
+        for change in ({"status": "blocked"}, {"reason": "TimeoutError"}, {"details": {"candidate": "wrong"}}):
+            self.assertFalse(continuity.exhausted_review([*steps[:-1], dict(steps[-1], **change)], task, checkpoint))
+
     def test_exhaustion_must_be_the_terminal_failure_of_the_same_task_and_candidate(self):
         task = {"task": "T1", "base_commit": "a"*40, "max_attempts": 2}
         proposal = dict(step="implement", task_id="T1", status="passed", attempt=2, details={"candidate": "b"*64})

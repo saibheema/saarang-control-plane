@@ -170,6 +170,34 @@ class ReviewIntegration(WorkflowFixture):
                 self.assertEqual(self.repo.writes, [])
         self.assertEqual([schema for schema, _ in self.calls].count("Candidate"), 1)
 
+    def test_invalid_location_is_corrected_on_the_same_candidate(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        respond = self.response
+        calls = []
+
+        def reply(schema, data):
+            if schema != "Verdict":
+                return respond(schema, data)
+            calls.append(data)
+            if len(calls) == 1:
+                return {"findings": [{"path": "app.py", "line": 1000, "defect": "PRIVATE_SYNTHETIC_REVIEW",
+                                      "check_id": "A1", "issue": "incorrect_result"}]}
+            self.assertEqual(data["correction"]["invalid_indices"], [0])
+            self.assertNotIn("PRIVATE_SYNTHETIC_REVIEW", str(data["correction"]))
+            return {"findings": [{"path": "app.py", "line": 1, "defect": "Incorrect default value.",
+                                  "check_id": "A1", "issue": "incorrect_result"}]}
+
+        self.response = reply
+        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
+            self.build(checksum)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["edits"], calls[1]["edits"])
+        self.assertEqual(calls[1]["line_limits"]["app.py"], 1)
+        self.assertEqual([s["reason"] for s in self.trace()["steps"] if s["step"] == "review"],
+                         ["invalid_review_location", "changes_required"])
+        self.assertEqual(self.repo.writes, [])
+
     def test_second_invalid_verdict_exhausts_retry(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)

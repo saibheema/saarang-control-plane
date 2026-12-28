@@ -1,6 +1,6 @@
 """Read-only review of one candidate against its approved handoff."""
 import ast
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -17,6 +17,9 @@ class Finding(BaseModel):
     path: str
     line: int = Field(ge=1)
     defect: str = Field(min_length=10, max_length=500)
+    check_id: str | None = Field(default=None, max_length=64)
+    issue: Literal["missing_behavior", "incorrect_result", "invalid_input", "regression",
+                   "missing_test", "source_only_test", "privacy", "other"] = "other"
 
 
 class Verdict(BaseModel):
@@ -28,6 +31,22 @@ class State(TypedDict, total=False):
     findings: list
     retry: bool
     model: str
+    correction: dict
+
+
+def feedback(handoff, findings):
+    """Use trusted acceptance text and a bounded issue type, never raw reviewer prose."""
+    checks = {c["id"]: c for c in handoff["checks"]}
+    result = []
+    for finding in findings:
+        check = checks.get(finding.get("check_id"))
+        item = {"path": finding["path"], "line": finding["line"], "issue": finding.get("issue", "other")}
+        if check:
+            item.update(check_id=check["id"], when=check["when"], expect=check["expect"])
+        else:
+            item["checks"] = [c["id"] for c in handoff["checks"] if c["test_file"] == finding["path"]]
+        result.append(item)
+    return result
 
 
 def inspect_tests(source, edits, handoff):
@@ -80,22 +99,51 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
         retry = state.get("retry", False)
         model = tools.Model({"name": settings.get("name", "gpt-reserve" if retry else "gpt-6-luna")})
         with trace.step("review", task_id=task, candidate=digest, model=model.name, skills=versions) as step:
+            limits = {path: len(text.splitlines()) for path, text in edits.items()}
+            context = {"handoff": handoff, "source": source, "edits": edits, "line_limits": limits,
+                       "history": trace.memory.recall(), "receipt": receipt}
+            if retry:
+                context["correction"] = state["correction"]
             try:
                 verdict = model.structured(Verdict, skill + " Use only the supplied text. Do not use tools. "
                                            "Return an empty findings list if the change meets the contract. "
-                                           "Report only actionable defects in edited files.",
-                                           {"handoff": handoff, "source": source, "edits": edits,
-                                            "history": trace.memory.recall(), "receipt": receipt},
-                                           effort="medium" if retry else "low")
+                                           "Report only actionable defects in edited files. Give each finding "
+                                           "an approved check_id and issue category. Cite one-based lines in the "
+                                           "complete edited file within line_limits. On correction retain real "
+                                           "defects and repair the references.",
+                                           context, effort="medium" if retry or receipt.get("browser") else "low")
             except (project.InvalidModelOutput, ValidationError):
                 if retry:
                     raise
                 step.finish("failed", "invalid_review_response")
-                return {"retry": True}
+                return {"retry": True, "correction": {"reason": "Return a complete schema-valid verdict."}}
             findings = [item.model_dump() for item in verdict.findings]
-            if any(item.path not in edits or item.line > len(edits[item.path].splitlines())
-                   for item in verdict.findings):
-                raise ValueError("Reviewer cited a location outside this candidate")
+            invalid = [i for i, item in enumerate(verdict.findings)
+                       if item.path not in limits or item.line > limits[item.path]]
+            if invalid:
+                step.details["invalid_indices"] = invalid
+                step.finish("failed", "invalid_review_location")
+                if retry:
+                    raise ValueError("Reviewer cited a location outside this candidate")
+                return {"retry": True, "correction": {"reason": "Correct invalid locations in the full verdict.",
+                        "invalid_indices": invalid, "previous_findings": [
+                            {"issue": f.issue, "check_id": f.check_id if f.check_id in
+                             {c["id"] for c in handoff["checks"]} else None,
+                             "path": f.path if f.path in limits else None,
+                             "line": f.line if f.path in limits and f.line <= limits[f.path] else None}
+                            for f in verdict.findings]}}
+            assigned = {c["id"] for c in handoff["checks"]}
+            if any((f.check_id is not None and f.check_id not in assigned) or
+                   (receipt.get("browser") and (not f.check_id or f.issue == "other"))
+                   for f in verdict.findings):
+                if retry:
+                    raise ValueError("Reviewer cited an unassigned check")
+                step.finish("failed", "invalid_review_check")
+                return {"retry": True, "correction": {"reason": "Use approved check IDs and a specific issue.",
+                                                       "previous_findings": [{"issue": f.issue}
+                                                                             for f in verdict.findings]}}
+            if retry and state["correction"].get("previous_findings") and not findings:
+                raise ValueError("Corrected review dropped all previously reported defects")
             step.details["findings"] = findings
             if findings:
                 step.finish("blocked", "changes_required")

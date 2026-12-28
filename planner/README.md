@@ -324,9 +324,12 @@ A reviewer rejection invalidates the provisional checkpoint. A new candidate can
 only within the original task budget, and must pass the sandbox and review again.
 
 The `qa_test` profile `"browser":"job_export"` requires independent Chromium downloads.
-Both developer and QA run the protected suite for this profile. After review, the tester
-uses a separate offline workspace to parse the completed, held and missing-planner-ID
-downloads. It records candidate, asset, harness and file digests. The independent scenario
+Both developer and QA run the protected suite for this profile. After the sandbox passes,
+the host runs Chromium in a fresh offline workspace and parses completed, held and
+missing-planner-ID downloads. A failed download or source-only browser assertion consumes
+the current proposal and prevents review. Restoring a checkpoint requires the matching
+browser receipt. QA repeats the downloads after review and records candidate, asset,
+harness and file digests. The independent scenario
 suite can import the observed summaries from the temporary `saarang_browser.downloads`
 fixture. Only a matching QA browser receipt permits integration or a restored wave.
 Diagnostic probes cannot satisfy this gate.
@@ -341,7 +344,11 @@ transaction as the new approval. This path grants no publication or final accept
 
 The reviewer graph first checks for changed existing tests and missing assertions. It then
 reviews the exact tested candidate against the task, source and requirements. Findings must
-identify a changed file and line. A finding blocks the wave. The reviewer cannot edit files.
+identify a changed file and line. The reviewer has one opportunity to correct invalid
+locations on the same candidate. A second invalid response stops the build. For browser
+tasks each finding must identify an approved check and a specific issue. The developer
+receives the location, issue type and approved expected behavior for each finding.
+A finding blocks the wave. The reviewer cannot edit files.
 
 The tester graph starts each wave with Safe-anything, then uses the read-only QA profile
 to rerun all completed tasks' named checks,
