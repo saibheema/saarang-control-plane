@@ -306,7 +306,9 @@ def record(kind, index=None, line=None, subprocess_exit=None, subprocess_kind=No
             item.update(browser_case=browser_case, browser_error=browser_error)
         if exception_type:
             item["exception_type"] = exception_type
-        failures.append(item)
+        # Repeated subtests at one assertion must leave room for other failing methods.
+        if item not in failures:
+            failures.append(item)
 
 class Report(unittest.TextTestResult):
     def startTest(self, test):

@@ -377,6 +377,10 @@ For an incomplete method response the host records the requested, received and m
 It retains the submitted bodies provisionally and asks for the missing methods before running
 the assembled suite. Unexpected keys cannot overwrite retained methods. Missing methods count
 against the same per-issue correction budget as failing methods.
+Repeated identical errors from named subtests occupy one diagnostic entry. Distinct
+failed methods can then receive feedback in the same correction. The browser rejection
+helper returns a list of alerts and an integer download count for each input. The control
+helper returns the parsed document directly.
 When a method fails twice, the next attempt in the same build receives the failed case,
 the previous bodies and the bounded observation. Browser errors carry the zero-based input
 index and failure category. A stalled renderer can restart once before any UI interaction.

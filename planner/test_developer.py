@@ -604,6 +604,30 @@ class DeveloperIntegration(WorkflowFixture):
                 self.assertEqual(receipt["test_timings"][0]["check_id"], "A1")
                 self.assertGreaterEqual(receipt["test_timings"][0]["elapsed_ms"], 0)
 
+    def test_repeated_subtests_leave_room_for_the_next_failed_method(self):
+        task = self.plan()["spec"]["execution"]["waves"][0]["handoffs"][0]
+        grants = policy.resolve(self.db, "repo", "owner/project", agent="developer")
+        source = {"app.py": "", "test_app.py": "", "protected.py": ""}
+        checks = [{"test_file": "test_app.py", "test_case": "test_" + key, "id": key}
+                  for key in ("A05", "A06")]
+        task = {**task, "task_checks_only": True, "read_paths": sorted(source),
+                "checks": checks, "issue_retries": 2}
+        test = """import unittest
+class Case(unittest.TestCase):
+    def test_A05(self):
+        for case in range(9):
+            with self.subTest(case=case):
+                self.assertEqual(len(0), 0)
+    def test_A06(self):
+        self.assertEqual(len(0), 0)
+"""
+        result = developer.run_suite(grants, task, source, {"test_app.py": test}, "protected.py",
+                                     ("dev_read", "dev_write", "dev_test"), incremental=True)
+        self.assertFalse(result["passed"])
+        failures = result["diagnostic"]["failures"]
+        self.assertEqual([(f["index"], f["line"], f["exception_type"]) for f in failures],
+                         [(0, 6, "TypeError"), (1, 8, "TypeError")])
+
     def test_timing_observations_are_bounded_and_resolved_from_the_handoff(self):
         output = b"PRIVATE\nSAARANG_TIMING 0 101\nSAARANG_TIMING 0 999\nSAARANG_TIMING 1 61000\n"
         output += b"SAARANG_TIMING 9999 1\nSAARANG_TIMING 1 233\n"

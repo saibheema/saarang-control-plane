@@ -290,7 +290,10 @@ Exercise valid evidence.base references in the repository-map and privacy inputs
 A05 and A06 call _export_rejections(snapshots) once each, with a list of full independent
 snapshots. Use valid defaults from browser_fixture, including mode, runner, desktop, generation,
 sample, repository, pending_creations, linear_retries, jobs, events and a visible task.
-Use named subtests for each case. Check one alert and zero downloads.
+The helper returns one dictionary per snapshot in input order. Its alerts field is a list of
+strings and its downloads field is an integer count. Use named subtests for each case.
+Assert len(result["alerts"]) == 1 and result["downloads"] == 0 directly. Never take the
+length of the download count. Check this interface in both methods, including on correction.
 A05 includes an omitted job.id, not just null. Keep job.task nonempty and job.state="held".
 For A05 and A06 start every event, including foreign jobs and older revisions, with complete
 display fields: kind, stage, status, created and detail. Mutate only the field under test.
@@ -300,6 +303,8 @@ A06 use kind="verification check", detail={revision,attempt,build,passed,phase,c
 Make missing_build omit the key. For later_build, include the real building event with a higher id.
 For a foreign build, mutate the building event only. Use independent deep copies for each input.
 Use _export_control(snapshot) for unrelated-event and valid controls, including a valid earlier build.
+It returns the parsed export document directly. Read its job_id, events and verification_history
+fields as appropriate. It has no raw field and needs no second JSON parse.
 For A03, A04, A07, A09 and unit call _export_serialize(snapshot, job).
 Always include the selected job in snapshot["jobs"]. The helper passes its ID to the serializer.
 For A03 use Store(Path(directory)/"jobs.sqlite") in tempfile.TemporaryDirectory(), then
