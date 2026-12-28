@@ -317,6 +317,15 @@ class Planner:
             "memory": state["memory"], "prior_episodes": state["episodes"],
             "research": state.get("research"), "layer": state.get("layer")
         }
+        if "export_contract" in self.route["skills"]:
+            context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
+                                         "boundary": "Verify a newly filed Store job at attempt zero, "
+                                                     "including its queued outcome, identity and absence "
+                                                     "of invented evidence."}
+            skills.append("Use the host's standalone serializeJobExport(snapshot, jobId) interface. "
+                          "Include the distinct developer_unit name and boundary in the task steps. "
+                          "Keep all nine assigned tests and the protected suite. The existing Job "
+                          "card must remain reachable when its job ID is missing for the A05 alert.")
         if state.get("draft_error"):
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
         draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)

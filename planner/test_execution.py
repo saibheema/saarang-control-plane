@@ -190,6 +190,12 @@ class Independent(unittest.TestCase):
         original = self.response
 
         def inspect(schema, data):
+            if schema == "NativeDraft":
+                draft = original(schema, data)
+                unit = data["developer_unit"]
+                self.assertIn("attempt zero", unit["boundary"])
+                draft["tasks"][0]["steps"].append("Add " + unit["name"] + " for the new job.")
+                return draft
             if schema in ("Review", "Triage"):
                 contract = data["registered_contract"]
                 self.assertEqual(contract["contract"], "Keep both named downloads.")
@@ -205,7 +211,8 @@ class Independent(unittest.TestCase):
             return original(schema, data)
 
         self.response = inspect
-        self.assertTrue(self.plan()["hash"])
+        plan = self.plan()
+        self.assertIn("test_export_filed_attempt_zero_unit", " ".join(plan["spec"]["tasks"][0]["steps"]))
         self.assertEqual(graph["edges"][0]["source"], "app")
 
     def test_browser_failure_is_corrected_within_the_same_budget(self):
