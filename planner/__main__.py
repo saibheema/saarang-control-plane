@@ -136,7 +136,7 @@ def run(db, args):
         policy.require(grants, "images", "script")
         return {**policy.route(request, grants), "images": grants["images"]}
     evidence = spec.Sources.model_validate_json(args.evidence.read_text()) if args.evidence else None
-    planner = Planner(db, job, args.scope, request, None, evidence)
+    planner = Planner(db, job, args.scope, request, None, evidence, recall_plan=getattr(args, "recall_plan", None))
     if not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
                       (planner.id,)).fetchone()["locked"]:
         raise ValueError("This planner is already running")
@@ -303,6 +303,8 @@ def main():
         command.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
         if name == "plan":
             command.add_argument("--answer")
+            command.add_argument("--recall-plan", nargs=3, metavar=("SCHEMA", "RUN", "HASH"),
+                                 help="Read prior approved decisions for this exact intake")
         else:
             command.set_defaults(answer=None)
         if name == "approve":

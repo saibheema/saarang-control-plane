@@ -6,6 +6,7 @@ import unittest
 from uuid import uuid4
 from unittest.mock import patch
 
+from psycopg.types.json import Jsonb
 
 from . import policy, router, versions
 from .memory import Memory
@@ -37,10 +38,10 @@ class SharedMemory(unittest.TestCase):
             with trace.step("handoff", task_id=task) as step:
                 step.finish("scheduled", "awaiting_approval")
 
-    def new_run(self, revision, request="story:one"):
+    def new_run(self, revision, request="story:one", policy_hash="test"):
         name = uuid4().hex
         self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route)
-                           VALUES (%s,%s,%s,%s,%s,'{}')""", (name, self.scope, request, revision, "test"))
+                           VALUES (%s,%s,%s,%s,%s,'{}')""", (name, self.scope, request, revision, policy_hash))
         return name
 
     def test_task_sharing_and_retry(self):
@@ -89,6 +90,28 @@ class SharedMemory(unittest.TestCase):
         current.record("start", "preflight", "passed")
         self.assertEqual([r["revision"] for r in current.recall()], [1, 1])
         self.assertEqual(Memory(self.db, self.new_run(2, "story:two"), "planner").recall(), [])
+
+    def test_approved_plan_requires_matching_intake_and_live_approval(self):
+        job = {"id": "story:one", "repository": "test/repo", "revision": 1, "title": "Original"}
+        plan = {"policy_hash": "test", "request": job, "decisions": [{"choice": "Keep the first value."}],
+                "tasks": [{"id": "T1", "steps": ["Keep the first value."], "checks": ["A1"]}]}
+        self.db.execute("UPDATE planner_runs SET spec=%s,spec_hash=%s,approved_by='owner' WHERE id=%s",
+                        (Jsonb(plan), policy.digest(plan), self.run_id))
+        with Trace(self.db, self.run_id).step("approve"):
+            pass
+        memory = Memory(self.db, self.new_run(1, policy_hash="updated"), "planner")
+        self.assertEqual(memory.approved_plan(job)["decisions"], plan["decisions"])
+        with self.assertRaises(PermissionError):
+            memory.approved_plan({**job, "title": "Changed"})
+        self.assertIsNone(Memory(self.db, self.new_run(2), "planner").approved_plan(job))
+        self.assertIsNone(Memory(self.db, self.new_run(1, "story:other"), "planner").approved_plan(job))
+        self.db.execute("UPDATE planner_runs SET paused=true WHERE id=%s", (self.run_id,))
+        self.assertIsNone(memory.approved_plan(job))
+        self.db.execute("UPDATE planner_runs SET paused=false, spec='{}' WHERE id=%s", (self.run_id,))
+        with self.assertRaises(PermissionError):
+            memory.approved_plan(job)
+        self.db.execute("UPDATE planner_runs SET approved_by=NULL WHERE id=%s", (self.run_id,))
+        self.assertIsNone(memory.approved_plan(job))
 
     def test_developer_trace_shared_with_reviewer(self):
         trace = Trace(self.db, self.run_id)

@@ -20,6 +20,7 @@ class State(TypedDict, total=False):
     sources: dict
     memory: list
     episodes: list
+    approved_plan: dict | None
     research: dict
     draft: dict
     layer: dict
@@ -36,12 +37,13 @@ class State(TypedDict, total=False):
 
 
 class Planner:
-    def __init__(self, db, job, scope, request, model, evidence=None):
+    def __init__(self, db, job, scope, request, model, evidence=None, recall_plan=None):
         self.db = db
         self.job = job
         self.scope = scope
         self.request = request
         self.evidence = evidence
+        self.recall_plan = recall_plan
         self.policy = policy.resolve(db, scope, job["repository"])
         self.model = model or tools.Model(policy.require(self.policy, "model", "tool"))
         self.hash = policy.digest(self.policy)
@@ -135,7 +137,14 @@ class Planner:
         return None
 
     def recall(self, state):
-        return {"episodes": self.trace.memory.recall()}
+        return {"episodes": self.trace.memory.recall(),
+                "approved_plan": self.trace.memory.approved_plan(self.job, self.recall_plan)}
+
+    def recall_context(self, state):
+        data = {"prior_episodes": state["episodes"]}
+        if state.get("approved_plan"):
+            data["prior_approved_plan"] = state["approved_plan"]
+        return data
 
     def planning_sources(self, state):
         sources = state["sources"]
@@ -177,7 +186,7 @@ class Planner:
         skill = self.grant(name, "skill")
         if handoff:
             skill += "\n" + self.instructions("review")
-        data = {"inputs": state["inputs"], "kind": self.request.kind, "prior_episodes": state["episodes"]}
+        data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
         contract = self.export_context()
         if contract:
             data["registered_contract"] = contract
@@ -244,7 +253,7 @@ class Planner:
         context = {
             "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
             **self.planning_sources(state),
-            "memory": state["memory"], "prior_episodes": state["episodes"], "feedback": state.get("feedback", []),
+            "memory": state["memory"], **self.recall_context(state), "feedback": state.get("feedback", []),
             "extension_results": state.get("extension_results", {})
         }
         contract = self.export_context()
@@ -314,7 +323,7 @@ class Planner:
             "triage": state["triage"],
             "extension_results": state.get("extension_results", {}),
             "review_feedback": state.get("feedback", []),
-            "memory": state["memory"], "prior_episodes": state["episodes"],
+            "memory": state["memory"], **self.recall_context(state),
             "research": state.get("research"), "layer": state.get("layer")
         }
         if "export_contract" in self.route["skills"]:
@@ -454,6 +463,8 @@ class Planner:
             "research": state.get("research"), "layer": state.get("layer"),
             "task_order": state["task_order"], **state["draft"]
         }
+        if state.get("approved_plan"):
+            result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
         self.check()
         checksum = policy.digest(result)
         updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
@@ -481,6 +492,9 @@ class Planner:
                     step.finish("skipped", "inactive_skill")
                 elif name == "recall":
                     step.details["episode_ids"] = [row["id"] for row in result["episodes"]]
+                    if result["approved_plan"]:
+                        step.details["approved_run_id"] = result["approved_plan"]["run_id"]
+                        step.details["approved_spec_hash"] = result["approved_plan"]["spec_hash"]
                 elif name == "prepare":
                     step.details["snapshot"] = "reuse" if "graph" in state else "fresh"
                 elif name == "research":

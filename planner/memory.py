@@ -1,4 +1,8 @@
 """Host-side episodes. The runner supplies the trusted agent identity and task."""
+import re
+
+from psycopg import sql
+
 from . import policy
 
 
@@ -71,6 +75,41 @@ class Memory:
             ORDER BY {order} LIMIT %s
             """, (self.run["scope"], self.run["request_id"], self.run["revision"],
                   after_id or 0, self.task_id, self.run_id, self.run_id, self.task_id, limit)).fetchall()
+
+    def approved_plan(self, job, reference=None):
+        """Read planning decisions for this exact intake. Never transfer an approval."""
+        self.require("memory_read")
+        if self.agent != "planner" or self.task_id:
+            raise PermissionError("Only the planner may recall approved decisions")
+        schema, run_id, checksum = reference or (None, None, None)
+        if reference and not (re.fullmatch(r"[a-z][a-z0-9_]{0,62}", schema)
+                              and all(re.fullmatch(r"[a-f0-9]{64}", v) for v in (run_id, checksum))):
+            raise ValueError("Invalid approved plan reference")
+        prefix = sql.SQL("{}.").format(sql.Identifier(schema)) if schema else sql.SQL("")
+        rows = self.db.execute(sql.SQL("""
+            SELECT r.id,r.spec,r.spec_hash,r.policy_hash
+            FROM {prefix}planner_runs r JOIN {prefix}scopes s ON s.id=r.scope
+            WHERE r.scope=%s AND r.request_id=%s AND r.revision=%s AND s.repository=%s
+              AND r.mode='plan' AND r.id<>%s AND r.approved_by IS NOT NULL AND NOT r.paused
+              AND (%s::text IS NULL OR r.id=%s AND r.spec_hash=%s)
+              AND EXISTS (SELECT 1 FROM {prefix}planner_steps a
+                          WHERE a.run_id=r.id AND a.step='approve' AND a.status='passed')
+            ORDER BY r.id LIMIT 2
+        """).format(prefix=prefix), (self.run["scope"], self.run["request_id"], self.run["revision"],
+                                     self.run["repository"], self.run_id, run_id, run_id, checksum)).fetchall()
+        if len(rows) != 1:
+            if reference:
+                raise PermissionError("Missing or revoked approved plan for this intake")
+            return None
+        row = rows[0]
+        plan = row["spec"]
+        if not plan or policy.digest(plan) != row["spec_hash"] or plan["policy_hash"] != row["policy_hash"]:
+            raise PermissionError("Changed approved plan")
+        if plan["request"] != job:
+            raise PermissionError("Approved plan belongs to different intake content")
+        return {"run_id": row["id"], "spec_hash": row["spec_hash"],
+                "decisions": plan["decisions"],
+                "tasks": [{k: task[k] for k in ("id", "steps", "checks")} for task in plan["tasks"]]}
 
     def task_feed(self, handoff):
         """Resolve the approved task by ID and return only bounded, same-task episode references."""

@@ -309,6 +309,33 @@ class Routing(unittest.TestCase):
 
 
 class PlanMode(WorkflowFixture):
+    def test_recall_approved_decisions_across_plans_without_transferring_approval(self):
+        previous = self.plan()
+        previous_run = self.trace()["run_id"]
+        self.approve(previous["hash"])
+        schema = self.db.execute("SELECT current_schema() AS name").fetchone()["name"]
+        self.cli("register-tool", "memory_read", "--settings", json.dumps({"limit": 1}))
+        response = self.response
+        seen = []
+
+        def inspect(schema, data):
+            prior = data["prior_approved_plan"]
+            self.assertEqual(prior["run_id"], previous_run)
+            self.assertEqual(prior["decisions"], previous["spec"]["decisions"])
+            self.assertEqual(prior["tasks"][0]["steps"], previous["spec"]["tasks"][0]["steps"])
+            self.assertNotIn("inputs", prior)
+            seen.append(schema)
+            return response(schema, data)
+
+        self.response = inspect
+        result = self.plan("--recall-plan", schema, previous_run, previous["hash"])
+        self.assertEqual(seen, ["Review", "Triage", "NativeDraft", "Review"])
+        self.assertEqual(result["spec"]["recalled_plan"], {"run_id": previous_run, "spec_hash": previous["hash"]})
+        self.assertNotEqual(result["hash"], previous["hash"])
+        self.assertFalse(self.trace()["metrics"]["approved"])
+        with self.assertRaises(PermissionError):
+            self.build(result["hash"])
+
     def test_market_analysis_uses_only_reviewed_evidence(self):
         request = json.loads(self.request.read_text())
         self.request.write_text(json.dumps({**request, "customer_facing": True, "public_topic": "Cart defaults"}))

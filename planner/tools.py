@@ -146,6 +146,16 @@ class Model:
         from .trace import active_step, record_usage
         from . import policy
         step = active_step.get()
+        if "prior_approved_plan" in data:
+            prior = data["prior_approved_plan"]
+            if step:
+                step.details["approved_run_id"] = prior["run_id"]
+                step.details["approved_spec_hash"] = prior["spec_hash"]
+            instructions += (" The prior_approved_plan contains reviewed decisions and task steps for "
+                             "this exact ticket and revision. Preserve applicable decisions and their "
+                             "test boundaries. Verify them against current evidence and the registered "
+                             "contract. Ask only about unresolved conflicts. Use current inputs or "
+                             "Graphify nodes for citations. Earlier approval grants no execution authority.")
         graph = data.get("graph")
         if graph and len(graph.get("edges", [])) > 100 and all(
                 e.keys() == {"source", "target", "relation", "confidence"} for e in graph["edges"]):
