@@ -196,8 +196,21 @@ class Independent(unittest.TestCase):
 
     def test_composed_driver_runs_real_downloads_and_rejections(self):
         """Use fixed bytes as a control and exercise both developer calls through the CLI."""
+        self.exercise_composer(False)
+
+    def test_method_feedback_survives_attempt_boundary(self):
+        self.exercise_composer(True)
+
+    def exercise_composer(self, retry):
         original = self.response
+        test_calls = 0
+        failed_body = """job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="story:fixture",
+           executor="repository", story=True, approval="synthetic")
+snapshot = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
+                sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
+self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
         def response(schema, data):
+            nonlocal test_calls
             if schema == "NativeDraft":
                 draft = original(schema, data)
                 draft["acceptance"][-1]["test_case"] = "test_export_privacy_allowlist_unit"
@@ -220,16 +233,27 @@ class Independent(unittest.TestCase):
                              "  return " + fixture_documents()[41] + ";", "}"]
                 if "observation" not in data:
                     functions.append(")")
-                else:
+                elif test_calls == 0:
                     self.assertEqual(data["observation"]["stage"], "javascript_syntax")
+                else:
+                    self.assertEqual(data["observation"]["failures"][0]["browser_case"], 1)
                 return {"functions": functions, "timeline": data["sections"]["timeline"].replace(
                             "planner[0].run_id.slice", "(planner[0].run_id || '').slice").splitlines(),
                         "action": action}
             if schema == "ExportTests":
+                test_calls += 1
                 self.assertEqual(len(data["downloads"]), 3)
                 self.assertIn("def _export_serialize", data["helpers"])
                 self.assertEqual(data["unit_name"], "test_export_filed_attempt_zero_unit")
                 if "repair_keys" in data:
+                    if retry:
+                        self.assertEqual(data["repair_keys"], ["A05"])
+                        failure = data["observation"]["failures"][0]
+                        self.assertEqual((failure["browser_case"], failure["browser_error"]), (1, "other"))
+                        self.assertEqual(data["previous_tests"]["A05"], failed_body)
+                        if test_calls == 2:
+                            return {"bodies": {"A05": failed_body}}
+                        return {"bodies": {"A05": failed_body.replace("[snapshot, {}]", "[snapshot, snapshot]")}}
                     self.assertEqual(data["repair_keys"], ["A01"])
                     self.assertEqual(data["observation"]["failures"][0]["assertion_kind"], "equal")
                     return {"bodies": {"A01": "self.assertEqual(_export_downloads()[0]['job_id'], 41)"}}
@@ -247,6 +271,9 @@ snapshot["events"] = [dict(id=1, job=41, revision=2, kind="filed", stage="intake
                            status="accepted", created=1700000001, attempt=0, run_id="a"*64)]
 self.assertEqual(_export_control(snapshot)["job_id"], 41)
 """
+                if retry:
+                    bodies["A01"] = "self.assertEqual(_export_downloads()[0]['job_id'], 41)"
+                    bodies["A05"] = failed_body
                 return {"bodies": bodies}
             return original(schema, data)
         self.response = response
@@ -256,6 +283,13 @@ self.assertEqual(_export_control(snapshot)["job_id"], 41)
         self.approve(plan["hash"])
         result = self.local_build(plan)
         self.assertEqual(result["status"], "verified")
+        if retry:
+            steps = self.trace()["steps"]
+            self.assertEqual([s["status"] for s in steps if s["step"] == "implement"], ["failed", "passed"])
+            self.assertEqual([s["status"] for s in steps if s["step"] == "check_methods"],
+                             ["failed", "failed", "passed"])
+            self.assertEqual(test_calls, 3)
+            return
         self.assertEqual([s["step"] for s in self.trace()["steps"] if s["step"] in
                           ("implement", "compose_ui", "check_ui", "compose_tests", "check_methods",
                            "sandbox", "browser_gate", "review", "test_browser")],

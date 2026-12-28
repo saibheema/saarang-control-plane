@@ -337,6 +337,9 @@ and runs them in order, stopping on the first failure. Each stage permits one fo
 within the same proposal. The complete protected sandbox, browser gate, review and independent
 QA still apply. The planner, router and developer record the same handoff digest. The trace
 records input and instruction digests, assigned checks and graph counts for each developer call.
+When a method fails twice, the next attempt in the same build receives the failed case,
+the previous bodies and the bounded observation. Browser errors carry the zero-based input
+index and failure category. A stalled renderer can restart once before any UI interaction.
 The developer receives the preceding UI and test sections in memory within the same task.
 Failed code stays out of persisted diagnostics. Python syntax failures include the line,
 column and a bounded category. Model usage counts the two responses individually. The runner records elapsed milliseconds per

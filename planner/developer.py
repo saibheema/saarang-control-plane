@@ -35,6 +35,8 @@ class Failure(BaseModel):
                            "download", "side_effects", "parse", "privacy", "identity", "timeline",
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
                            "page_errors"] | None = None
+    browser_case: int | None = Field(default=None, ge=0, le=999)
+    browser_error: Literal["timeout", "assertion", "renderer_startup", "navigation_startup", "other"] | None = None
 
 
 class Diagnostic(BaseModel):
@@ -289,13 +291,15 @@ failures = []
 indices = {tuple(check): index for index, check in enumerate(data["checks"])}
 
 def record(kind, index=None, line=None, subprocess_exit=None, subprocess_kind=None, browser_stage=None,
-           exception_type=None):
+           exception_type=None, browser_case=None, browser_error=None):
     if len(failures) < 4:
         item = {"kind": kind, "index": index, "line": line, "subprocess_exit": subprocess_exit}
         if subprocess_kind:
             item["subprocess_kind"] = subprocess_kind
         if browser_stage:
             item["browser_stage"] = browser_stage
+        if browser_case is not None:
+            item.update(browser_case=browser_case, browser_error=browser_error)
         if exception_type:
             item["exception_type"] = exception_type
         failures.append(item)
@@ -328,24 +332,30 @@ class Report(unittest.TextTestResult):
                 line = frame.tb_lineno
             frame = frame.tb_next
         code = err[1].returncode if kind == "subprocess" else None
-        subtype = stage = None
+        subtype = stage = browser_case = browser_error = None
         if kind == "subprocess":
             message = str(err[1].stderr or "")[:4096]
             subtype = next((label for marker, label in (
                 ("SyntaxError", "syntax"), ("AssertionError", "assertion"),
                 ("MODULE_NOT_FOUND", "missing_module"), ("TypeError", "node_exception"),
                 ("ReferenceError", "node_exception")) if marker in message), "unknown")
-            if message in ("browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
+            fields = message.split(":")
+            if fields[0] in ("browser_launch", "page_load", "job_navigation", "missing_planner_navigation",
                            "download", "side_effects", "parse", "privacy", "identity", "timeline",
                            "planner_identity", "held_isolation", "completed_evidence", "patch_control",
                            "page_errors"):
-                stage = message
+                if len(fields) == 1:
+                    stage = fields[0]
+                elif (len(fields) == 3 and fields[1].isascii() and fields[1].isdigit()
+                      and len(fields[1]) <= 3 and fields[2] in ("timeout", "assertion", "renderer_startup",
+                                                                "navigation_startup", "other")):
+                    stage, browser_case, browser_error = fields[0], int(fields[1]), fields[2]
         error_type = None
         if kind == "exception":
             error_type = {KeyError: "KeyError", IndexError: "IndexError", TypeError: "TypeError",
                           ValueError: "ValueError", AttributeError: "AttributeError", NameError: "NameError",
                           RuntimeError: "RuntimeError", OverflowError: "OverflowError"}.get(err[0], "other")
-        record(kind, index, line, code, subtype, stage, error_type)
+        record(kind, index, line, code, subtype, stage, error_type, browser_case, browser_error)
 
     def addFailure(self, test, err):
         self.problem(test, err)

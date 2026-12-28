@@ -125,6 +125,8 @@ def export_candidate(model, skill, context, effort, trace, task, attempt, grants
     prior = context.get("prior_sections") or {}
     if prior:
         common["previous_ui"] = prior["ui"]
+        if "observation" in prior:
+            common["observation"] = prior["observation"]
 
     def generate(stage, schema, instructions, data, correction):
         check()
@@ -187,6 +189,7 @@ If correcting, use the previous sections and the observed failure. Keep working 
             step.details["failure"] = failure
             step.finish("failed", "ui_preflight")
             ui_data.update(previous_ui=product.model_dump(), observation=failure)
+            context["prior_sections"] = {"ui": product.model_dump(), "observation": failure}
     else:
         raise EditError("ui_preflight", handoff["write_paths"].index(ui))
 
@@ -223,7 +226,9 @@ On correction return only the keys requested in repair_keys. Keep all checks and
 When the implementation is wrong, identify the discrepancy in the test and keep the failing
 assertion. Never change expected behavior to match an implementation error.
 """
-    bodies = {}
+    bodies = dict(prior.get("tests", {}))
+    if prior.get("repair_keys"):
+        test_data["repair_keys"] = prior["repair_keys"]
     for correction in range(2):
         output = generate("compose_tests", ExportTests, prompt, test_data, correction)
         keys = [c["id"] for c in handoff["checks"]] + ["unit"]
@@ -258,6 +263,8 @@ assertion. Never change expected behavior to match an implementation error.
             step.finish("failed", "method_preflight")
             test_data.update(previous_tests=bodies, observation=failure,
                              repair_keys=[keys[index]] if index is not None else keys)
+            context["prior_sections"] = {"ui": product.model_dump(), "tests": bodies,
+                                         "observation": failure, "repair_keys": test_data["repair_keys"]}
     raise EditError("method_preflight", handoff["write_paths"].index(test), check_index=index)
 
 
@@ -764,6 +771,9 @@ class Build:
                     except (project.InvalidModelOutput, ValidationError) as error:
                         return reject("invalid_model_response", model_rejections(error))
                     except EditError as error:
+                        if error.rejection.code in ("ui_preflight", "method_preflight"):
+                            prior_sections = context["prior_sections"]
+                            step.details["preflight_failure"] = prior_sections["observation"]
                         return reject("invalid_edit", [error.rejection])
                     except (project.PlanningError, OSError, subprocess.TimeoutExpired) as error:
                         code = "provider_failure"

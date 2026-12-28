@@ -384,6 +384,7 @@ def export_support():
     """Standalone local test drivers for the assigned Python file. No product logic."""
     browser, _ = EXPORT_BROWSER.rsplit("(async()=>{", 1)
     runner = "const collectBytes=true;\n" + browser + """
+let caseIndex=0;
 (async()=>{
   const inputs=JSON.parse(fs.readFileSync(0,"utf8"));
   const session={browser:await launch()};
@@ -396,13 +397,21 @@ def export_support():
       results.push(await check(session,inputs.jobs[0],false,inputs,false,true));
     } else {
       for(const input of inputs) {
+        caseIndex=results.length;
         const outcome=await check(session,input.jobs[0],false,input,true);
         results.push(outcome);
       }
     }
   } finally {await session.browser.close();}
   process.stdout.write(JSON.stringify(results));
-})().catch(()=>{process.stderr.write(stage);process.exitCode=1});
+})().catch(error=>{
+  const kind=error.name==="TimeoutError" ? "timeout" :
+    error.name==="AssertionError" ? "assertion" :
+    error.message==="renderer_startup" ? "renderer_startup" :
+    error.message==="navigation_startup" ? "navigation_startup" : "other";
+  process.stderr.write(stage+":"+caseIndex+":"+kind);
+  process.exitCode=1;
+});
 """
     return '''
 import functools
