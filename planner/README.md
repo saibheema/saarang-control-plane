@@ -220,7 +220,7 @@ python -m planner trace repo 42 --db journal.sqlite
 
 The host verifies the current intake, approval, policy, pinned Git head and image. The
 LangGraph loop runs each wave's developers concurrently. Each gets its own model call, scoped
-source, memory and isolated Docker test. The model can return only replacement text for
+source, memory and isolated Docker test. The model can return only anchored edits for
 approved files. Failed checks can trigger a bounded retry. Repeated candidates stop the task.
 The integration gate applies the disjoint changes together and reruns the protected suite,
 developer unit tests and every named acceptance check through this wave. Only passing waves are recorded in
@@ -294,7 +294,7 @@ regression checks. Review the actual assertions and the candidate before using i
 ### Role graphs and exit conditions
 
 The developer graph routes the model, proposes scoped replacements and runs unit and
-acceptance tests. Invalid model output, an invalid unit manifest or a failed check returns to routing within
+acceptance tests. Invalid model output, missing tests or a failed check returns to routing within
 the approved attempt limit. Repeated candidates, denied access and exhaustion stop work.
 Every attempt is counted in PostgreSQL across restarts.
 
@@ -307,15 +307,16 @@ replacement text stay out of the retry. Missing or malformed reports are recorde
 The original attempt limit still applies.
 
 Each developer request includes the exact writable paths and assigned acceptance methods.
-Return a single JSON object with the supplied `source_digest`, `edits` (per-path arrays of
-unique, non-overlapping `before` and `after` fragments), and `unit_tests`
-(one to thirty distinct new unittest methods in the edited assigned test files). Existing
-methods, acceptance methods and missing definitions cannot satisfy the additional unit
-requirement. Each proposal counts as one attempt. A rejected proposal records up to four
-safe codes with the affected field and optional manifest index or JSON position. The next
-attempt gets those codes and any preceding sandbox failure. Transport failures stop the run
-separately. An assertion may include a zero-based ordinal within the named test, when the
-host can match one assertion to that line. Ambiguous locations have no ordinal.
+The response has one field, `edits`, mapping paths to arrays of unique, non-overlapping
+`before` and `after` fragments. The host computes the snapshot and patch digests. It
+discovers one to thirty distinct new unit methods in the edited test files, ordered by
+path and source line, excluding existing methods and assigned acceptance cases.
+The sandbox checks the named methods actually run once. Each proposal counts as one
+attempt. A rejection records up to four codes with a field, anchor, check or JSON position.
+The next attempt receives these codes and any preceding sandbox failure. Transport
+failures stop the run. For an unambiguous failing assertion the host derives its ordinal,
+kind and digest from the candidate. A failed browser check can trigger an offline
+diagnostic probe. Its stage helps the developer retry within the same budget.
 Structured output is validated locally against the response schema and the approved handoff.
 The host applies anchors against the original snapshot. Omitted text is preserved. Before
 sandbox execution the host rejects missing JavaScript entry points and changed existing tests.
@@ -323,8 +324,12 @@ A reviewer rejection invalidates the provisional checkpoint. A new candidate can
 only within the original task budget, and must pass the sandbox and review again.
 
 The `qa_test` profile `"browser":"job_export"` requires independent Chromium downloads.
-The versioned tester uses a separate offline workspace, validates parsed bytes and records
-candidate and artifact digests. Missing browser support or evidence blocks integration.
+Both developer and QA run the protected suite for this profile. After review, the tester
+uses a separate offline workspace to parse the completed, held and missing-planner-ID
+downloads. It records candidate, asset, harness and file digests. The independent scenario
+suite can import the observed summaries from the temporary `saarang_browser.downloads`
+fixture. Only a matching QA browser receipt permits integration or a restored wave.
+Diagnostic probes cannot satisfy this gate.
 
 For an explicitly authorized local infrastructure retry, use the ordinary exact-hash
 `approve` command with `--continuation SCHEMA RUN_ID OLD_HASH --repair-proof FILE`.

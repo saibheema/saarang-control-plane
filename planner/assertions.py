@@ -22,7 +22,11 @@ def has_assertion(method):
                 if call.args and not all(isinstance(arg, ast.Constant) for arg in call.args):
                     if len(call.args) < 2 or ast.dump(call.args[0]) != ast.dump(call.args[1]):
                         return True
-        if isinstance(node, ast.With):
+        if isinstance(node, ast.Try):
+            # Follow the ordinary path through the try suite. A handler alone
+            # may never run, and cleanup is not evidence of the tested result.
+            stack.extend(reversed(node.body))
+        elif isinstance(node, ast.With):
             if any(isinstance(item.context_expr, ast.Call)
                    and isinstance(item.context_expr.func, ast.Attribute)
                    and item.context_expr.func.attr in ("assertRaises", "assertRaisesRegex", "assertWarns")

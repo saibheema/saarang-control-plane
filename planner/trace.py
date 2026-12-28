@@ -53,6 +53,7 @@ EXITS = {
     "test_scenarios": "Execute every independent task scenario in a fresh container",
     "test_design": "Return independent, executable scenarios for the approved behavior",
     "test_wave": "Pass the protected suite, all assigned checks and independent scenarios",
+    "browser_probe": "Report a bounded failure location for the rejected candidate",
     "test_browser": "Parse independently downloaded files and verify isolated job history and controls",
     "security_scan": "Scan the entire approved snapshot offline and block incomplete or over-threshold reports",
     "publish": "Verify the approved tree, publish one reviewable PR or reconcile the original intent",
@@ -174,7 +175,7 @@ def history(db, scope, job, *, run_id=None, task_id=None):
     for step in steps:
         name = step["step"]
         actor = "planner"
-        if name in ("build", "route_model", "implement", "sandbox", "restore", "integrate", "merge_preview"):
+        if name in ("build", "route_model", "implement", "sandbox", "browser_probe", "restore", "integrate", "merge_preview"):
             actor = "developer"
         elif name in ("review", "review_static"):
             actor = "reviewer"

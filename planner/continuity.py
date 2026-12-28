@@ -13,10 +13,11 @@ from . import policy
 ROLES = ("planner", "developer", "reviewer", "tester", "delivery")
 REPAIR_FILES = {
     "planner/build.py", "planner/developer.py", "planner/tester.py", "planner/tools.py",
-    "planner/trace.py", "planner/workflow_fixture.py", "planner/skills/dev_implementation.yaml",
+    "planner/trace.py", "planner/workflow_fixture.py", "planner/assertions.py",
+    "planner/skills/dev_implementation.yaml", "planner/skills/dev_unit_tests.yaml",
     "planner/__main__.py", "planner/schema.sql", "planner/continuity.py", "planner/README.md",
     "TESTING.md", "planner/test_developer.py", "planner/test_reviewer.py", "planner/test_e2e.py",
-    "planner/test_tester.py", "planner/test_continuity.py",
+    "planner/test_tester.py", "planner/test_continuity.py", "planner/test_execution.py",
 }
 
 
@@ -80,7 +81,7 @@ def comparable(grants, changed):
             if name == "qa_test" and role == "tester":
                 grant["settings"].pop("browser", None)
             if (grant["kind"] == "script" and f"planner/{name}.py" in changed) or (
-                    name == "dev_implementation" and "planner/skills/dev_implementation.yaml" in changed):
+                    name in {"dev_implementation", "dev_unit_tests"} and f"planner/skills/{name}.yaml" in changed):
                 for key in ("digest", "artifact_path", "version"):
                     grant.pop(key)
     return result
@@ -102,11 +103,36 @@ def proof_for(old, new, proof):
     return changed
 
 
+def exhausted_checks(steps, handoff):
+    """Recognize a terminal test failure, never an earlier failure followed by a different stop."""
+    cap = handoff["max_attempts"]
+    proposals = [s for s in steps if s["step"] == "implement"]
+    if (len(proposals) != cap or any(s["step"] in ("review", "review_static", "integrate")
+                                     or s["status"] == "blocked" for s in steps)):
+        return False
+    if any(s["task_id"] != handoff["task"] or s["attempt"] != i
+           for i, s in enumerate(proposals, 1)):
+        return False
+    final = proposals[-1]
+    tail = [s for s in steps[steps.index(final)+1:] if s["step"] != "browser_probe"]
+    if len(tail) != 2:
+        return False
+    failed, stop = tail
+    return (final["status"] == "passed" and failed["step"] == "sandbox" and failed["status"] == "failed"
+            and failed["reason"] == "test_failed" and failed["task_id"] == handoff["task"]
+            and failed["details"].get("base") == handoff["base_commit"]
+            and failed["details"].get("candidate") == final["details"].get("candidate")
+            and bool(final["details"].get("candidate"))
+            and stop["step"] == "route_model" and stop["status"] == "failed"
+            and stop["task_id"] == handoff["task"] and stop["reason"] == "ValueError"
+            and stop["details"].get("attempt_number") == cap + 1)
+
+
 def verify_history(db, row, owner, approved):
     require(row and row["mode"] == "plan" and row["approved_by"] == (owner if approved else None)
             and not row["paused"] and row["spec"] and row["spec_hash"] == policy.digest(row["spec"])
             and row["policy_hash"] == row["spec"]["policy_hash"], "Invalid or revoked authorization")
-    steps = db.execute("""SELECT step,status,details,reason FROM planner_steps WHERE run_id=%s ORDER BY id""",
+    steps = db.execute("""SELECT step,status,details,reason,task_id,attempt FROM planner_steps WHERE run_id=%s ORDER BY id""",
                        (row["id"],)).fetchall()
     reviews = [s for s in steps if s["step"] == "model" and s["details"].get("capability") == "handoff_review"]
     require(reviews and reviews[-1]["status"] == "passed" and reviews[-1]["details"].get("decision") == "pass"
@@ -118,9 +144,11 @@ def verify_history(db, row, owner, approved):
     if approved:
         require(not any(s["status"] == "waiting" and s["step"] in ("approve","build","review","review_static")
                         for s in steps), "Original run requires an owner decision")
+        integrity = any(s["step"] == "review_static" and s["reason"] == "test_integrity" for s in steps)
+        exhausted = exhausted_checks(steps, row["spec"]["execution"]["waves"][0]["handoffs"][0])
         require(sum(s["step"] == "approve" and s["status"] == "passed" for s in steps) == 1
                 and any(s["step"] == "build" and s["status"] == "failed" for s in steps)
-                and any(s["step"] == "review_static" and s["reason"] == "test_integrity" for s in steps)
+                and (integrity or exhausted)
                 and not any(s["step"] in ("publish","watch","recheck","hawkeye") for s in steps),
                 "Missing original approval or qualifying failure")
     else:
@@ -151,6 +179,17 @@ def record(planner, args, spec):
     require(not db.execute("SELECT 1 FROM run_log WHERE run_id=%s AND event_key='approval_continuity'",
                            (old_id,)).fetchone(), "Original retry already spent")
     old_policies = fingerprints(db, planner.scope, old["spec"])
+    prior = db.execute("SELECT * FROM approval_continuity WHERE target_run=%s", (old_id,)).fetchone()
+    if prior:
+        previous = prior["decision"]
+        require(prior["digest"] == policy.digest(previous) and previous["target_hash"] == old_hash
+                and previous["target_run"] == old_id and previous["owner"] == args.owner == prior["owner"]
+                and previous["source_run"] == prior["source_run"] and previous["mode"] == "explicit_owner_retry"
+                and previous["target_base"] == old["spec"]["commit"]
+                and previous["request_id"] == old["request_id"] and previous["revision"] == old["revision"]
+                and previous["current_policies"] == {k: policy.digest(v) for k, v in old_policies.items()}
+                and previous["contract"] == policy.digest(contract(old["spec"])),
+                "Invalid previous continuity record")
     proof = json.loads(args.repair_proof.read_text())
     changed = proof_for(old["spec"]["commit"], spec["commit"], proof)
     require(contract(old["spec"]) == contract(spec), "Changed scope, requirements or checks")

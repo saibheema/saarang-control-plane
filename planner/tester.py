@@ -123,6 +123,7 @@ event(jobs[0],9,"complete","delivery","complete","accept_story");
 const snapshot = {mode:"off",runner:true,generation:1,desktop:true,jobs,events:[...events].reverse(),
   sample:"Sample",repository:"owner/project",coding_provider:"codex",pending_creations:[],linear_retries:{}};
 const results = [];
+let stage = "browser_launch";
 async function download(page, label) {
   const pending = page.waitForEvent("download",{timeout:5000});
   await page.getByRole("button",{name:label,exact:true}).click();
@@ -139,6 +140,9 @@ async function check(browser, job, missingPlanner) {
   page.on("pageerror",()=>errors++);
   page.on("download",()=>exports++);
   const sample={...snapshot};
+  // Keep the application's periodic refresh out of the export observation window.
+  await page.addInitScript(()=>{window.setInterval=()=>0;});
+  let snapshots=0;
   if(missingPlanner) sample.planner_timelines={[job.id]:[
     {id:"first",stage:"context",status:"passed",revision:job.revision,request_id:job.ticket,
      timestamp:"2026-01-01T00:00:00Z"},
@@ -152,7 +156,10 @@ async function check(browser, job, missingPlanner) {
       if(path==="/") return route.fulfill({contentType:"text/html",body:fs.readFileSync("saarang/ui/index.html")});
       if(path==="/app.js") return route.fulfill({contentType:"text/javascript",body:fs.readFileSync("saarang/ui/app.js")});
       if(path==="/app.css") return route.fulfill({contentType:"text/css",body:""});
-      if(path==="/snapshot" && req.method()==="GET") return route.fulfill({json:sample});
+      if(path==="/snapshot" && req.method()==="GET") {
+        snapshots++;
+        return route.fulfill({json:sample});
+      }
       if(path==="/story/patch" && req.method()==="POST"){
         writes++;
         const data=req.postDataJSON();
@@ -162,44 +169,61 @@ async function check(browser, job, missingPlanner) {
       errors++;
       return route.abort();
     });
+    stage="page_load";
     await page.goto(root+"/#synthetic-local-fixture");
+    stage="job_navigation";
     await page.getByRole("button",{name:"Jobs",exact:true}).click();
+    stage=missingPlanner ? "missing_planner_navigation" : "job_navigation";
     await page.locator(".card").filter({hasText:job.task}).click();
     await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
     const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
+    const requests=snapshots;
+    stage="download";
+    assert.equal(await page.getByRole("button",{name:"Export JSON",exact:true}).count(),1);
     const file=await download(page,"Export JSON");
+    stage="side_effects";
     assert.equal(exports,1);
     assert.equal(writes,0);
+    assert.equal(snapshots,requests);
     assert.deepEqual(await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]),before);
     assert.match(file.name,/^[a-zA-Z0-9_.-]+\.json$/);
+    stage="parse";
     const raw=file.bytes.toString("utf8"), parsed=JSON.parse(raw);
+    stage="privacy";
     assert.ok(!raw.includes(marker) && !file.name.includes(marker));
     const ids=events.filter(e=>e.job===job.id);
     const other=events.find(e=>e.job!==job.id);
     assert.ok(!raw.includes(other.run_id));
     assert.ok(!raw.includes("synthetic patch"));
+    stage="identity";
     const record=parsed.job || parsed;
     assert.equal(record.job_id ?? record.id ?? parsed.job_id,job.id);
     assert.equal(record.revision ?? parsed.revision,job.revision);
     assert.equal(record.run_id ?? parsed.run_id,ids[0].run_id);
     assert.equal(parsed.outcome ?? parsed.state ?? record.state,job.state);
+    stage="timeline";
     const history=parsed.events ?? parsed.stages ?? parsed.timeline ?? parsed.journal?.events;
     assert.ok(Array.isArray(history));
     assert.deepEqual(history.map(e=>[e.id??e.event_id,e.stage,e.status,e.created??e.timestamp]),
                      ids.map(e=>[e.id,e.stage,e.status,e.created]));
+    stage="planner_identity";
     if(missingPlanner) assert.ok(parsed.planner==null && parsed.planner_history==null && !raw.includes("d".repeat(64)));
+    stage="held_isolation";
     if(job.state==="held"){
       assert.ok(parsed.evidence==null && !raw.includes("c".repeat(64)));
       assert.ok(!raw.includes("complete") && !raw.includes("approved"));
       assert.ok(!parsed.approvals || parsed.approvals.length===0);
       await page.getByRole("button",{name:"Hand back",exact:true}).waitFor();
     } else if(!missingPlanner){
+      stage="completed_evidence";
       assert.ok(raw.includes("c".repeat(64)));
       assert.equal(parsed.approvals?.length,2);
+      stage="patch_control";
       const patch=await download(page,"Download patch");
       assert.equal(patch.bytes.toString(),"synthetic patch");
       assert.equal(writes,1);
     }
+    stage="page_errors";
     assert.equal(errors,0);
     results.push({id:job.id,revision:job.revision,run_id:ids[0].run_id,outcome:job.state,
                   events:ids.length,digest:hash(file.bytes),bytes:file.bytes.length});
@@ -211,8 +235,14 @@ async function check(browser, job, missingPlanner) {
   try {await check(browser,jobs[0],false);await check(browser,jobs[1],false);await check(browser,jobs[0],true);}
   finally {await browser.close();}
   process.stdout.write(JSON.stringify(results));
-})().catch(()=>{process.exitCode=1});
+})().catch(()=>{process.stdout.write(JSON.stringify({failure:stage}));process.exitCode=1});
 """
+
+
+class BrowserFailure(RuntimeError):
+    def __init__(self, code):
+        super().__init__("Independent browser download verification failed")
+        self.code = code
 
 
 def browser_evidence(grants, files, checks):
@@ -231,16 +261,25 @@ def browser_evidence(grants, files, checks):
     runner = developer.WORKSPACE + """
 import subprocess
 result = subprocess.run(["node", "-e", data["browser"]], capture_output=True, timeout=45)
-if result.returncode or len(result.stdout) > 4096:
+if len(result.stdout) > 4096:
     sys.exit(1)
 sys.stdout.buffer.write(result.stdout)
+sys.exit(result.returncode)
 """
     image = grants["images"]["developer"]["image"]
     try:
         result = developer.sandbox(image, {"files": assets, "browser": EXPORT_BROWSER}, runner)
-        if result.returncode or len(result.stdout) > 4096:
+        if len(result.stdout) > 4096:
             raise ValueError("Browser verification failed")
         records = json.loads(result.stdout)
+        if result.returncode:
+            allowed = {"browser_launch", "page_load", "job_navigation", "missing_planner_navigation", "download", "side_effects",
+                       "parse", "privacy", "identity", "timeline", "planner_identity", "held_isolation",
+                       "completed_evidence", "patch_control", "page_errors"}
+            code = records.get("failure") if isinstance(records, dict) else None
+            if isinstance(code, str) and code in allowed:
+                raise BrowserFailure(code)
+            raise ValueError("Browser verification failed")
         if not isinstance(records, list) or len(records) != 3:
             raise ValueError("Missing download records")
         for item, expected in zip(records, [(41, 2, "complete", 7), (77, 3, "held", 2), (41, 2, "complete", 7)]):
@@ -300,7 +339,11 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
 
     def browser(state):
         with trace.step("test_browser", candidate=candidate, tasks=tasks) as step:
-            evidence = browser_evidence(grants, files, checks)
+            try:
+                evidence = browser_evidence(grants, files, checks)
+            except BrowserFailure as error:
+                step.details.update(failure=error.code)
+                raise
             if not evidence:
                 raise ValueError("Missing independent browser evidence")
             step.details.update(evidence)
@@ -316,6 +359,15 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                                  for node in ast.parse(files[path]).body if isinstance(node, ast.FunctionDef)]
                           for path in {p for task in handoffs for p in task["write_paths"]}
                           if path.endswith(".py") and path not in {c["test_file"] for c in checks}}
+            if "browser" in state["receipt"]:
+                interfaces["saarang_browser.py"] = [
+                    "Use 'from saarang_browser import downloads' in independent unittest methods. "
+                    "This public test fixture contains actual parsed Chromium download summaries from "
+                    "the completed job (41, revision 2, 7 events), held job (77, revision 3, 2 events), "
+                    "then job 41 with a missing first planner ID. Each dict has id, revision, run_id, "
+                    "outcome (complete or held), events (count), digest (file SHA-256) and bytes (count). "
+                    "Test the observations directly. No product Python export API is assumed."
+                ]
             try:
                 result = model.structured(Scenarios, skill + " Map each task ID to an array of bare method names "
                                           "in cases, for example T1 maps to [test_price]. Define each named "
@@ -342,8 +394,13 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         suite = {**gate, "checks": [{"test_file": path, "test_case": name}
                                      for assigned in cases.values() for name in assigned],
                  "unit_tests": [], "task_checks_only": True}
+        modules = {path: state["scenarios"]["source"]}
+        if "browser" in state["receipt"]:
+            if "saarang_browser.py" in files:
+                raise PermissionError("Browser fixture filename collides with the repository")
+            modules["saarang_browser.py"] = "downloads = " + repr(state["receipt"]["browser"]["downloads"])
         with trace.step("test_scenarios", candidate=candidate, cases=cases) as step:
-            result = developer.run_suite(grants, suite, files, {path: state["scenarios"]["source"]},
+            result = developer.run_suite(grants, suite, files, modules,
                                          test, ("qa_read", "qa_test"))
             if not result["passed"]:
                 raise ValueError("Independent scenarios failed")

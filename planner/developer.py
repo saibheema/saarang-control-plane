@@ -25,6 +25,9 @@ class Failure(BaseModel):
     line: int | None = Field(default=None, ge=1, le=1048576)
     subprocess_exit: int | None = Field(default=None, ge=-255, le=255)
     assertion_index: int | None = Field(default=None, ge=0, lt=1048576)
+    assertion_kind: Literal["equal", "not_equal", "true", "false", "contains", "excludes",
+                            "none", "not_none", "python_assert", "other"] | None = None
+    assertion_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class Diagnostic(BaseModel):
@@ -48,7 +51,8 @@ def failure_report(result, count):
         report = Diagnostic.model_validate_json(payload)
         if report.exit_code != code or any(f.index is not None and f.index >= count for f in report.failures):
             raise ValueError("Mismatched report")
-        if any(f.assertion_index is not None for f in report.failures):
+        if any(f.assertion_index is not None or f.assertion_kind is not None or f.assertion_digest is not None
+               for f in report.failures):
             raise ValueError("Unexpected assertion reference")
         return report.model_dump(exclude_unset=True)
     except (ValidationError, ValueError):
@@ -74,6 +78,13 @@ def locate_assertions(report, checks, files):
         matches = [pos for pos, node in enumerate(assertions) if node.lineno == failure["line"]]
         if len(matches) == 1:
             failure["assertion_index"] = matches[0]
+            node = assertions[matches[0]]
+            kinds = {"assertEqual": "equal", "assertNotEqual": "not_equal", "assertTrue": "true",
+                     "assertFalse": "false", "assertIn": "contains", "assertNotIn": "excludes",
+                     "assertIsNone": "none", "assertIsNotNone": "not_none"}
+            failure["assertion_kind"] = "python_assert" if isinstance(node, ast.Assert) else kinds.get(
+                node.func.attr, "other")
+            failure["assertion_digest"] = policy.digest(ast.dump(node))
     return report
 
 
@@ -143,6 +154,10 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
                        "candidate": candidate, "output_digest": receipt["output_digest"],
                        "diagnostic": receipt["diagnostic"]}
             step.details.update(diagnostic=receipt["diagnostic"], diagnostic_digest=policy.digest(failure))
+            checks = handoff.get("checks", [])
+            step.details["failed_check_ids"] = [checks[f["index"]]["id"]
+                for f in receipt["diagnostic"]["failures"] if f.get("index") is not None
+                and f["index"] < len(checks) and "id" in checks[f["index"]]]
             if receipt["diagnostic"]["exit_code"] not in (0, 1):
                 raise RuntimeError("Developer sandbox failed to run the approved suite")
         return receipt
@@ -186,7 +201,13 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities):
     task_only = handoff.get("task_checks_only", False)
     if task_only and not checks:
         raise ValueError("A task-only sandbox needs named checks")
-    data = {"files": {**snapshot, **edits}, "test": None if task_only else test, "checks": checks + units}
+    baseline = {}
+    for path in {file for file, _ in checks} & snapshot.keys() & edits.keys():
+        baseline[path] = sorted(node.name for cls in ast.parse(snapshot[path]).body if isinstance(cls, ast.ClassDef)
+                                for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                and node.name.startswith("test_"))
+    data = {"files": {**snapshot, **edits}, "test": None if task_only else test,
+            "checks": checks + units, "baseline": baseline}
     runner = WORKSPACE + """
 import subprocess
 import unittest
@@ -243,7 +264,7 @@ def run_tests(path, names):
     for name in sorted(names):
         count = Report.executed.count(name)
         if count != 1:
-            record("missing_test" if not count else "duplicate_test", indices[path, name])
+            record("missing_test" if not count else "duplicate_test", indices.get((path, name)))
     if result.skipped:
         record("skipped")
     if result.expectedFailures:
@@ -262,6 +283,7 @@ try:
         stop()
     for path in sorted({file for file, _ in data["checks"]}):
         names = {name for file, name in data["checks"] if file == path}
+        names.update(data["baseline"].get(path, ()))
         if not run_tests(path, names):
             stop()
 except Exception:

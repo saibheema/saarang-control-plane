@@ -1,0 +1,277 @@
+"""One synthetic story through the CLI, with real protected suites and Chromium downloads."""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import unittest
+from uuid import uuid4
+from unittest.mock import patch
+
+from . import continuity, images, policy, tester, tools
+from .workflow_fixture import DRAFT, REPO, WorkflowFixture, isolated_database
+
+UI = "saarang/ui/app.js"
+HTML = "saarang/ui/index.html"
+TEST = "tests/test_portable.py"
+PROTECTED = "tests/test_store.py"
+READ_ONLY = [HTML, "planner/trace.py"] + [
+    "saarang/" + name + ".py" for name in
+    "audit runtime store fixture cloud linear project publish intake_review providers __main__ inbox kube server workspace".split()
+]
+ANCHOR = '  const actions = group("row space");'
+CASES = {**tester.EXPORT_CASES, **{f"A{i:02}": f"test_fixture_boundary_{i}" for i in (3, 4, 5, 6, 7, 9)}}
+
+
+def document(job, revision, state, suffix, events):
+    ticket = "story:PRIVATE_SYNTHETIC_" + suffix + str(revision)
+    return {"job_id": job, "revision": revision, "run_id": hashlib.sha256(ticket.encode()).hexdigest(),
+            "outcome": state, "events": [{"id": i, "stage": stage, "status": status, "created": 1700000000+i}
+                                         for i, stage, status in events]}
+
+
+def fixture_documents():
+    # Fixed test-only bytes, served by a synthetic button on the original UI. No serializer.
+    completed = document(41, 2, "complete", "FIRST", [
+        (1, "intake", "accepted"), (3, "planner", "running"), (5, "approval", "waiting"),
+        (6, "approval", "approved"), (7, "developer", "running"), (8, "approval", "waiting"),
+        (9, "delivery", "complete")])
+    completed.update(approvals=[6, 9], evidence={"candidate": "c"*64})
+    held = document(77, 3, "held", "SECOND", [(2, "intake", "accepted"), (4, "approval", "held")])
+    return {41: json.dumps(completed), 77: json.dumps(held)}
+
+
+def fixture_control():
+    files = json.dumps(fixture_documents())
+    return ANCHOR + """
+  const syntheticFiles = """ + files + """;
+  actions.append(button("Export JSON", () => {
+    const link = document.createElement("a");
+    link.download = "fixture.json";
+    link.href = URL.createObjectURL(new Blob([syntheticFiles[job.id]]));
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }));"""
+
+
+def candidate_tests():
+    methods = {
+        "A01": 'self.assertEqual(self.records[0]["outcome"], "complete")',
+        "A02": 'self.assertEqual(self.records[1]["outcome"], "held")',
+        "A03": 'self.assertEqual([r["events"] for r in self.records], [7, 2, 7])',
+        "A04": 'self.assertEqual([r["revision"] for r in self.records], [2, 3, 2])',
+        "A05": 'self.assertNotEqual(self.records[0]["run_id"], self.records[1]["run_id"])',
+        "A06": 'self.assertNotEqual(self.records[0]["digest"], self.records[1]["digest"])',
+        "A07": 'self.assertEqual(self.records[0]["run_id"], self.records[2]["run_id"])',
+        "A08": 'self.assertEqual(self.records[2]["id"], 41)',
+        "A09": 'self.assertNotIn("PRIVATE_SYNTHETIC_", json.dumps(self.records))',
+    }
+    return """
+import json, subprocess
+
+class Downloads(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.records = json.loads(subprocess.check_output(["node", "-e", """ + repr(tester.EXPORT_BROWSER) + """]))
+
+    def test_distinct_unit(self):
+        self.assertGreater(min(r["bytes"] for r in self.records), 0)
+""" + "".join(f"\n    def {CASES[key]}(self):\n        {assertion}\n" for key, assertion in methods.items())
+
+
+@unittest.skipUnless(os.getenv("SAARANG_TEST_DEVELOPER_IMAGE"), "Requires local Chromium sandbox")
+class Execution(WorkflowFixture):
+    test_profiles = {"dev_test": {"test_file": PROTECTED},
+                     "qa_test": {"test_file": PROTECTED, "browser": "job_export"}}
+
+    def setUp(self):
+        super().setUp()
+        self.request.write_text(json.dumps({"kind": "feature", "customer_facing": False}))
+        self.job = self.store.file_story(str(uuid4()), REPO, "Verify fixture downloads",
+                                         "Offer the two fixed synthetic documents on the jobs page.")
+        self.source = {path: Path(path).read_text() for path in [UI, TEST, PROTECTED, *READ_ONLY]}
+        self.enterContext(patch.object(images, "read_snapshot",
+                                        side_effect=lambda repo, paths, settings, image, active:
+                                        (settings["commit"], {k: self.source[k] for k in paths})))
+        self.enterContext(patch.object(tools, "index", return_value={
+            "nodes": [{"id": "app", "source_file": UI}], "edges": []}))
+        self.db.execute("DELETE FROM planner_paths")
+        for path in self.source:
+            self.db.execute("INSERT INTO planner_paths VALUES ('repo',%s)", (path,))
+        self.db.execute("DELETE FROM agent_grants WHERE capability='github_publish'")
+        self.cli("register-tool", "repo_read", "--settings", json.dumps({"local": True, "commit": "a"*40}))
+        self.responses = []
+        self.feedback = []
+        self.review_count = 0
+        self.reject_first = True
+
+    def configure(self, base):
+        for tool, settings in {**self.test_profiles, "repo_read": {"local": True, "commit": base*40}}.items():
+            self.cli("register-tool", tool, "--settings", json.dumps(settings))
+
+    def response(self, schema, data):
+        if schema == "NativeDraft":
+            draft = copy.deepcopy(DRAFT)
+            draft.update(goal="Verify fixture downloads", problem="The two fixture files are unavailable.",
+                         solution="Offer two fixed documents from the jobs page.",
+                         test_boundary="Check each downloaded document separately.")
+            draft["requirements"][0]["statement"] = "Offer the two fixed synthetic documents on the jobs page."
+            draft["decisions"][0]["choice"] = "Use separate documents for the two synthetic records."
+            draft["scenarios"][0].update(checks=sorted(CASES), flow="Select each of the two synthetic records.",
+                                         failure="The documents are missing or mixed up.",
+                                         expected="The two records produce their own files.")
+            draft["tasks"][0].update(files=[UI, TEST], read_files=READ_ONLY, checks=sorted(CASES),
+                                     action="Offer both fixed synthetic documents.",
+                                     steps=["Connect the fixture to the jobs page.", "Verify each document in Chromium."],
+                                     deliverable="Two separately verified fixture files.")
+            draft["acceptance"] = [dict(draft["acceptance"][0], id=k, test_file=TEST, test_case=CASES[k],
+                                        given="Two distinct synthetic records", when="Download the selected document",
+                                        expect="Verify the corresponding fixture boundary " + k)
+                                   for k in sorted(CASES)]
+            return draft
+        if schema == "Candidate":
+            self.feedback.append(data["failed_candidate"])
+            mode = self.responses.pop(0)
+            if mode == "invalid":
+                return {}
+            control = fixture_control()
+            tests = candidate_tests()
+            if mode in ("fake", "missing"):
+                tests = tests.replace("await check(browser,jobs[0],true)", "await check(browser,jobs[0],false)")
+            if mode == "missing":
+                tests = tests.replace('self.assertEqual(self.records[2]["id"], 41)',
+                                      'self.assertEqual(self.records[2]["id"], 77)')
+            if mode == "review":
+                control += "\n  // Provisional fixture"
+            ui = self.source[UI].replace(ANCHOR, control)
+            if mode not in ("missing", "fake"):
+                # Simulate an existing compatibility shim on the fixture alone.
+                ui = ui.replace("planner[0].run_id.slice", "(planner[0].run_id || '').slice")
+            return {"edits": {UI: ui,
+                              TEST: self.source[TEST] + tests}}
+        if schema == "Verdict":
+            self.review_count += 1
+            return {"findings": [{"path": UI, "line": 323, "defect": "Remove the provisional marker."}]
+                    if self.reject_first and self.review_count == 1 else []}
+        if schema == "Scenarios":
+            self.assertIn("saarang_browser.py", data["interfaces"])
+            return {"source": """import unittest
+from saarang_browser import downloads
+
+class Independent(unittest.TestCase):
+    def test_controls(self):
+        self.assertEqual([item["events"] for item in downloads], [7, 2, 7])
+        self.assertNotEqual(downloads[0]["digest"], downloads[1]["digest"])
+""", "cases": {"T1": ["test_controls"]}}
+        return super().response(schema, data)
+
+    def local_build(self, spec):
+        return self.cli("build", "repo", self.job, spec["hash"], "--db", self.journal)
+
+    def test_browser_failure_is_corrected_within_the_same_budget(self):
+        self.reject_first = False
+        plan = self.plan()
+        self.approve(plan["hash"])
+        self.responses = ["missing", "corrected"]
+        result = self.local_build(plan)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(self.feedback[1]["diagnostic"]["browser_probe"], "missing_planner_navigation")
+        self.assertEqual(self.feedback[1]["diagnostic"]["diagnostic"]["failures"][0]["index"], 7)
+        self.assertEqual(self.review_count, 1)
+        self.assertEqual(self.local_build(plan), result)
+        self.assertEqual(self.review_count, 1)
+        self.db.execute("UPDATE build_waves SET receipts=receipts #- '{1,browser,harness}'")
+        with self.assertRaisesRegex(PermissionError, "browser evidence"):
+            self.local_build(plan)
+        self.db.execute("UPDATE build_waves SET receipts=receipts #- '{1,browser}'")
+        with self.assertRaisesRegex(PermissionError, "browser evidence"):
+            self.local_build(plan)
+
+    def test_named_methods_cannot_substitute_for_downloads(self):
+        self.reject_first = False
+        plan = self.plan()
+        self.approve(plan["hash"])
+        self.responses = ["fake"]
+        with self.assertRaises(tester.BrowserFailure):
+            self.local_build(plan)
+        steps = self.trace()["steps"]
+        self.assertEqual([s["status"] for s in steps if s["step"] in ("sandbox", "review", "test_wave")],
+                         ["passed", "passed", "passed"])
+        self.assertEqual([s["details"]["failure"] for s in steps if s["step"] == "test_browser"],
+                         ["missing_planner_navigation"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM build_waves").fetchone())
+        self.assertEqual(self.repo.writes, [])
+
+    def test_repaired_flow(self):
+        old = self.plan()
+        old_run = self.trace()["run_id"]
+        old_schema = self.db.execute("SELECT current_schema() AS name").fetchone()["name"]
+        self.approve(old["hash"])
+        self.responses = ["invalid", "invalid", "missing"]
+        with self.assertRaises(ValueError):
+            self.local_build(old)
+        self.assertEqual(self.responses, [])
+        rejected = self.trace()["steps"]
+        self.assertEqual(rejected[-1]["status"], "failed")
+        self.assertEqual([i["details"]["failed_check_ids"] for i in rejected if i["step"] == "sandbox"], [["A08"]])
+        self.assertEqual([i["reason"] for i in rejected if i["step"] == "browser_probe"], ["browser_missing_planner_navigation"])
+        self.db = isolated_database(self, self.journal.parent / "second")
+        self.cli("init", REPO, "org", "division", "project", "repo", *self.source, "--research")
+        self.cli("enable-agents", "org")
+        self.cli("register-image", "repo", old["spec"]["execution"]["developer_image"]["image"])
+        self.cli("register-tool", "safe_anything", "--settings", json.dumps({
+            "image": os.environ["SAARANG_TEST_SCANNER_IMAGE"], "fail_on": "high"}))
+        self.configure("b")
+        self.db.execute("""INSERT INTO agent_grants VALUES
+                        ('repo','developer','dev_test',true),('repo','tester','qa_test',true)""")
+        fresh = self.plan()
+        self.assertEqual(fresh["spec"]["acceptance"], old["spec"]["acceptance"])
+        self.assertEqual(len(fresh["spec"]["acceptance"]), 9)
+        proof = self.journal.parent / "proof.json"
+        proof.write_text("{}")
+        # Only the Git repair proof is simulated. Both approval ledgers are actual PostgreSQL rows.
+        with patch.object(continuity, "proof_for", return_value={"planner/build.py"}):
+            approval = self.cli("approve", "repo", self.job, self.request, fresh["hash"], "owner",
+                                "--db", self.journal, "--continuation", old_schema, old_run, old["hash"],
+                                "--repair-proof", proof)
+        self.assertEqual(approval["continuity"], self.db.execute(
+            "SELECT digest FROM approval_continuity").fetchone()["digest"])
+        self.responses = ["invalid", "review", "corrected"]
+        result = self.local_build(fresh)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(self.responses, [])
+        self.assertEqual(self.repo.writes, [])
+        self.assertEqual(set(result["edits"]), {UI, TEST})
+        self.assertEqual(result["candidate"], policy.digest(result["edits"]))
+        self.assertEqual(result["edits"][UI].replace(fixture_control(), ANCHOR).replace(
+            "(planner[0].run_id || '').slice", "planner[0].run_id.slice"), self.source[UI])
+        self.assertTrue(result["edits"][TEST].startswith(self.source[TEST]))
+        receipt = result["verification"][0]["browser"]
+        self.assertEqual([i["id"] for i in receipt["downloads"]], [41, 77, 41])
+        for item in receipt["downloads"]:
+            expected = fixture_documents()[item["id"]].encode()
+            self.assertEqual(item["bytes"], len(expected))
+            self.assertEqual(item["digest"], hashlib.sha256(expected).hexdigest())
+            parsed = json.loads(expected)
+            self.assertEqual((item["run_id"], item["revision"], item["outcome"], item["events"]),
+                             (parsed["run_id"], parsed["revision"], parsed["outcome"], len(parsed["events"])))
+        self.assertEqual(result["verification"][0]["test"], PROTECTED)
+        self.assertEqual(result["verification"][0]["acceptance_ids"], sorted(CASES))
+        self.assertEqual(receipt["candidate"], policy.digest({**self.source, **result["edits"]}))
+        self.assertEqual(self.feedback[-1]["validation"][0]["code"], "review_changes_required")
+        steps = self.trace()["steps"]
+        self.assertEqual([s["step"] for s in steps if s["step"] in {
+            "approve", "implement", "sandbox", "review", "integrate", "security_scan", "test_wave",
+            "test_browser", "test_design", "test_scenarios", "publish"}],
+            ["approve", "implement", "implement", "sandbox", "review", "implement", "sandbox",
+             "review", "integrate", "security_scan", "test_wave", "test_browser", "test_design", "test_scenarios"])
+        self.assertEqual([s["status"] for s in steps if s["step"] == "review"], ["blocked", "passed"])
+        self.assertEqual([s["details"]["test"] for s in steps if s["step"] == "sandbox"], [PROTECTED]*2)
+        proposal = [s for s in steps if s["step"] == "implement"][-1]
+        record = proposal["details"]["edit_record"]
+        self.assertEqual(record["source_digest"], policy.digest({p: self.source[p] for p in [UI, TEST, *READ_ONLY]}))
+        self.assertEqual(record["candidate"], result["candidate"])
+        self.assertEqual(proposal["details"]["edit_record_digest"],
+                         policy.digest([result["run_id"], "T1", 3, record]))
+        self.assertEqual(proposal["details"]["unit_count"], 1)
+        self.assertEqual(self.db.execute("SELECT count(*) AS n FROM build_waves").fetchone()["n"], 1)

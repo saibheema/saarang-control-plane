@@ -90,7 +90,7 @@ class TesterTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", json.dumps(result))
         for invalid in (complete, {**held, "raw": "PRIVATE_SYNTHETIC_LEAK"}):
             files["saarang/ui/app.js"] = page(invalid)
-            with self.assertRaisesRegex(ValueError, "Independent browser"):
+            with self.assertRaisesRegex(tester.BrowserFailure, "Independent browser"):
                 tester.browser_evidence(grants, files, checks)
 
     def test_scenario_requires_exact_task_mapping_and_assertion(self):

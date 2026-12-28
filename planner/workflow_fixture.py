@@ -103,6 +103,9 @@ def isolated_database(case, root):
 
 @unittest.skipUnless(os.getenv("SAARANG_PLANNER_DB"), "Requires a local planner database")
 class WorkflowFixture(unittest.TestCase):
+    test_profiles = {tool: {"test_file": "protected.py", "metric_file": "probe.py"}
+                     for tool in ("dev_test", "qa_test")}
+
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.journal = root / "job.sqlite"
@@ -145,8 +148,7 @@ class WorkflowFixture(unittest.TestCase):
         self.cli("register-image", "repo", image)
         self.cli("register-tool", "safe_anything", "--settings", json.dumps({"image": scanner, "fail_on": "high"}))
         for role, tool in [("developer", "dev_test"), ("tester", "qa_test")]:
-            self.cli("register-tool", tool, "--settings", json.dumps({"test_file": "protected.py",
-                                                                       "metric_file": "probe.py"}))
+            self.cli("register-tool", tool, "--settings", json.dumps(self.test_profiles[tool]))
             self.db.execute("INSERT INTO agent_grants VALUES ('repo',%s,%s,true)", (role, tool))
         self.db.execute("INSERT INTO agent_grants VALUES ('repo','delivery','github_publish',true)")
 
@@ -209,7 +211,7 @@ class WorkflowFixture(unittest.TestCase):
                         before = original
                     after = before + text[len(original):]
                 changes[path] = [{"before": before, "after": after}]
-            answer = {**answer, "source_digest": policy.digest(source), "edits": changes}
+            answer = {"edits": changes}
         events = [{"item": {"type": "agent_message", "text": json.dumps(answer)}},
                   {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 20}}]
         return subprocess.CompletedProcess(command, 0, "\n".join(map(json.dumps, events)))

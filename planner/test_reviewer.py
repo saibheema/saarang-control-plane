@@ -5,6 +5,13 @@ from .workflow_fixture import EDITS, SOURCE, WorkflowFixture
 
 
 class ReviewerTests(unittest.TestCase):
+    def test_portable_pipe_assertions_in_try_body_are_reachable(self):
+        from pathlib import Path
+        path = "tests/test_portable.py"
+        files = {path: Path(path).read_text()}
+        checks = [{"test_file": path, "test_case": "test_pipe_inheritance_and_lifetime"}]
+        self.assertEqual(reviewer.inspect_tests(files, files, {"checks": checks}), [])
+
     def test_review_rejects_weakened_and_empty_tests(self):
         path = "test_item.py"
         handoff = {"checks": [{"test_file": path}]}
@@ -184,6 +191,8 @@ class AdversarialAssertions(unittest.TestCase):
 
     def test_rejects_noop_assertions_and_shadowed_methods(self):
         for body in ("assert True", "self.assertEqual(1, 1)", "self.assertEqual(value(), value())",
+                     "try:\n        return\n        self.assertEqual(value(), 1)\n    finally: pass",
+                     "try: pass\n    except ValueError: self.assertEqual(value(), 1)",
                      "if False: self.assertEqual(value(), 1)", "def hidden(): self.assertEqual(value(), 1)",
                      "return\n    self.assertEqual(value(), 1)", "other.assertEqual(value(), 1)"):
             with self.subTest(body=body):

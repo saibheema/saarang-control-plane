@@ -1,10 +1,30 @@
 """Exercise the supported approval command with isolated approval histories."""
 import json
 import os
+import unittest
 from unittest.mock import patch
 
 from . import continuity, images, policy
 from .workflow_fixture import EDITS, REPO, SOURCE, WorkflowFixture, isolated_database
+
+
+class FailureHistory(unittest.TestCase):
+    def test_exhaustion_must_be_the_terminal_failure_of_the_same_task_and_candidate(self):
+        task = {"task": "T1", "base_commit": "a"*40, "max_attempts": 2}
+        proposal = dict(step="implement", task_id="T1", status="passed", attempt=2, details={"candidate": "b"*64})
+        failed = dict(step="sandbox", task_id="T1", status="failed", reason="test_failed",
+                      details={"base": "a"*40, "candidate": "b"*64})
+        stop = dict(step="route_model", task_id="T1", status="failed", reason="ValueError",
+                    details={"attempt_number": 3})
+        history = [dict(proposal, attempt=1, status="failed", details={}), proposal, failed, stop]
+        self.assertTrue(continuity.exhausted_checks(history, task))
+        for altered in (history[1:], history[:-1], history + [dict(stop, step="review", status="blocked")],
+                        [*history[:2], dict(failed, task_id="T2"), stop],
+                        [*history[:2], dict(failed, details={"base": "a"*40, "candidate": "c"*64}), stop],
+                        [*history[:2], dict(failed, reason="timeout"), stop],
+                        [*history[:3], dict(stop, details={"attempt_number": 2})]):
+            with self.subTest(altered=altered):
+                self.assertFalse(continuity.exhausted_checks(altered, task))
 
 
 class ApprovalContinuity(WorkflowFixture):

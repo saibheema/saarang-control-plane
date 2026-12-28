@@ -20,12 +20,6 @@ from .memory import Memory
 from .trace import Trace, check_pause
 
 
-class UnitTest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    test_file: StrictStr
-    test_case: str = Field(pattern=r"^test_[A-Za-z0-9_]+$")
-
-
 class TextEdit(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     before: StrictStr = Field(min_length=1, max_length=128000)
@@ -34,9 +28,7 @@ class TextEdit(BaseModel):
 
 class Candidate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    source_digest: StrictStr = Field(pattern=r"^[a-f0-9]{64}$")
     edits: dict[str, list[TextEdit]] = Field(min_length=1, max_length=20)
-    unit_tests: list[UnitTest] = Field(min_length=1, max_length=30)
 
 
 class Rejection(BaseModel):
@@ -51,12 +43,15 @@ class Rejection(BaseModel):
                   "provider_failure", "provider_timeout", "provider_unavailable",
                   "missing_anchor", "ambiguous_anchor", "overlapping_anchors", "empty_patch",
                   "unchanged_edit", "removed_interface", "baseline_test_changed", "invalid_syntax",
-                  "review_changes_required"]
+                  "review_changes_required", "missing_acceptance", "duplicate_acceptance",
+                  "missing_unit", "invalid_test_definition"]
     field: Literal["response", "edits", "unit_tests", "test_file", "test_case", "source_digest"] = "response"
     index: int | None = Field(default=None, ge=0, lt=30)
     line: int | None = Field(default=None, ge=1, le=1048576)
     column: int | None = Field(default=None, ge=1, le=1048576)
     path_index: int | None = Field(default=None, ge=0, lt=20)
+    anchor_index: int | None = Field(default=None, ge=0, lt=30)
+    check_index: int | None = Field(default=None, ge=0, lt=100)
 
 
 class UnitManifestError(ValueError):
@@ -87,15 +82,14 @@ def model_rejections(error):
 
 
 class EditError(ValueError):
-    def __init__(self, code, path_index, line=None):
+    def __init__(self, code, path_index, line=None, anchor_index=None, check_index=None):
         super().__init__("Candidate edit rejected")
-        self.rejection = Rejection(category="edit", field="edits", code=code, path_index=path_index, line=line)
+        self.rejection = Rejection(category="edit", field="edits", code=code, path_index=path_index,
+                                   line=line, anchor_index=anchor_index, check_index=check_index)
 
 
 def apply_edits(handoff, source, response):
     """Resolve disjoint, unique anchors against the original source before changing any text."""
-    if response.source_digest != policy.digest(source):
-        raise PermissionError("Candidate source digest differs from the approved snapshot")
     paths = handoff["write_paths"]
     if not set(response.edits) <= set(paths):
         raise PermissionError("Candidate exceeds the approved write paths")
@@ -106,27 +100,43 @@ def apply_edits(handoff, source, response):
         if not 1 <= len(changes) <= 30:
             raise EditError("empty_patch" if not changes else "too_many", index)
         spans = []
-        for change in changes:
+        for anchor_index, change in enumerate(changes):
             if "\0" in change.after:
                 raise PermissionError("Invalid replacement text")
             start = original.find(change.before)
             if start < 0:
-                raise EditError("missing_anchor", index)
+                raise EditError("missing_anchor", index, anchor_index=anchor_index)
             if original.find(change.before, start + 1) >= 0:
-                raise EditError("ambiguous_anchor", index)
+                raise EditError("ambiguous_anchor", index, anchor_index=anchor_index)
             if change.before == change.after:
-                raise EditError("unchanged_edit", index)
-            spans.append((start, start + len(change.before), change.after))
+                raise EditError("unchanged_edit", index, anchor_index=anchor_index)
+            spans.append((start, start + len(change.before), change.after, anchor_index))
         spans.sort()
-        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
-            raise EditError("overlapping_anchors", index)
+        for left, right in zip(spans, spans[1:]):
+            if left[1] > right[0]:
+                raise EditError("overlapping_anchors", index, anchor_index=right[3])
         updated = original
-        for start, end, replacement in reversed(spans):
+        for start, end, replacement, _ in reversed(spans):
             updated = updated[:start] + replacement + updated[end:]
         if updated == original:
             raise EditError("unchanged_edit", index)
         edits[path] = updated
     return edits
+
+
+def edit_record(handoff, source, response, edits):
+    """Retain a bounded, replay-checkable structural fingerprint, never raw rejected text."""
+    entries = []
+    for path in sorted(response.edits):
+        original = source[path]
+        for index, change in enumerate(response.edits[path]):
+            start = original.index(change.before)
+            entries.append({"path_index": handoff["write_paths"].index(path), "anchor_index": index,
+                            "offset": start, "length": len(change.before), "replacement_length": len(change.after),
+                            "before_digest": policy.digest(change.before), "after_digest": policy.digest(change.after)})
+    return {"source_digest": policy.digest(source), "candidate": policy.digest(edits),
+            "patch_digest": policy.digest(response.model_dump()), "count": len(entries),
+            "anchors": entries[:30], "truncated": len(entries) > 30}
 
 
 def preserve_baseline(handoff, source, edits):
@@ -146,20 +156,73 @@ def preserve_baseline(handoff, source, edits):
                 new = ast.parse(text)
             except (ValueError, SyntaxError, RecursionError):
                 raise EditError("invalid_syntax", index) from None
-            existing = {n.name: n for n in ast.walk(old) if isinstance(n, ast.FunctionDef)
-                        and n.name.startswith("test_")}
-            methods = [n for n in ast.walk(new) if isinstance(n, ast.FunctionDef) and n.name in existing]
-            for name, node in existing.items():
-                matches = [method for method in methods if method.name == name]
-                if len(matches) != 1 or ast.dump(matches[0]) != ast.dump(node):
+            def inventory(tree):
+                for owner in [tree, *(n for n in tree.body if isinstance(n, ast.ClassDef))]:
+                    for method in owner.body:
+                        if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)) and method.name.startswith("test_"):
+                            yield getattr(owner, "name", None), method
+
+            methods = list(inventory(new))
+            for owner, node in inventory(old):
+                matches = [(cls, method) for cls, method in methods if method.name == node.name]
+                if (len(matches) != 1 or matches[0][0] != owner or
+                        ast.dump(matches[0][1]) != ast.dump(node)):
                     raise EditError("baseline_test_changed", index, node.lineno)
 
 
-def candidate_contract(handoff, source=None):
-    """Keep the transport shape and the task-specific manifest rules explicit on every attempt."""
+def discover_units(handoff, source, edits):
+    """Derive every new unittest method, with no model-supplied manifest or inferred pass."""
+    checks = handoff["checks"]
+    assigned = {(c["test_file"], c["test_case"]): i for i, c in enumerate(checks)}
+    paths = sorted({path for path, _ in assigned})
+    units = []
+    for path in paths:
+        index = handoff["write_paths"].index(path)
+        if path not in edits:
+            raise EditError("missing_acceptance", index, check_index=next(
+                i for (file, _), i in assigned.items() if file == path))
+        try:
+            old = ast.parse(source[path])
+            new = ast.parse(edits[path])
+        except (ValueError, SyntaxError, RecursionError):
+            raise EditError("invalid_test_syntax", index) from None
+        baseline = {n.name for n in ast.walk(old) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and n.name.startswith("test_")}
+        methods = [n for n in ast.walk(new) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and n.name.startswith("test_")]
+        class_methods = {m for cls in new.body if isinstance(cls, ast.ClassDef)
+                         for m in cls.body if isinstance(m, ast.FunctionDef)}
+        for (file, name), position in assigned.items():
+            if file != path:
+                continue
+            matches = [n for n in methods if n.name == name]
+            if not matches:
+                raise EditError("missing_acceptance", index, check_index=position)
+            if len(matches) != 1:
+                raise EditError("duplicate_acceptance", index, matches[-1].lineno, check_index=position)
+        for node in sorted(methods, key=lambda n: n.lineno):
+            key = (path, node.name)
+            if node.name in baseline:
+                continue
+            if node not in class_methods or not re.fullmatch(r"test_[A-Za-z0-9_]+", node.name):
+                raise EditError("invalid_test_definition", index, node.lineno)
+            if key in assigned:
+                continue
+            if any(item["test_file"] == path and item["test_case"] == node.name for item in units):
+                raise EditError("duplicate_definition", index, node.lineno)
+            units.append({"test_file": path, "test_case": node.name})
+    if not units:
+        raise EditError("missing_unit", handoff["write_paths"].index(paths[0]))
+    if len(units) > 30:
+        raise EditError("too_many", handoff["write_paths"].index(paths[0]))
+    Build.validate_units(handoff, units, edits)
+    return units
+
+
+def candidate_contract(handoff):
+    """Only anchored edits are model output. The host owns identity and test bookkeeping."""
     checks = handoff["checks"]
     return {
-        "source_digest": policy.digest(source) if source is not None else None,
         "edits": "Map each changed write path to 1–30 non-overlapping edits. Each edit has before "
                  "and after strings. before must be an exact, unique fragment of the original file, "
                  "including whitespace. Replace only that fragment with after. To append, use a "
@@ -168,14 +231,13 @@ def candidate_contract(handoff, source=None):
         "allowed_paths": handoff["write_paths"],
         "required_test_files": sorted({check["test_file"] for check in checks}),
         "acceptance_methods": [{"test_file": c["test_file"], "test_case": c["test_case"]} for c in checks],
-        "unit_tests": "Array of 1 to 30 unique objects with exactly test_file and test_case. "
-                      "Use only newly added unittest methods in edited required_test_files. "
-                      "Each test_case must be a bare test_ name. Exclude all acceptance_methods and existing tests.",
-        "response": "Return exactly source_digest (copy it verbatim), edits and unit_tests. "
-                    "Use escaped JSON strings, no prose or fences.",
-        "preflight": "Check the final JSON parses. Compare the unit manifest to new methods in the "
-                     "replacement files. Confirm every assigned acceptance method is present, and "
-                     "at least one separate unit method is listed exactly once.",
+        "unit_requirement": "Add a distinct new test_ unittest method in the assigned test file in "
+                            "addition to every listed acceptance case. The host discovers all new "
+                            "methods automatically. Preserve every existing test.",
+        "response": "Return exactly one JSON object with only the edits field. Use escaped JSON "
+                    "strings. Do not include a digest, unit manifest, prose or fences.",
+        "preflight": "Ensure the JSON parses, anchors match the original source uniquely, and all "
+                     "assigned acceptance methods and an additional unit method are present.",
     }
 
 
@@ -237,6 +299,7 @@ class Build:
         profile = policy.require(self.grants, "dev_test", "tool")
         self.test = profile["test_file"]
         qa = policy.require(self.quality["tester"], "qa_test", "tool")
+        self.browser_profile = qa.get("browser")
         policy.require(self.quality["tester"], "safe_anything", "tool")
         policy.require(self.quality["tester"], "developer", "script")
         self.probe = qa.get("metric_file")
@@ -335,13 +398,15 @@ class Build:
                 (self.run_id, task, receipt["candidate"])).fetchone():
                 raise PermissionError("Reviewer rejected this checkpoint")
             if (not set(edits) <= set(handoff["write_paths"]) or not receipt["passed"]
+                    or receipt.get("source_digest") != policy.digest(source)
                     or receipt["candidate"] != policy.digest(edits)
                     or receipt["base"] != handoff["base_commit"] or receipt["task"] != task
                     or receipt["developer_image"] != handoff["developer_image"]
                     or receipt["acceptance_ids"] != [check["id"] for check in handoff["checks"]]):
                 raise PermissionError("Invalid task checkpoint")
             preserve_baseline(handoff, source, edits)
-            self.validate_units(handoff, receipt["unit_tests"], edits, source)
+            if discover_units(handoff, source, edits) != receipt["unit_tests"]:
+                raise PermissionError("Checkpoint unit inventory changed")
             if "review" in receipt and (not receipt["review"]["passed"] or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
@@ -385,7 +450,7 @@ class Build:
                         "handoff": handoff, "source": source, "history": trace.memory.recall(),
                         "failed_candidate": state["previous"], "protected_test": self.test,
                         "metrics": self.spec["metrics"],
-                        "output_contract": candidate_contract(handoff, source),
+                        "output_contract": candidate_contract(handoff),
                     }
 
                     def reject(reason, failures):
@@ -413,23 +478,27 @@ class Build:
                         step.details["validation"] = [Rejection(category="transport", code=code).model_dump(
                             exclude_none=True)]
                         raise
-                    units = [unit.model_dump() for unit in response.unit_tests]
                     try:
                         edits = apply_edits(handoff, source, response)
-                        step.details["candidate"] = policy.digest(edits)
+                        record = edit_record(handoff, source, response, edits)
+                        step.details.update(candidate=record["candidate"], source_digest=record["source_digest"],
+                                            input_digest=policy.digest([self.checksum, handoff, source]),
+                                            edit_record=record)
+                        step.details["edit_record_digest"] = policy.digest([self.run_id, task,
+                                                                             state["attempt"], record])
                         preserve_baseline(handoff, source, edits)
-                        self.validate_units(handoff, units, edits, source)
+                        units = discover_units(handoff, source, edits)
+                        step.details["unit_count"] = len(units)
                     except EditError as error:
                         return reject("invalid_edit", [error.rejection])
-                    except UnitManifestError as error:
-                        return reject("invalid_unit_manifest", [error.rejection])
                     return {"edits": edits, "units": units, "retry": False,
-                            "receipt": {"route": route, "skills": versions, "unit_tests": units}}
+                            "receipt": {"route": route, "skills": versions, "unit_tests": units,
+                                        "source_digest": policy.digest(source), "patch_digest": record["patch_digest"]}}
 
             def verify(state):
                 self.check(db)
                 sandbox = {**handoff, "read_paths": sorted(set(source) | {self.test}),
-                           "task_checks_only": True, "unit_tests": state["units"]}
+                           "task_checks_only": self.browser_profile != "job_export", "unit_tests": state["units"]}
                 receipt = developer.verify_candidate(self.grants, sandbox, {**source, self.test: files[self.test]},
                                                      state["edits"], trace=trace)
                 if receipt["passed"]:
@@ -440,6 +509,24 @@ class Build:
                     raise ValueError("Candidate stopped: " + receipt["reason"])
                 evidence = developer.retry_diagnostic(trace, task, receipt["candidate"],
                                                       len(handoff["checks"]) + len(state["units"]))
+                failed = {f["index"] for f in evidence["diagnostic"]["failures"] if "index" in f}
+                if any(i in failed and check["test_case"] in tester.EXPORT_CASES.values()
+                       for i, check in enumerate(handoff["checks"])):
+                    # A diagnostic is never acceptance evidence. QA runs again after review.
+                    with trace.step("browser_probe", task_id=task, candidate=receipt["candidate"],
+                                    attempt_number=state["attempt"]) as step:
+                        try:
+                            probe = tester.browser_evidence(self.quality["tester"], {**files, **state["edits"]},
+                                                            handoff["checks"])
+                            code = "passed" if probe else "unavailable"
+                        except tester.BrowserFailure as error:
+                            code = error.code
+                        except ValueError:
+                            code = "unavailable"
+                        step.details["behavior"] = code
+                        if code != "passed":
+                            step.finish("failed", "browser_" + code)
+                        evidence["browser_probe"] = code
                 return {"retry": True, "previous": {"diagnostic": evidence,
                         "issue": "The assigned tests failed. Test indices are zero-based, in handoff checks "
                                  "order followed by developer unit tests. An assertion_index is zero-based "
@@ -552,11 +639,34 @@ class Build:
                 raise ValueError("Combined wave blocked. Inspect the tester trace.")
             step.details.update(checks=receipt["checks"], candidate=policy.digest(files))
             self.snapshot()
+            self.verify_wave(number, files, receipt)
             self.db.execute("""INSERT INTO build_waves(run_id,wave,edits,digest,receipts)
                                VALUES (%s,%s,%s,%s,%s)""",
                             (self.run_id, number, Jsonb(state["edits"]), policy.digest(state["edits"]),
                              Jsonb([*state["receipts"], receipt])))
         return {"wave": number, "files": {**state["files"], **state["edits"]}}
+
+    def verify_wave(self, number, files, receipt):
+        checks = [c for wave in self.waves[:number] for task in wave["handoffs"] for c in task["checks"]]
+        candidate = policy.digest(files)
+        if receipt.get("candidate") != candidate:
+            raise PermissionError("Verification receipt is stale for this snapshot")
+        if not receipt.get("passed") or receipt.get("acceptance_ids") != [c["id"] for c in checks]:
+            raise PermissionError("Missing or mismatched verification receipt")
+        profile = policy.require(self.quality["tester"], "qa_test", "tool")
+        if number == len(self.waves) and (profile.get("browser") or
+                any(c["test_case"] in tester.EXPORT_CASES.values() for c in checks)):
+            match = self.db.execute("""SELECT details FROM planner_steps
+                WHERE run_id=%s AND step='test_browser' AND status='passed'
+                AND details->>'candidate'=%s ORDER BY id DESC LIMIT 1""",
+                (self.run_id, candidate)).fetchone()
+            browser = receipt.get("browser")
+            expected = {k: v for k, v in match["details"].items() if k != "tasks"} if match else None
+            if (not isinstance(browser, dict) or browser != expected or
+                    set(browser) != {"profile", "checks", "candidate", "assets", "downloads", "harness"} or
+                    browser["profile"] != "job_export" or browser["checks"] != list(tester.EXPORT_CASES) or
+                    not isinstance(browser["downloads"], list) or len(browser["downloads"]) != 3):
+                raise PermissionError("Missing or mismatched browser evidence")
 
     def run(self):
         if not self.db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
@@ -572,6 +682,7 @@ class Build:
                 if row["wave"] != number or number > len(self.waves) or policy.digest(row["edits"]) != row["digest"]:
                     raise ValueError("Invalid saved wave")
                 files.update(row["edits"])
+                self.verify_wave(number, files, row["receipts"][-1])
             if len(saved) < len(self.waves):
                 graph = StateGraph(State)
                 graph.add_node("implement", self.run_wave)

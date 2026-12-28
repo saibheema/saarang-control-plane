@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 from saarang import project
-from .build import Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline, EditError
+from .build import (Build, Candidate, UnitManifestError, model_rejections, apply_edits, preserve_baseline,
+                    EditError, discover_units, edit_record)
 from .workflow_fixture import WorkflowFixture
 from . import router, spec, developer, images, policy, trace
 
@@ -51,8 +52,7 @@ class Builder(unittest.TestCase):
                   "test.py": "def test_old(): assert value() == 1\n"}
         task = {**self.task, "write_paths": list(source)}
         unit = {"test_file": "test.py", "test_case": "test_extra"}
-        data = {"source_digest": policy.digest(source), "unit_tests": [unit],
-                "edits": {"app.js": [{"before": "return 2;", "after": "return 3;"}],
+        data = {"edits": {"app.js": [{"before": "return 2;", "after": "return 3;"}],
                           "test.py": [{"before": "== 1\n", "after": "== 1\ndef test_extra(): assert value() > 0\n"}]}}
         edits = apply_edits(task, source, Candidate.model_validate(data))
         preserve_baseline(task, source, edits)
@@ -61,8 +61,13 @@ class Builder(unittest.TestCase):
         self.assertTrue(edits["test.py"].startswith(source["test.py"]))
         with self.assertRaises(ValidationError):
             Candidate.model_validate({**data, "edits": {"app.js": "function detail() {}"}})
+        with self.assertRaises(ValidationError):
+            Candidate.model_validate({**data, "source_digest": "a"*64})
+        with self.assertRaises(ValidationError):
+            Candidate.model_validate({**data, "unit_tests": [unit]})
         with self.assertRaises(PermissionError):
-            apply_edits(task, source, Candidate.model_validate({**data,"source_digest":"a"*64}))
+            apply_edits(task, source, Candidate.model_validate({"edits": {"other.py": [
+                {"before": "old", "after": "new"}]}}))
         for path, text, code in [("app.js","function detail() {}","removed_interface"),
                                  ("test.py","def test_extra(): pass","baseline_test_changed")]:
             with self.assertRaises(EditError) as error:
@@ -73,8 +78,7 @@ class Builder(unittest.TestCase):
     def test_anchors_reject_scope_ambiguity_and_overlap_without_partial_application(self):
         source = {"app.py": "first middle last middle"}
         task = {"write_paths": ["app.py"]}
-        data = {"source_digest":policy.digest(source),
-                "unit_tests":[{"test_file":"test.py","test_case":"test_extra"}]}
+        data = {}
         for entries, reason in [
             ([{"before":"middle","after":"other"}],"ambiguous_anchor"),
             ([{"before":"not here","after":"other"}],"missing_anchor"),
@@ -85,13 +89,53 @@ class Builder(unittest.TestCase):
             self.assertEqual(raised.exception.rejection.code,reason)
             self.assertEqual(source["app.py"],"first middle last middle")
 
+    def test_host_metadata_is_deterministic_and_bound_to_source_and_edits(self):
+        source = {"b.py": "HEAD\nbody\n", "a.py": "before", "read_only": "unchanged"}
+        task = {"write_paths": ["b.py", "a.py"]}
+        edits = {"b.py": [{"before": "body", "after": "PRIVATE_NEW"}],
+                 "a.py": [{"before": "before", "after": "new"}]}
+
+        def derive(files, changes):
+            reply = Candidate.model_validate({"edits": changes})
+            return edit_record(task, files, reply, apply_edits(task, files, reply))
+
+        record = derive(source, edits)
+        self.assertEqual(record, derive(dict(reversed(source.items())), dict(reversed(edits.items()))))
+        self.assertEqual(record["source_digest"], policy.digest(source))
+        self.assertEqual(record["candidate"], policy.digest({"b.py": "HEAD\nPRIVATE_NEW\n", "a.py": "new"}))
+        self.assertEqual(record["patch_digest"], policy.digest({"edits": edits}))
+        self.assertEqual((record["count"], record["truncated"]), (2, False))
+        self.assertEqual(record["anchors"][1], {"path_index": 0, "anchor_index": 0, "offset": 5,
+                         "length": 4, "replacement_length": 11, "before_digest": policy.digest("body"),
+                         "after_digest": policy.digest("PRIVATE_NEW")})
+        self.assertNotIn("PRIVATE", json.dumps(record))
+        changed = derive({**source, "read_only": "updated"}, edits)
+        self.assertNotEqual(changed["source_digest"], record["source_digest"])
+        self.assertEqual(changed["candidate"], record["candidate"])
+        edits["b.py"][0]["after"] = "different"
+        changed = derive(source, edits)
+        self.assertNotEqual(changed["patch_digest"], record["patch_digest"])
+        self.assertNotEqual(changed["candidate"], record["candidate"])
+
+    def test_original_portable_methods_and_ui_entry_points_survive(self):
+        ui, test = "saarang/ui/app.js", "tests/test_portable.py"
+        source = {path: Path(path).read_text() for path in (ui, test)}
+        task = {"write_paths": [ui, test], "checks": [{"test_file": test, "test_case": "test_a"}]}
+        self.assertEqual(source[test].count("    def test_"), 9)
+        preserve_baseline(task, source, {test: source[test]+"\n# added\n", ui: source[ui]+"\n// added\n"})
+        for path, text in [(test, source[test].replace("class Portable(", "class Other(")),
+                           (test, source[test].replace("test_demo_cli_audit", "other")),
+                           (test, source[test].replace("self.assertTrue", "self.assertFalse", 1)),
+                           (ui, source[ui].replace("function detail()", "function unused()"))]:
+            with self.subTest(path=path), self.assertRaises(EditError):
+                preserve_baseline(task, source, {path: text})
+
     def test_model_output_is_only_file_text(self):
-        units = [{"test_file": "test.py", "test_case": "test_extra"}]
-        for output in ({"edits": {}, "unit_tests": units}, {"edits": {"left.py": 1}, "unit_tests": units},
-                       {"edits": {"left.py": "text"}, "unit_tests": units, "run": "cmd"},
-                       {"edits": {"left.py": "text"}}):
+        for output in ({"edits": {}}, {"edits": {"left.py": 1}}, {"edits": {"left.py": "text"}},
+                       {"edits": {"left.py": [{"before": "x", "after": "y"}]}, "run": "cmd"},
+                       {"edits": {"left.py": [{"before": "x", "after": "y"}]}, "unit_tests": []}):
             with self.assertRaises(ValueError):
-                Candidate.model_validate({**output, "source_digest": "a"*64})
+                Candidate.model_validate(output)
 
     def test_manifest_reasons_are_specific_and_do_not_echo_untrusted_fields(self):
         task = {**self.task, "write_paths": ["left.py", "test.py"]}
@@ -117,20 +161,36 @@ class Builder(unittest.TestCase):
 
     def test_schema_errors_are_bounded_and_never_copy_model_values(self):
         for data, field, code in [
-            ({"edits": {"test.py": "PRIVATE"}}, "unit_tests", "missing"),
-            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": []}, "unit_tests", "empty"),
-            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{"test_file": "test.py"}]}, "test_case", "missing"),
-            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{"test_file": "test.py", "test_case": "PRIVATE"}]},
-             "test_case", "invalid_name"),
-            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{}] * 20}, "test_file", "missing"),
+            ({}, "edits", "missing"),
+            ({"edits": {}}, "edits", "empty"),
+            ({"edits": {"test.py": [{"before": "PRIVATE"}]}}, "edits", "missing"),
+            ({"edits": {"test.py": [{"before": "PRIVATE", "after": 5}]}}, "edits", "wrong_type"),
+            ({"edits": {"PRIVATE": [{}] * 20}}, "edits", "missing"),
         ]:
             with self.subTest(field=field, code=code), self.assertRaises(ValidationError) as raised:
-                Candidate.model_validate({**data, "source_digest": "a"*64,
-                                          "edits": {"test.py": [{"before": "old", "after": "PRIVATE"}]}})
+                Candidate.model_validate(data)
             failures = model_rejections(raised.exception)
             self.assertEqual((failures[0].field, failures[0].code), (field, code))
             self.assertLessEqual(len(failures), 4)
             self.assertNotIn("PRIVATE", str(failures))
+
+    def test_derived_manifest_preserves_inventory_and_rejects_missing_or_duplicate_methods(self):
+        source = {"test.py": "class Tests:\n    def test_old(self): pass\n"}
+        task = {**self.task, "write_paths": ["test.py"]}
+        acceptance = "    def test_a(self): assert value() == 1\n"
+        unit = "    def test_new(self): assert value() > 0\n"
+        combined = source["test.py"] + acceptance + unit
+        self.assertEqual(discover_units(task, source, {"test.py": combined}),
+                         [{"test_file": "test.py", "test_case": "test_new"}])
+        for text, code in [(source["test.py"]+unit, "missing_acceptance"),
+                           (combined+acceptance, "duplicate_acceptance"),
+                           (source["test.py"]+acceptance, "missing_unit"),
+                           (combined+unit, "duplicate_definition"),
+                           (combined+"def test_top(): pass\n", "invalid_test_definition"),
+                           (combined.replace("def test_a", "async def test_a"), "invalid_test_definition")]:
+            with self.subTest(code=code), self.assertRaises(EditError) as raised:
+                discover_units(task, source, {"test.py": text})
+            self.assertEqual(raised.exception.rejection.code, code)
 
     def test_cli_parser_distinguishes_incomplete_duplicate_and_missing_responses(self):
         for text, code in [('{"edits":', "incomplete_json"), ('{"edits": {}, "edits": {}}', "duplicate_fields"),
@@ -328,9 +388,13 @@ class DeveloperIntegration(WorkflowFixture):
             self.assertEqual(contract["required_test_files"], ["test_app.py"])
             self.assertEqual(set(contract["allowed_paths"]), {"test_app.py", "app.py"})
             if len(attempts) == 1 and count > 1:
-                return {**answer, "unit_tests": [contract["acceptance_methods"][0]]}
+                tests = answer["edits"]["test_app.py"].split("    def test_type")[0]
+                if count > 1:
+                    tests += "".join(f"    def test_boundary_{i}(self):\n        self.assertEqual(value() + {i}, {i+1})\n"
+                                     for i in range(2, count + 1))
+                return {**answer, "edits": {**answer["edits"], "test_app.py": tests}}
             if len(attempts) == 2 and count > 4:
-                return {"edits": {"PRIVATE": "PRIVATE"}}
+                return {}
             methods = "".join(f"    def test_boundary_{i}(self):\n        self.assertEqual(value() + {i}, {i+1})\n"
                               for i in range(2, count + 1))
             return {**answer, "edits": {**answer["edits"], "test_app.py": answer["edits"]["test_app.py"] + methods}}
@@ -356,14 +420,14 @@ class DeveloperIntegration(WorkflowFixture):
         for index in range(1, expected_attempts):
             self.assertEqual(attempts[index]["validation"], stages[index - 1]["details"]["validation"])
         if count > 1:
-            self.assertEqual(attempts[1]["validation"][0]["code"], "acceptance_overlap")
+            self.assertEqual(attempts[1]["validation"][0]["code"], "missing_unit")
         if count > 4:
             self.assertEqual(attempts[2]["validation"][0]["code"], "missing")
 
     def test_small_contract_keeps_valid_candidate(self):
         self.verify_contract(1, 2, 1)
 
-    def test_medium_contract_recovers_from_overlap(self):
+    def test_medium_contract_recovers_from_missing_unit(self):
         self.verify_contract(3, 2, 2)
 
     def test_large_contract_recovers_without_dropping_checks(self):
@@ -516,6 +580,8 @@ class Case(unittest.TestCase):
         receipt = developer.verify_candidate(grants, task, source, {"test_app.py": test})
         failure = receipt["diagnostic"]["failures"][0]
         self.assertEqual((failure["index"], failure["line"], failure["assertion_index"]), (0, 6, 1))
+        self.assertEqual(failure["assertion_kind"], "excludes")
+        self.assertRegex(failure["assertion_digest"], r"^[a-f0-9]{64}$")
         self.assertFalse(receipt["passed"])
         self.assertNotIn("PRIVATE_SENTINEL", json.dumps(receipt))
 
@@ -535,7 +601,10 @@ class Case(unittest.TestCase):
                 return draft
             if schema == "Candidate":
                 attempts.append(data["failed_candidate"])
-                return {**answer, "edits": {**answer["edits"], "app.py": f"def value(): return {len(attempts)+1}\n"}}
+                extra = "".join(f"    def test_extra_{i}(self):\n        self.assertEqual(value(), 1)\n"
+                                for i in range(2, 6))
+                return {**answer, "edits": {**answer["edits"], "app.py": f"def value(): return {len(attempts)+1}\n",
+                                            "test_app.py": answer["edits"]["test_app.py"] + extra}}
             return answer
 
         self.response = reply

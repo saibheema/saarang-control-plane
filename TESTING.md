@@ -1,6 +1,6 @@
 # Saarang testing readiness
 
-The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 476 distinct tests, including 333 application, 136 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
+The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 484 distinct tests, including 333 application, 144 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
 
 ## Coverage inventory
 
@@ -24,21 +24,22 @@ The original application inventory contained 324 tests across seven suites. The 
 
 ## Independent agent suites
 
-The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 64 tests, including six reviewer and nine Hawkeye tests. The 136 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
+The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 72 tests. The 144 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
 
 Run these commands from the root in a Python 3.11+ environment with `planner/requirements.txt` installed and `SAARANG_PLANNER_DB` pointing to a local PostgreSQL database. Each database test creates and drops a private schema and uses a temporary artifact directory. Use a role permitted to create schemas. A skipped database test is incomplete coverage.
 
 | Suite and exact command | Passed | Contract and negative cases |
 | --- | ---: | --- |
 | Planner and plan mode · `python -m unittest planner.test_planner -v` | 31 | Route preview does not invoke a model. A cyclic draft, invented research source, unsafe Unicode input and unresolved conflicting scope block approval. Defensive login requirements pass. Pinned review commits survive default branch changes and invalid or mismatched commits block handoff. Local pinned reads ignore uncommitted files and deny publication. |
-| Developer · `python -m unittest planner.test_developer -v` | 32 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. Synthetic sandbox failures exercise bounded diagnostics, privacy, attempt exhaustion, cross-run isolation and correction. One-, three- and nine-check contracts cover valid, overlapping and missing manifests, malformed responses, assertion references and transport failure. |
-| Reviewer · `python -m unittest planner.test_reviewer -v` | 11 | Reject missing, unreachable, duplicate and self-comparing assertions. Test stale evidence, invalid findings, bounded retry and a simulated defect report after green tests. |
+| Developer · `python -m unittest planner.test_developer -v` | 35 | Check scoped writes, named tests, retry limits, changed heads and disjoint edits. Real Git merge previews distinguish conflicts without moving refs. Synthetic sandbox failures exercise bounded diagnostics, privacy, attempt exhaustion, cross-run isolation and correction. One-, three- and nine-check contracts cover host-derived metadata, baseline preservation, missing or duplicate tests, malformed responses, assertion references and transport failure. |
+| Reviewer · `python -m unittest planner.test_reviewer -v` | 12 | Recognize assertions in the portable pipe test’s try block. Reject missing, unreachable, duplicate and self-comparing assertions. Test stale evidence, invalid findings, bounded retry and a simulated defect report after green tests. |
 | Tester · `python -m unittest planner.test_tester -v` | 15 | Exercise independent checks, protected regression, scenario filename collisions, invalid scanner output and metric failures. A real scanner checks a synthetic debug configuration. |
 | Delivery · `python -m unittest planner.test_delivery -v` | 14 | Reconcile lost branch and PR responses, check exact candidate edits, ignore self-approval and stale reviews, test dismissal and duplicate feedback, and verify Linear pagination and identity. |
 | Hawkeye · `python -m unittest planner.test_hawkeye -v` | 12 | Require original acceptance IDs, approved workflow and a pinned Ed25519 verifier. Reject unsigned, stale, replayed, modified or incomplete results, including a changed receipt with a recomputed database digest. |
 | Shared memory and grants · `python -m unittest planner.test_memory -v` | 6 | Share scoped episodes, enforce role grants and verify idempotent recording. Reject revoked access and inconsistent event reuse. |
-| Approval continuity · `python -m unittest planner.test_continuity -v` | 6 | Check single use, original owner and approval, history, permissions, exact scope, review and repair proof. |
+| Approval continuity · `python -m unittest planner.test_continuity -v` | 7 | Verify the terminal candidate and failure when attempts run out. Check single use, original owner and approval, history, permissions, exact scope, review and repair proof. |
 | Global lifecycle · `python -m unittest planner.test_e2e -v` | 9 | Check handoffs, approval, exact audit inventory, parallel jobs, recovery and delivery. A hard process exit after a sandbox checkpoint resumes once. A blocked first wave starts no dependent task. |
+| Local export replay · `python -m unittest planner.test_execution -v` | 3 | Exercise correction, independent browser rejection, review and verified recovery with the real store and portable tests. The replay serves fixed synthetic files. Its success verifies the workflow and leaves the live export story pending. |
 
 The global suite checks the approved handoff objects against what each developer actually receives. It compares the persisted wave edits, cumulative acceptance IDs, unit counts, independent scenarios and stage timestamps. It also verifies one simulated delivery and terminal polling. Set `SAARANG_TEST_BROWSER=1` for browser intake and displayed timeline checks. Discovery includes each suite once. The optional Hawkeye API smoke and browser tests are reported separately.
 
