@@ -325,6 +325,10 @@ def extend_export_tests(handoff, source, saved, additions, *, repair=False):
     if ast.dump(tree) != ast.dump(updated_tree):
         raise PermissionError("Saved test methods changed")
     edits = {**saved, test: updated}
+    return export_patch(handoff, source, edits)
+
+
+def export_patch(handoff, source, edits):
     changes = {}
     for path, text in edits.items():
         before = source[path].splitlines(keepends=True)
@@ -380,11 +384,101 @@ status allowlists and all identity checks. Keep both declarations in the planner
     return {**saved, **apply_edits(handoff, saved, Candidate(edits={path: changes}))}
 
 
+def repair_test_boundary(handoff, source, saved, body):
+    """Keep the corrected exporter and every original assertion outside the rejected A09 suffix."""
+    test = "tests/test_portable.py"
+    original = saved[test]
+    lines = original.splitlines(keepends=True)
+    tree = ast.parse(original)
+    exported = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Export")
+    methods = {node.name: node for node in exported.body if isinstance(node, ast.FunctionDef)}
+    names = {c["id"]: c["test_case"] for c in handoff["checks"]}
+    privacy = methods[names["A09"]]
+    start = next(node.lineno for node in privacy.body if isinstance(node, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "held_job" for t in node.targets))
+    if "_export_rejections(" not in "".join(lines[start-1:privacy.end_lineno]):
+        raise PermissionError("Missing rejected browser suffix")
+    extra = ast.parse(textwrap.dedent(body))
+    calls = [n.func.id for n in ast.walk(extra) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    if ("_export_serialize" not in calls or any(name in calls for name in
+            ("_export_rejections", "_export_downloads", "_export_control", "_export_node")) or
+            not all(name in body for name in ("unsafe_stage", "unsafe_status")) or
+            not reviewer.has_assertion(extra)):
+        raise PermissionError("Require two independent serializer rejection cases")
+    lines[start-1:privacy.end_lineno] = [textwrap.indent(textwrap.dedent(body).strip("\n"), "        ") + "\n"]
+    guard = '@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")'
+    if len(exported.decorator_list) != 1 or lines[exported.lineno-2].strip() != guard:
+        raise PermissionError("Unexpected export discovery guard")
+    lines[exported.lineno-2] = '@unittest.skipUnless(shutil.which("node"), "Requires Node")\n'
+    browser_methods = [methods[names[key]] for key in ("A01", "A02", "A05", "A06", "A08")]
+    for method in sorted(browser_methods, key=lambda item: item.lineno, reverse=True):
+        lines.insert(method.lineno - 1, "    " + guard + "\n")
+    ready = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_export_ready")
+    lines.insert(ready.lineno - 1, "@functools.lru_cache(maxsize=1)\n")
+    updated = "".join(lines)
+    compile(updated, test, "exec")
+    return export_patch(handoff, source, {**saved, test: updated})
+
+
+def correct_export_boundary(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved):
+    """Repair only the remaining test defect on a previously corrected exporter."""
+    handoff, source = context["handoff"], context["source"]
+    ui, test = "saarang/ui/app.js", "tests/test_portable.py"
+    candidate = policy.digest(saved)
+    checks = handoff["checks"]
+    with trace.step("check_ui", task_id=task, attempt_number=attempt, reused_candidate=candidate) as step:
+        files = {**source, **saved}
+        code = saved[ui].split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0]
+        if tester.export_preflight(grants, files, code) or tester.export_rejection_probe(quality, files):
+            raise ValueError("Corrected UI failed preflight")
+        browser = tester.browser_evidence(quality, files, checks, inspect_fields=True)
+        step.details.update(downloads=browser["downloads"], completed_fields=browser["fields"])
+        result = tester.export_regression_probe(grants, source, code)
+        step.details["regression"] = result
+        if not result["passed"]:
+            raise ValueError("Corrected UI failed independent regression checks")
+    methods = {m.name: ast.get_source_segment(saved[test], m)
+               for m in ast.walk(ast.parse(saved[test])) if isinstance(m, ast.FunctionDef)}
+    data = {"requirements": handoff["requirements"], "checks": checks, "steps": handoff["steps"],
+            "evidence": context["evidence"], "feedback": context["failed_candidate"],
+            "requested_methods": ["A09"], "current_ui": code, "downloads": browser["downloads"],
+            "existing_methods": {c["id"]: methods[c["test_case"]] for c in checks if c["id"] in ("A05","A09")},
+            "task_feed": trace.memory.task_feed(handoff), "producers": export_sources(source)}
+    instructions = skill + """
+The reviewer rejected the browser-dependent suffix of A09. Return only replacement Python statements
+for that suffix under bodies.A09. The host retains the existing recursive privacy assertions, removes
+the browser suffix beginning at held_job, and applies separate runtime guards. Use the existing snapshot,
+job, event and copy variables. For each of unsafe_stage and unsafe_status, deep-copy the original
+snapshot, mutate just the respective event field to an unapproved value and assert that the real
+_export_serialize(invalid, invalid['jobs'][0]) raises subprocess.CalledProcessError. Use individually
+named self.subTest blocks. A05 already verifies the actual browser alerts and zero downloads. A09 must
+run with Node alone, independently of Playwright. Return only the statements, starting at column zero.
+"""
+    check()
+    with trace.step("compose_tests", task_id=task, attempt_number=attempt, correction=0,
+                    reused_candidate=candidate, handoff_digest=policy.digest(handoff),
+                    input_digest=policy.digest(data), instructions_digest=policy.digest(instructions),
+                    checks=[c["id"] for c in checks], steps=len(data["steps"]), graph_nodes=len(data["evidence"]),
+                    producers=sorted(data["producers"]), model=model.name, effort=effort, repair_keys=["A09"],
+                    episode_ids=[item["id"] for item in data["task_feed"]["episodes"]]) as step:
+        response = model.structured(export_test_schema(["A09"]), instructions, data, effort=effort)
+        step.details["response_digest"] = policy.digest(response.model_dump())
+    if set(response.bodies) != {"A09"}:
+        raise PermissionError("Only the A09 suffix may be repaired")
+    check()
+    with trace.step("check_methods", task_id=task, attempt_number=attempt, reused_candidate=candidate,
+                    requested_methods=["A09"], received_methods=["A09"]) as step:
+        proposal = repair_test_boundary(handoff, source, saved, response.bodies["A09"])
+        return check_export_methods(handoff, source, proposal, grants, context, trace, task, attempt, step)
+
+
 def reuse_export(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved, *, repair=False):
     """Recheck the saved UI, then ask for test additions only. Normal build gates still apply."""
     handoff, source = context["handoff"], context["source"]
     ui, test = "saarang/ui/app.js", "tests/test_portable.py"
     candidate = policy.digest(saved)
+    if repair and "_export_rejections(" in saved[test].split("def test_export_privacy_allowlist_unit", 1)[-1]:
+        return correct_export_boundary(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved)
     if repair:
         saved = repair_export_ui(model, skill, context, effort, trace, task, attempt, saved)
         check()
@@ -441,8 +535,10 @@ attempt 2 for the current evidence. Set the after.checks list to [True, False] a
 two pass and one fail. Assert both the ordered positions and lookup of verdicts by position.
 The original repeated_case_label block is preserved separately. A07 appends a new named block using
 the existing entry and base, with the entire planner_stages list and a distinct timestamp per stage.
-For A09 append the browser rejection cases. The existing browser rejection helper accepts a list of
-snapshots. Do not repeat the existing method or class headers.
+For A09 the approved plan supersedes the general browser guidance above. Append only direct
+serializer rejection checks for unsafe_stage and unsafe_status, independent of Playwright.
+The saved A05 already tests the browser alerts and zero downloads for both conditions.
+Do not repeat the existing method or class headers.
 """
     check()
     with trace.step("compose_tests", task_id=task, attempt_number=attempt, correction=0,
@@ -457,19 +553,24 @@ snapshots. Do not repeat the existing method or class headers.
     with trace.step("check_methods", task_id=task, attempt_number=attempt, reused_candidate=candidate,
                     requested_methods=keys, received_methods=sorted(response.bodies)) as step:
         proposal = extend_export_tests(handoff, source, saved, response.bodies, repair=repair)
-        edits = apply_edits(handoff, source, proposal)
-        units = discover_units(handoff, source, edits)
-        preview = {**handoff, "task_checks_only": True, "unit_tests": units}
-        result = developer.run_suite(grants, preview, source, edits, context["protected_test"],
-                                     ("dev_read", "dev_write", "dev_test"), incremental=True)
-        step.details.update(candidate=result["candidate"], unit_tests=units, test_timings=result["test_timings"])
-        if not result["passed"]:
-            step.details["failure"] = result["diagnostic"]
-            step.details["diagnostic_file"] = save_diagnostic(trace, task, attempt, edits, result["diagnostic"])
-            raise ValueError("Reused candidate failed current checks")
-        if result["acceptance_ids"] != [c["id"] for c in checks] or result["unit_count"] != 1:
-            raise ValueError("Incomplete export verification")
-        step.details["acceptance_ids"] = result["acceptance_ids"]
+        return check_export_methods(handoff, source, proposal, grants, context, trace, task, attempt, step)
+
+
+def check_export_methods(handoff, source, proposal, grants, context, trace, task, attempt, step):
+    checks = handoff["checks"]
+    edits = apply_edits(handoff, source, proposal)
+    units = discover_units(handoff, source, edits)
+    preview = {**handoff, "task_checks_only": True, "unit_tests": units}
+    result = developer.run_suite(grants, preview, source, edits, context["protected_test"],
+                                 ("dev_read", "dev_write", "dev_test"), incremental=True)
+    step.details.update(candidate=result["candidate"], unit_tests=units, test_timings=result["test_timings"])
+    if not result["passed"]:
+        step.details["failure"] = result["diagnostic"]
+        step.details["diagnostic_file"] = save_diagnostic(trace, task, attempt, edits, result["diagnostic"])
+        raise ValueError("Reused candidate failed current checks")
+    if result["acceptance_ids"] != [c["id"] for c in checks] or result["unit_count"] != 1:
+        raise ValueError("Incomplete export verification")
+    step.details["acceptance_ids"] = result["acceptance_ids"]
     return proposal
 
 

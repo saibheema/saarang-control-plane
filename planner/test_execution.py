@@ -148,6 +148,29 @@ class PortableDiscovery(unittest.TestCase):
         self.assertEqual(result[UI], saved[UI])
         self.assertIn("recall", tester.planner_stages({"planner/trace.py": Path("planner/trace.py").read_text()}))
 
+    def test_repair_preserves_ui_and_isolates_browser_methods(self):
+        import ast
+        cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
+        handoff = {"checks": [{"id": key, "test_case": name} for key, name in cases.items()],
+                   "steps": [], "write_paths": [UI, TEST]}
+        source = {path: Path(path).read_text() for path in (UI, TEST)}
+        bodies = dict.fromkeys([*cases, "unit"], "self.assertTrue(_export_serialize(snapshot, job))")
+        bodies["A09"] += "\nheld_job = {}\nself.assertTrue(_export_rejections([held_job]))"
+        saved = {UI: source[UI] + "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n",
+                 TEST: source[TEST] + tester.export_support() + build.export_methods(handoff, bodies)}
+        suffix = ("for name in ('unsafe_stage', 'unsafe_status'):\n"
+                  "    with self.subTest(name=name):\n"
+                  "        self.assertTrue(_export_serialize(snapshot, job))")
+        result = build.apply_edits(handoff, source, build.repair_test_boundary(handoff, source, saved, suffix))
+        self.assertEqual(result[UI], saved[UI])
+        tree = ast.parse(result[TEST])
+        exported = next(cls for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name == "Export")
+        guarded = {m.name for m in exported.body if m.decorator_list}
+        self.assertEqual(guarded, {cases[k] for k in ("A01", "A02", "A05", "A06", "A08")})
+        self.assertNotIn("_export_rejections([held_job])", result[TEST])
+        with self.assertRaises(PermissionError):
+            build.repair_test_boundary(handoff, source, saved, suffix + "\n_export_rejections([])")
+
     def test_python_only_discovery_preserves_baseline(self):
         handoff = {"checks": [{"id": key, "test_case": name} for key, name in CASES.items()],
                    "steps": [], "write_paths": [UI, TEST]}
