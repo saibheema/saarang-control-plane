@@ -22,7 +22,7 @@ class Finding(BaseModel):
                    "missing_test", "source_only_test", "privacy", "other"] = "other"
     condition: Literal["missing_later_id", "malformed_id", "mixed_ids", "repeated_case_label",
                        "superseded_revision", "later_attempt", "cleared_evidence", "phase_order",
-                       "planner_stages", "invalid_timestamp"] | None = None
+                       "planner_stages", "invalid_timestamp", "case_digest", "planned_commit"] | None = None
 
 
 class Verdict(BaseModel):
@@ -38,6 +38,13 @@ class State(TypedDict, total=False):
 
 
 REVIEW_CASES = {
+    "test_export_completed_browser_download": {
+        "case_digest": "Check valid before.case_digest and after.case_digest references on repository evidence.",
+    },
+    "test_export_privacy_allowlist_unit": {
+        "planned_commit": "Check a valid plan.commit with missing evidence. Keep the planned reference "
+                          "separate from observed build evidence and reject unapproved values.",
+    },
     "test_export_revision_and_attempt_isolation": {
         "phase_order": "Compare the same two checks in opposite baseline and candidate order within one build. "
                        "Inspect positional identity across phases, including start and verdict pairs.",
@@ -153,7 +160,9 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
                                            "Return an empty findings list if the change meets the contract. "
                                            "Report only actionable defects in edited files. Give each finding "
                                            "an approved check_id and issue category. For export findings, supply "
-                                           "the matching condition from the schema when applicable. For A07 use "
+                                           "the matching condition from the schema when applicable. For A01 use "
+                                           "case_digest for missing verification digests. For A09 use planned_commit "
+                                           "for a missing planned artifact reference. For A07 use "
                                            "missing_later_id, malformed_id, mixed_ids or planner_stages. "
                                            "For A04 use repeated_case_label, phase_order, superseded_revision, "
                                            "later_attempt or cleared_evidence. For A08 use invalid_timestamp "

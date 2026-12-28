@@ -25,7 +25,9 @@ class ReviewerTests(unittest.TestCase):
     def test_actionable_export_feedback_uses_only_approved_reproductions(self):
         cases = [("A04", "test_export_revision_and_attempt_isolation", "phase_order", "opposite"),
                  ("A07", "test_export_planner_identity_subtests", "planner_stages", "validate"),
-                 ("A08", "test_export_missing_first_planner_id_browser", "invalid_timestamp", "JSON object")]
+                 ("A08", "test_export_missing_first_planner_id_browser", "invalid_timestamp", "JSON object"),
+                 ("A01", "test_export_completed_browser_download", "case_digest", "after.case_digest"),
+                 ("A09", "test_export_privacy_allowlist_unit", "planned_commit", "plan.commit")]
         checks = [dict(id=key, test_case=name, when="Export", expect="Preserve the journal")
                   for key, name, _, _ in cases]
         for key, _, condition, detail in cases:

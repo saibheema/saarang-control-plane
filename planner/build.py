@@ -56,6 +56,12 @@ class ExportRepair(BaseModel):
     planner: StrictStr = Field(min_length=1, max_length=6000)
 
 
+class ExportReferences(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    evidence: StrictStr = Field(min_length=1, max_length=5500)
+    tests: dict[str, StrictStr] = Field(min_length=2, max_length=2)
+
+
 def export_test_schema(requested):
     """Require each requested method on the wire. Keep partial replies available for coverage repair."""
     schema = ExportTests.model_json_schema()
@@ -472,13 +478,95 @@ run with Node alone, independently of Playwright. Return only the statements, st
         return check_export_methods(handoff, source, proposal, grants, context, trace, task, attempt, step)
 
 
+def correct_export_references(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved):
+    """Resolve the remaining review findings without regenerating the verified timeline or phase mapping."""
+    handoff, source = context["handoff"], context["source"]
+    ui, test = "saarang/ui/app.js", "tests/test_portable.py"
+    candidate = policy.digest(saved)
+    checks = handoff["checks"]
+    current = saved[ui]
+    start = current.index("  const planChecks = ", current.index("// BEGIN JOB EXPORT"))
+    end = current.index("  const planner = snapshot.planner_timelines", start)
+    evidence = current[start:end]
+    tree = ast.parse(saved[test])
+    methods = {m.name: m for m in ast.walk(tree) if isinstance(m, ast.FunctionDef)}
+    selected = {c["id"]: methods[c["test_case"]] for c in checks if c["id"] in ("A01", "A09")}
+    data = {"requirements": handoff["requirements"], "checks": checks, "steps": handoff["steps"],
+            "evidence": context["evidence"], "feedback": context["failed_candidate"],
+            "current_section": evidence, "existing_methods": {key: ast.get_source_segment(saved[test], node)
+                                                                for key, node in selected.items()},
+            "task_feed": trace.memory.task_feed(handoff), "producers": export_sources(source),
+            "browser_fixture": tester.EXPORT_BROWSER.split("const results = [];")[0]}
+    instructions = skill + """
+Repair only the two missing safe references identified at review. Return evidence as a replacement
+for current_section and tests as an object of Python method-body additions keyed A01 and A09.
+The prior review cited A01 and A09. The repository verify producer returns case_digest on both
+before and after. Preserve each present lowercase 64-hex case_digest in its own evidence phase.
+The repository plan contains a commit even when evidence is absent. Preserve a valid lowercase
+40-hex plan.commit independently as optional top-level planned_commit. Never invent evidence.base.
+Omit invalid or missing references. Keep the existing fields, privacy allowlists, null evidence,
+verdict arrays, ordering, and the approved separate planned and observed collections.
+Append only statements to each named method. A01 already downloads the completed job with a
+40-character plan.commit of 'a' repeated 40 times. Assert its planned_commit and preserve the
+existing assertions. A09 uses the existing snapshot, job, event and copy variables. Add independent
+named serializer subtests for a planned commit without evidence, valid distinct phase digests and
+rejection of malformed reference values. Verify that missing evidence remains null, and that
+the invalid references cannot appear in the serialized JSON. A09 must remain browser-independent.
+Keep the existing test bodies intact. No extra imports outside methods, no browser calls in A09,
+no additional methods, and no changes beyond the supplied section and test additions.
+"""
+    check()
+    with trace.step("compose_tests", task_id=task, attempt_number=attempt, correction=0,
+                    reused_candidate=candidate, handoff_digest=policy.digest(handoff),
+                    input_digest=policy.digest(data), instructions_digest=policy.digest(instructions),
+                    checks=[c["id"] for c in checks], steps=len(data["steps"]), graph_nodes=len(data["evidence"]),
+                    producers=sorted(data["producers"]), model=model.name, effort=effort,
+                    episode_ids=[item["id"] for item in data["task_feed"]["episodes"]]) as step:
+        result = model.structured(ExportReferences, instructions, data, effort=effort)
+        step.details["response_digest"] = policy.digest(result.model_dump())
+    if set(result.tests) != set(selected):
+        raise PermissionError("Require exactly the assigned reference tests")
+    check()
+    changes = [TextEdit(before=evidence, after=result.evidence.rstrip("\n") + "\n")]
+    updated = apply_edits(handoff, saved, Candidate(edits={ui: changes}))
+    lines = saved[test].splitlines(keepends=True)
+    for key, node in sorted(selected.items(), key=lambda item: item[1].end_lineno, reverse=True):
+        body = textwrap.dedent(result.tests[key]).strip("\n")
+        extra = ast.parse(body)
+        if not reviewer.has_assertion(extra) or (key == "A09" and "_export_serialize(" not in body):
+            raise PermissionError("Missing reference assertions")
+        lines.insert(node.end_lineno, textwrap.indent(body, "        ") + "\n")
+    updated[test] = "".join(lines)
+    proposal = export_patch(handoff, source, updated)
+    with trace.step("check_ui", task_id=task, attempt_number=attempt, reused_candidate=candidate) as step:
+        files = {**source, **updated}
+        code = updated[ui].split("// BEGIN JOB EXPORT\n")[1].split("// END JOB EXPORT")[0]
+        if tester.export_preflight(grants, files, code) or tester.export_rejection_probe(quality, files):
+            raise ValueError("Reference repair failed current UI checks")
+        browser = tester.browser_evidence(quality, files, checks, inspect_fields=True)
+        step.details.update(downloads=browser["downloads"], completed_fields=browser["fields"])
+        probe = tester.export_regression_probe(grants, source, code)
+        step.details["regression"] = probe
+        if not probe["passed"]:
+            raise ValueError("Reference repair failed the A04 or A07 regression")
+    with trace.step("check_methods", task_id=task, attempt_number=attempt, reused_candidate=candidate,
+                    requested_methods=sorted(selected), received_methods=sorted(result.tests)) as step:
+        return check_export_methods(handoff, source, proposal, grants, context, trace, task, attempt, step)
+
+
 def reuse_export(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved, *, repair=False):
     """Recheck the saved UI, then ask for test additions only. Normal build gates still apply."""
     handoff, source = context["handoff"], context["source"]
     ui, test = "saarang/ui/app.js", "tests/test_portable.py"
     candidate = policy.digest(saved)
-    if repair and "_export_rejections(" in saved[test].split("def test_export_privacy_allowlist_unit", 1)[-1]:
-        return correct_export_boundary(model, skill, context, effort, trace, task, attempt, grants, quality, check, saved)
+    if repair:
+        privacy = saved[test].split("def test_export_privacy_allowlist_unit", 1)[-1]
+        if "_export_rejections(" in privacy:
+            return correct_export_boundary(model, skill, context, effort, trace, task, attempt,
+                                           grants, quality, check, saved)
+        if "unsafe_stage" in privacy and "unsafe_status" in privacy:
+            return correct_export_references(model, skill, context, effort, trace, task, attempt,
+                                             grants, quality, check, saved)
     if repair:
         saved = repair_export_ui(model, skill, context, effort, trace, task, attempt, saved)
         check()
