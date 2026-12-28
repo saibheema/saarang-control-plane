@@ -268,7 +268,8 @@ job = dict(id=41, revision=2, task="Control", state="held", attempt=0, ticket="s
            executor="repository", story=True, approval="synthetic")
 snapshot = dict(jobs=[job], events=[], mode="off", runner=True, desktop=True, generation=1,
                 sample="Sample", repository="owner/project", pending_creations=[], linear_retries={})
-self.assertEqual(_export_rejections([snapshot]), [{"alerts": ["Invalid input"], "downloads": 0}])
+inputs = [dict(snapshot, jobs=[dict(job, task=f"Case {i}")]) for i in range(49)]
+self.assertEqual(_export_rejections(inputs), [{"alerts": ["Invalid input"], "downloads": 0}] * len(inputs))
 snapshot["events"] = [dict(id=1, job=41, revision=2, kind="filed", stage="intake",
                            status="accepted", created=1700000001, attempt=0, run_id="a"*64)]
 self.assertEqual(_export_control(snapshot)["job_id"], 41)

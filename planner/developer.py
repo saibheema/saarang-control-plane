@@ -451,7 +451,9 @@ sys.path.insert(0, str(pathlib.Path.cwd()))
 def sandbox(image, data, runner):
     name = "saarang-dev-" + uuid4().hex
     command = [
-        "docker", "run", "--name", name, "--rm", "-i", "--network=none", "--pull=never",
+        # Reap Chromium children and leave headroom for renderer threads under the 64 PID limit.
+        "docker", "run", "--init", "--env", "UV_THREADPOOL_SIZE=1",
+        "--name", name, "--rm", "-i", "--network=none", "--pull=never",
         "--read-only", "--user=65534:65534", "--cap-drop=ALL",
         "--security-opt=no-new-privileges", "--pids-limit=64", "--cpus=1",
         "--memory=512m", "--tmpfs=/work:rw,nosuid,nodev,noexec,size=64m,uid=65534,gid=65534,mode=0700",

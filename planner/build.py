@@ -1,11 +1,14 @@
 """Run an approved plan in isolated developer workspaces, one verified wave at a time."""
 from concurrent.futures import ThreadPoolExecutor
 import ast
+import json
 import os
 import re
 import subprocess
 import time
 import textwrap
+import tempfile
+from pathlib import Path
 
 from langgraph.graph import END, START, StateGraph
 from psycopg import connect
@@ -16,7 +19,7 @@ from typing import Literal, TypedDict
 
 from saarang import project
 
-from . import developer, images, policy, reviewer, router, spec, tester, tools
+from . import developer, images, policy, reviewer, router, spec, tester, tools, versions
 from .memory import Memory
 from .trace import Trace, check_pause
 
@@ -106,6 +109,17 @@ def export_methods(handoff, bodies):
                             check_index=index)
         methods.append(method)
     return "class Export(unittest.TestCase):\n" + "\n\n".join(methods) + "\n"
+
+
+def save_browser_failure(trace, task, attempt, edits, failure):
+    """Keep a private diagnostic copy, never an approved checkpoint or a model input."""
+    folder = versions.root() / "diagnostics"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record = {"run": trace.run_id, "task": task, "attempt": attempt, "edits": edits,
+              "candidate": policy.digest(edits), "failure": failure}
+    with tempfile.NamedTemporaryFile(mode="w", dir=folder, suffix=".json", delete=False) as output:
+        json.dump(record, output)
+    return Path(output.name).name
 
 
 def export_candidate(model, skill, context, effort, trace, task, attempt, grants, quality, check):
@@ -261,8 +275,23 @@ assertion. Never change expected behavior to match an implementation error.
                 preserve_baseline(handoff, source, edits)
                 units = discover_units(handoff, source, edits)
                 preview = {**handoff, "task_checks_only": True, "unit_tests": units}
-                result = developer.run_suite(grants, preview, source, edits, context["protected_test"],
-                                             ("dev_read", "dev_write", "dev_test"), incremental=True)
+                for replay in range(2):
+                    result = developer.run_suite(grants, preview, source, edits, context["protected_test"],
+                                                 ("dev_read", "dev_write", "dev_test"), incremental=True)
+                    if result["passed"]:
+                        break
+                    observation = result["diagnostic"]["failures"][0]
+                    if observation.get("kind") != "timeout" and observation.get("browser_error") not in (
+                            "timeout", "renderer_startup", "navigation_startup"):
+                        break
+                    if replay:
+                        step.details.update(failure=result["diagnostic"], candidate=result["candidate"],
+                                            diagnostic_file=save_browser_failure(
+                                                trace, task, attempt, edits, result["diagnostic"]))
+                        step.finish("failed", "browser_execution")
+                        raise RuntimeError("Repeated browser timeout on the same candidate")
+                    step.details["execution_retry"] = result["diagnostic"]
+                    check()
                 step.details.update(test_timings=result["test_timings"], candidate=result["candidate"],
                                     unit_tests=units)
                 if result["passed"]:
