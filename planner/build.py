@@ -266,8 +266,9 @@ Use the condition to reproduce the issue against the stated acceptance outcome.
 
     end = sections["test_end"]
     support = tester.export_support()
-    test_data = {**common, "implementation": code, "current_ui": product.model_dump(),
-                 "completed_fields": browser["fields"], "test_file": source[test], "helpers": support,
+    test_data = {**common, "current_ui": product.model_dump(),
+                 "completed_fields": browser["fields"], "test_file": source[test],
+                 "helpers": support.split("_EXPORT_BROWSER = ", 1)[0],
                  "unit_name": export_unit(handoff),
                  "downloads": browser["downloads"], "previous_tests": prior.get("tests")}
     prompt = skill + """
@@ -361,7 +362,9 @@ assertion. Never change expected behavior to match an implementation error.
                 failure = result["diagnostic"]
                 index = failure["failures"][0].get("index")
                 test_data["first_method_line"] = len((source[test] + support + "\n").splitlines()) + 1
-                test_data["assembled_methods"] = export_methods(handoff, bodies)
+                methods = ast.parse(export_methods(handoff, bodies)).body[0].body
+                test_data["method_lines"] = {m.name: test_data["first_method_line"] + m.lineno - 1
+                                             for m in methods}
             except EditError as error:
                 failure = error.rejection.model_dump(exclude_none=True)
                 index = error.rejection.check_index

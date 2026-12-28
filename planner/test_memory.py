@@ -69,6 +69,21 @@ class SharedMemory(unittest.TestCase):
         with self.assertRaises(PermissionError):
             Memory(self.db, self.run_id, "reviewer", task_id="T3")
 
+    def test_conversation_is_run_scoped_and_excludes_sibling_edits(self):
+        trace = Trace(self.db, self.run_id)
+        trace.memory = Memory(self.db, self.run_id, "developer", task_id="T1")
+        with trace.step("implement", task_id="T1", model="test-model") as step:
+            step.turn = {"schema": "Candidate", "reply": {"edits": "private content"}}
+        sibling = Memory(self.db, self.run_id, "reviewer", task_id="T2")
+        self.assertNotIn("private content", str(sibling.conversation({})))
+        same = Memory(self.db, self.run_id, "reviewer", task_id="T1")
+        self.assertEqual(same.conversation({})[-1]["reply"]["edits"], "private content")
+        self.assertEqual(Memory(self.db, self.new_run(2), "planner").conversation({}), [])
+        self.db.execute("UPDATE agent_events SET payload='{}' WHERE run_id=%s AND phase='finished'",
+                        (self.run_id,))
+        with self.assertRaises(PermissionError):
+            same.conversation({})
+
     def test_planner_recall_excludes_unrelated_requests_and_current_run(self):
         current = Memory(self.db, self.new_run(2), "planner")
         current.record("start", "preflight", "passed")

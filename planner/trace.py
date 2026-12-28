@@ -106,10 +106,30 @@ class Step:
     status: str = "passed"
     reason: str = "complete"
     details: dict = field(default_factory=dict)
+    reader: object = None
+    turn: dict | None = None
 
     def finish(self, status, reason):
         self.status = status
         self.reason = reason
+
+
+def agent_for(name):
+    actor = "planner"
+    if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "method_feedback", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
+                "restore", "integrate", "merge_preview"):
+        actor = "developer"
+    elif name in ("review", "review_static"):
+        actor = "reviewer"
+    elif name.startswith("test_") or name in ("security_scan", "measure"):
+        actor = "tester"
+    elif name in ("publish", "watch", "recheck"):
+        actor = "delivery"
+    elif name in ("approve", "clarify"):
+        actor = "owner"
+    elif name == "hawkeye":
+        actor = "hawkeye"
+    return actor
 
 
 class Trace:
@@ -120,19 +140,35 @@ class Trace:
 
     def recover(self):
         """Called only after the CLI owns the run's advisory lock."""
-        self.db.execute("""UPDATE planner_steps SET status='stopped',reason='interrupted_process',
-                           finished_at=clock_timestamp() WHERE run_id=%s AND status='running'""",
-                        (self.run_id,))
+        with self.db.transaction():
+            rows = self.db.execute("""UPDATE planner_steps SET status='stopped',reason='interrupted_process',
+                                finished_at=clock_timestamp() WHERE run_id=%s AND status='running'
+                                RETURNING id,step,task_id""", (self.run_id,)).fetchall()
+            for row in rows:
+                self.event(row["id"], row["step"], row["task_id"], "finished",
+                           {"status": "stopped", "reason": "interrupted_process"})
+
+    def event(self, step_id, name, task_id, phase, payload):
+        from . import policy
+        actor = agent_for(name)
+        body = {"step": name, **payload}
+        # Serialize short appends within a run so an SSE cursor cannot skip a late commit.
+        self.db.execute("SELECT id FROM planner_runs WHERE id=%s FOR UPDATE", (self.run_id,))
+        self.db.execute("""INSERT INTO agent_events(run_id,step_id,phase,agent,task_id,payload,digest)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                        (self.run_id, step_id, phase, actor, task_id, Jsonb(body), policy.digest(body)))
 
     @contextmanager
     def step(self, name, *, task_id=None, **details):
-        row = self.db.execute("""
-            INSERT INTO planner_steps(run_id,step,task_id,attempt,exit_criteria,details)
-            SELECT %s,%s,%s,coalesce(max(attempt),0)+1,%s,%s
-            FROM planner_steps WHERE run_id=%s AND step=%s AND task_id IS NOT DISTINCT FROM %s
-            RETURNING id""", (self.run_id, name, task_id, EXITS[name], Jsonb(details),
-                              self.run_id, name, task_id)).fetchone()
-        record = Step(details=details)
+        with self.db.transaction():
+            row = self.db.execute("""
+                INSERT INTO planner_steps(run_id,step,task_id,attempt,exit_criteria,details)
+                SELECT %s,%s,%s,coalesce(max(attempt),0)+1,%s,%s
+                FROM planner_steps WHERE run_id=%s AND step=%s AND task_id IS NOT DISTINCT FROM %s
+                RETURNING id""", (self.run_id, name, task_id, EXITS[name], Jsonb(details),
+                                  self.run_id, name, task_id)).fetchone()
+            self.event(row["id"], name, task_id, "started", {"status": "running"})
+        record = Step(details=details, reader=self.memory)
         token = active_step.set(record)
         try:
             yield record
@@ -160,6 +196,15 @@ class Trace:
                                 (record.status, record.reason, Jsonb(record.details), row["id"]))
                 if self.memory:
                     self.memory.record_step(row["id"])
+                event = {"status": record.status, "reason": record.reason}
+                for key in ("model", "capability", "candidate", "acceptance_ids", "failed_check_ids",
+                            "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
+                            "request_bytes", "reply_digest", "decision"):
+                    if key in record.details:
+                        event[key] = record.details[key]
+                if record.turn is not None:
+                    event["turn"] = record.turn
+                self.event(row["id"], name, task_id, "finished", event)
 
 
 def history(db, scope, job, *, run_id=None, task_id=None):
@@ -182,20 +227,7 @@ def history(db, scope, job, *, run_id=None, task_id=None):
     timeline = []
     for step in steps:
         name = step["step"]
-        actor = "planner"
-        if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "method_feedback", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
-                    "restore", "integrate", "merge_preview"):
-            actor = "developer"
-        elif name in ("review", "review_static"):
-            actor = "reviewer"
-        elif name.startswith("test_") or name in ("security_scan", "measure"):
-            actor = "tester"
-        elif name in ("publish", "watch", "recheck"):
-            actor = "delivery"
-        elif name in ("approve", "clarify"):
-            actor = "owner"
-        elif name == "hawkeye":
-            actor = "hawkeye"
+        actor = agent_for(name)
         entry = {**context, "stage": name, "agent": actor, "task_id": step["task_id"], "attempt": step["attempt"]}
         key = f"step:{step['id']}"
         timeline.append({**entry, "id": key + ":start", "timestamp": step["started_at"], "status": "running"})
@@ -219,19 +251,41 @@ def history(db, scope, job, *, run_id=None, task_id=None):
     return result
 
 
-def for_jobs(scope, jobs):
-    """Read only the current repository, ticket and revision from the configured planner."""
+def read_connection():
     import os
     import psycopg
     from psycopg.conninfo import conninfo_to_dict
     from psycopg.rows import dict_row
 
-    result = {}
-    summaries = {}
     url = os.environ["SAARANG_PLANNER_DB"]
     options = conninfo_to_dict(url).get("options", "")
     options += " -c default_transaction_read_only=on -c statement_timeout=2000"
-    with psycopg.connect(url, row_factory=dict_row, connect_timeout=2, options=options) as db:
+    return psycopg.connect(url, row_factory=dict_row, connect_timeout=2, options=options)
+
+
+def event_page(db, scope, job, run_id, after):
+    """Read a single ordered SSE page. Model replies and private source stay in PostgreSQL."""
+    from . import policy
+    grants = policy.resolve(db, scope, job["repository"])
+    policy.require(grants, "trace", "script")
+    if not db.execute("""SELECT 1 FROM planner_runs WHERE id=%s AND scope=%s AND request_id=%s
+                       AND revision=%s""", (run_id, scope, job["id"], job["revision"])).fetchone():
+        raise PermissionError("Unknown run for this revision")
+    if after and not db.execute("SELECT 1 FROM agent_events WHERE run_id=%s AND id=%s",
+                                (run_id, after)).fetchone():
+        raise PermissionError("Cursor outside this run")
+    return db.execute("""
+        SELECT id, run_id, step_id, agent, task_id, phase, created_at::text AS timestamp,
+               payload - 'turn' AS progress, payload ? 'turn' AS has_reply
+        FROM agent_events WHERE run_id=%s AND id>%s ORDER BY id LIMIT 100
+        """, (run_id, after)).fetchall()
+
+
+def for_jobs(scope, jobs):
+    """Read only the current repository, ticket and revision from the configured planner."""
+    result = {}
+    summaries = {}
+    with read_connection() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         repository = db.execute("SELECT repository FROM scopes WHERE id=%s", (scope,)).fetchone()
         for job in jobs:

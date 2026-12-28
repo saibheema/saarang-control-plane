@@ -89,3 +89,52 @@ class Memory:
                 "handoff_step_id": row["id"], "handoff_digest": row["digest"],
                 "episodes": [{key: item[key] for key in ("id", "step_id", "agent", "action", "outcome")}
                              for item in episodes]}
+
+    def conversation(self, data):
+        """Resolve this run's turns for the host. A sibling's private edits stay in its task."""
+        self.require("memory_read")
+        rows = self.db.execute("""
+            SELECT id,step_id,agent,task_id,payload,digest FROM agent_events
+            WHERE run_id=%s AND phase='finished' ORDER BY id
+            """, (self.run_id,)).fetchall()
+        history = []
+        for row in rows:
+            payload = row["payload"]
+            if policy.digest(payload) != row["digest"]:
+                raise PermissionError("Changed conversation event")
+            item = {key: row[key] for key in ("id", "step_id", "agent", "task_id")}
+            item.update(step=payload["step"], status=payload["status"], reason=payload["reason"])
+            turn = payload.get("turn")
+            if turn:
+                item.update(schema=turn["schema"], model=payload["model"])
+                if "capability" in payload:
+                    item["capability"] = payload["capability"]
+                if self.agent == "tester" or row["task_id"] in (None, self.task_id):
+                    item["reply"] = self.project_reply(turn, data)
+            elif payload["step"] in ("check_ui", "check_methods", "sandbox", "browser_gate", "test_wave",
+                                     "test_browser", "test_scenarios", "handoff", "approve", "clarify"):
+                item.update({k: payload[k] for k in ("candidate", "acceptance_ids", "failed_check_ids",
+                                                     "handoff_digest", "spec_hash") if k in payload})
+            else:
+                continue
+            history.append(item)
+        return history
+
+    def project_reply(self, turn, data):
+        """Reference values already supplied in this request instead of repeating entire files."""
+        reply = turn["reply"]
+        schema = turn["schema"]
+        for field in ("draft", "triage", "current_ui", "previous_ui"):
+            if reply == data.get(field):
+                return {"provided_as": field}
+        if schema == "NativeDraft" and self.agent != "planner":
+            # Required checks are already in the handoff. Preserve the planner's reasoning and links.
+            return {k: reply[k] for k in ("goal", "problem", "solution", "decisions", "exclusions",
+                                         "scenarios", "test_boundary")}
+        if schema == "Verdict" and self.agent == "developer":
+            # Keep the reviewer's untrusted prose out of the developer's instructions.
+            return {"findings": [{k: f[k] for k in ("check_id", "issue", "condition", "path", "line")}
+                                  for f in reply["findings"]]}
+        if schema == "ExportTests" and reply["bodies"] == data.get("previous_tests"):
+            return {"provided_as": "previous_tests"}
+        return reply

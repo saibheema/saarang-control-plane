@@ -102,6 +102,11 @@ class ReviewIntegration(WorkflowFixture):
             answer = respond(schema, data)
             if schema == "Candidate":
                 attempts.append(data["failed_candidate"])
+                if len(attempts) == 2:
+                    review = next(e for e in data["conversation"] if e.get("schema") == "Verdict")
+                    self.assertEqual(review["status"], "blocked")
+                    self.assertEqual(review["reply"]["findings"][0]["line"], 1)
+                    self.assertNotIn("PRIVATE_SYNTHETIC_REVIEW", str(data["conversation"]))
                 if len(attempts) == 1:
                     return {**answer, "edits": {**EDITS, "app.py": "def value(quantity=1): return 1\n"}}
             if schema == "Verdict" and len(attempts) == 1:

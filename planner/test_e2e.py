@@ -3,6 +3,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from collections import Counter
 from datetime import datetime
 from unittest.mock import patch
@@ -16,15 +19,55 @@ from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 
 class Lifecycle(WorkflowFixture):
+    def test_event_stream_resumes_within_the_current_ticket(self):
+        from saarang.server import create_server
+        self.plan()
+        run = self.trace()["run_id"]
+        with patch.dict(os.environ, SAARANG_PLANNER_SCOPE="repo"):
+            server = create_server(self.journal)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.runner.close)
+        self.addCleanup(server.shutdown)
+        url = f"{server.origin}/planner/events?job={self.job}&run={run}"
+        auth = {"Authorization": "Bearer " + server.token}
+
+        def read(after):
+            request = Request(url, headers={**auth, "Last-Event-ID": str(after)})
+            with urlopen(request, timeout=5) as response:
+                self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+                self.assertEqual(response.readline(), b"retry: 1000\n")
+                response.readline()
+                event_id = int(response.readline().split(b": ")[1])
+                phase = response.readline().decode().strip().split(": ")[1]
+                data = json.loads(response.readline().split(b": ", 1)[1])
+                self.assertEqual((data["run_id"], data["id"], data["phase"]), (run, event_id, phase))
+                self.assertNotIn("turn", data["progress"])
+                return event_id
+
+        events = self.db.execute("SELECT id FROM agent_events WHERE run_id=%s ORDER BY id", (run,)).fetchall()
+        self.assertEqual(read(0), events[0]["id"])
+        self.assertEqual(read(events[0]["id"]), events[1]["id"])
+        with self.assertRaises(HTTPError) as rejected:
+            read(events[-1]["id"] + 1)
+        self.assertEqual(rejected.exception.code, 403)
+        with self.assertRaises(HTTPError) as unauthorized:
+            urlopen(url, timeout=5)
+        self.assertEqual(unauthorized.exception.code, 403)
+
     def test_lifecycle(self):
         self.clarify = self.retry = True
         respond = self.response
         feeds = {}
+        conversations = {}
 
         def capture(schema, data):
             if schema in ("Candidate", "Verdict", "Scenarios"):
                 feed = data["task_feeds"][0] if schema == "Scenarios" else data["task_feed"]
                 feeds[schema] = feed
+                conversations[schema] = {e.get("schema"): e for e in data["conversation"]}
             return respond(schema, data)
 
         self.response = capture
@@ -42,6 +85,11 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual(build["delivery"]["status"], "awaiting_review")
         self.assertEqual(build["edits"], EDITS)
         self.assertTrue(build["metrics"][0]["passed"])
+        self.assertEqual(conversations["Candidate"]["NativeDraft"]["reply"]["decisions"], DRAFT["decisions"])
+        self.assertIn("edits", conversations["Verdict"]["Candidate"]["reply"])
+        self.assertEqual(conversations["Scenarios"]["Verdict"]["reply"]["findings"], [])
+        self.assertIn("NativeDraft", conversations["Scenarios"])
+        self.assertIn("Candidate", conversations["Scenarios"])
         for schema, action in (("Candidate", "implement"), ("Verdict", "sandbox"), ("Scenarios", "review")):
             feed = feeds[schema]
             self.assertEqual((feed["run_id"], feed["spec_hash"], feed["task_id"]),

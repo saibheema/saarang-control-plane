@@ -117,8 +117,15 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
             limits = {path: len(text.splitlines()) for path, text in edits.items()}
             feed = trace.memory.task_feed(handoff)
             step.details["episode_ids"] = [item["id"] for item in feed["episodes"]]
-            context = {"handoff": handoff, "source": source, "edits": edits, "line_limits": limits,
+            review_source = source
+            if receipt.get("browser"):
+                from .build import export_sources
+                # Compare the two edited files against their originals and the actual data producers.
+                review_source = {path: source[path] for path in edits}
+            context = {"handoff": handoff, "source": review_source, "edits": edits, "line_limits": limits,
                        "task_feed": feed, "receipt": receipt}
+            if receipt.get("browser"):
+                context["producers"] = export_sources(source)
             if retry:
                 context["correction"] = state["correction"]
             try:

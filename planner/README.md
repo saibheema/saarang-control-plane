@@ -94,6 +94,21 @@ an executed test. A stop in the planner does not cancel work in other services.
 
 ## Shared task memory
 
+The host records step starts and finishes in PostgreSQL `agent_events`. The JSONB payload
+holds the validated reply, input field names, request digest and recalled event IDs. Model
+calls use the run’s ordered history, including earlier attempts. The host supplies the
+approved task, resolves references and avoids resending identical content already present
+in the request. The tester can inspect all tasks in its wave. Other task agents receive
+only their own task’s replies and shared planning decisions. Developer feedback uses
+validated review fields. The database contains structured work products, so protect it
+with the same access and retention rules as the source repository.
+
+For live progress, send an authenticated GET to `/planner/events?job=42&run=<run-id>`
+with the same Bearer header as `/snapshot`. Each SSE frame has an event ID, a `started`
+or `finished` phase and JSON progress metadata. Reconnect with `Last-Event-ID` to receive
+only later events. The server checks the current job revision, repository, scope and
+cursor on every page. The stream carries references and status without model replies.
+
 Run `python -m planner install-skills <repo-scope>` to install the SQL schema and planner grants.
 The planner recalls prior episodes for the same repository and request after preflight, before
 the first model call. Recall excludes the current run and future revisions. The spec records

@@ -689,6 +689,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
         retry = state.get("retry", False)
         model = tools.Model({"name": settings.get("name", tools.DEFAULT_MODEL)})
         with trace.step("test_design", candidate=candidate, model=model.name, skills=versions) as step:
+            step.reader = memories[tasks[0]]
             contracts = [{key: task[key] for key in ("task", "action", "requirements", "checks", "read_paths")}
                          for task in handoffs]
             feeds = [memories[task["task"]].task_feed(task) for task in handoffs]

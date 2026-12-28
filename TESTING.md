@@ -1,6 +1,6 @@
 # Saarang testing readiness
 
-The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 500 distinct tests, including 333 application, 160 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
+The local synthetic workflows are ready for hands-on acceptance. The expanded inventory has 502 distinct tests, including 333 application, 162 agent and integration tests, and seven intake tests. Codex CLI is the only supported coding agent. The tests replay its structured output and use an in-memory GitHub fixture. A successful simulated PR proves the local delivery state machine, with no external publication.
 
 ## Coverage inventory
 
@@ -24,7 +24,7 @@ The original application inventory contained 324 tests across seven suites. The 
 
 ## Independent agent suites
 
-The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 88 tests. The 160 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
+The 412-test baseline included 72 agent and integration tests. The expanded inventory adds 90 tests. The 162 tests below run independently or together with discovery. Shared fixture modules supply the synthetic repository, mocked Codex responses, in-memory GitHub transport and database setup. They contain no discoverable tests.
 
 Run these commands from the root in a Python 3.11+ environment with `planner/requirements.txt` installed and `SAARANG_PLANNER_DB` pointing to a local PostgreSQL database. Each database test creates and drops a private schema and uses a temporary artifact directory. Use a role permitted to create schemas. A skipped database test is incomplete coverage.
 
@@ -36,9 +36,9 @@ Run these commands from the root in a Python 3.11+ environment with `planner/req
 | Tester · `python -m unittest planner.test_tester -v` | 15 | Exercise independent checks, protected regression, scenario filename collisions, invalid scanner output and metric failures. A real scanner checks a synthetic debug configuration. |
 | Delivery · `python -m unittest planner.test_delivery -v` | 14 | Reconcile lost branch and PR responses, check exact candidate edits, ignore self-approval and stale reviews, test dismissal and duplicate feedback, and verify Linear pagination and identity. |
 | Hawkeye · `python -m unittest planner.test_hawkeye -v` | 12 | Require original acceptance IDs, approved workflow and a pinned Ed25519 verifier. Reject unsigned, stale, replayed, modified or incomplete results, including a changed receipt with a recomputed database digest. |
-| Shared memory and grants · `python -m unittest planner.test_memory -v` | 6 | Share scoped episodes, page by episode ID, enforce role grants and verify idempotent recording. Reject revoked access and inconsistent event reuse. |
+| Shared memory and grants · `python -m unittest planner.test_memory -v` | 7 | Share scoped episodes, page by episode ID, enforce role grants and verify idempotent recording. Reject revoked access, changed event content and cross-task disclosure. |
 | Approval continuity · `python -m unittest planner.test_continuity -v` | 9 | Verify the terminal candidate and failure when attempts run out. Check single use, original owner and approval, history, permissions, exact scope, review and repair proof. |
-| Global lifecycle · `python -m unittest planner.test_e2e -v` | 9 | Check handoffs, approval, exact audit inventory, parallel jobs, recovery and delivery. A hard process exit after a sandbox checkpoint resumes once. A blocked first wave starts no dependent task. |
+| Global lifecycle · `python -m unittest planner.test_e2e -v` | 10 | Check role conversations, authenticated SSE resume, handoffs, approval, audit inventory, parallel jobs, recovery and delivery. A hard process exit after a sandbox checkpoint resumes once. A blocked first wave starts no dependent task. |
 | Local export replay · `python -m unittest planner.test_execution -v` | 9 | Exercise composed UI and test responses, bounded browser feedback across attempts, timeout recovery, browser rejection before review, missing checkpoint evidence and verified recovery with the real store and portable tests. The replay serves fixed synthetic files. It checks same-candidate A06 replay and simultaneous feedback for a browser control failure and a missing unit fixture. |
 
 The global suite checks the approved handoff objects against what each developer actually receives. It compares the persisted wave edits, cumulative acceptance IDs, unit counts, independent scenarios and stage timestamps. It also verifies one simulated delivery and terminal polling. Set `SAARANG_TEST_BROWSER=1` for browser intake and displayed timeline checks. Discovery includes each suite once. The optional Hawkeye API smoke and browser tests are reported separately.

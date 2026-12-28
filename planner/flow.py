@@ -1,4 +1,5 @@
 """Post-intake planner. The graph ends at a validated draft or a blocking question."""
+import ast
 from functools import wraps
 from typing import TypedDict
 from urllib.parse import urlparse
@@ -136,6 +137,26 @@ class Planner:
     def recall(self, state):
         return {"episodes": self.trace.memory.recall()}
 
+    def planning_sources(self, state):
+        sources = state["sources"]
+        if "export_contract" not in self.route["skills"] or "saarang/ui/app.js" not in sources:
+            return {"approved_sources": sources}
+        # Keep all pinned paths in the plan and full files in the checkpoint. Only send
+        # the UI, tests, fixtures and the functions producing the exported records.
+        complete = {"saarang/ui/app.js", "saarang/ui/index.html", "tests/test_portable.py",
+                    "saarang/audit.py", "saarang/fixture.py"}
+        producers = {"saarang/store.py": {"snapshot", "approval", "record_check", "verification_summary"},
+                     "saarang/project.py": {"plan", "build", "verify", "suite_digest"},
+                     "planner/trace.py": {"history"}, "saarang/server.py": {"snapshot"}}
+        selected = {path: sources[path] for path in complete if path in sources}
+        for path, names in producers.items():
+            if path in sources:
+                text = sources[path]
+                selected[path] = "\n\n".join(ast.get_source_segment(text, node) for node in ast.walk(ast.parse(text))
+                                                if isinstance(node, ast.FunctionDef) and node.name in names)
+        return {"approved_sources": selected, "approved_paths": sorted(sources),
+                "source_excerpts": sorted(producers.keys() & sources.keys())}
+
     def review(self, state):
         handoff = bool(state.get("draft"))
         name = "handoff_review" if handoff else "intake_review"
@@ -145,7 +166,7 @@ class Planner:
         data = {"inputs": state["inputs"], "kind": self.request.kind, "prior_episodes": state["episodes"]}
         if handoff:
             data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
-                        approved_sources=state["sources"], task_order=state["task_order"])
+                        task_order=state["task_order"], **self.planning_sources(state))
         review = self.model_call(name, self.model.review, skill, data)
         if (review.status == "pass") != (not review.findings):
             raise ValueError("Invalid review decision")
@@ -198,7 +219,7 @@ class Planner:
         instructions = self.instructions("triage")
         outcome = self.model_call("triage", self.model.triage, instructions, {
             "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
-            "approved_sources": state["sources"],
+            **self.planning_sources(state),
             "memory": state["memory"], "prior_episodes": state["episodes"], "feedback": state.get("feedback", []),
             "extension_results": state.get("extension_results", {})
         })
@@ -258,7 +279,7 @@ class Planner:
         skills.append(self.instructions("draft"))
         context = {
             "inputs": state["inputs"], "kind": self.request.kind, "graph": state["graph"],
-            "approved_sources": state["sources"],
+            **self.planning_sources(state),
             "triage": state["triage"],
             "extension_results": state.get("extension_results", {}),
             "review_feedback": state.get("feedback", []),

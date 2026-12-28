@@ -50,7 +50,7 @@ class Routing(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with audit.step("model", capability="specs"):
                 raise RuntimeError("private payload")
-        args = db.execute.call_args.args[1]
+        args = next(call.args[1] for call in db.execute.call_args_list if "UPDATE planner_steps SET status" in call.args[0])
         self.assertEqual(args[:2], ("failed", "RuntimeError"))
         self.assertNotIn("private payload", str(db.execute.call_args_list))
 

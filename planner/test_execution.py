@@ -283,7 +283,9 @@ self.assertEqual(len(_export_rejections([snapshot, {}])), 2)"""
                 self.assertIn("def _export_serialize", data["helpers"])
                 self.assertEqual(data["completed_fields"], {"planned_commit": True, "input_base": False,
                                                             "output_base": False, "output_candidate": True})
-                self.assertEqual("\n".join(data["current_ui"]["functions"]), data["implementation"])
+                self.assertIn("function serializeJobExport", data["current_ui"]["functions"][0])
+                self.assertNotIn("implementation", data)
+                self.assertNotIn("_EXPORT_BROWSER = ", data["helpers"])
                 self.assertEqual(data["unit_name"], "test_export_filed_attempt_zero_unit")
                 if "repair_keys" in data:
                     if multiple_errors:

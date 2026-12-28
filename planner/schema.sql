@@ -156,6 +156,21 @@ CREATE TABLE IF NOT EXISTS planner_steps (
 );
 CREATE INDEX IF NOT EXISTS planner_steps_run_order ON planner_steps(run_id,id);
 
+-- A step's progress and its validated model reply share a single durable event stream.
+CREATE TABLE IF NOT EXISTS agent_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id text NOT NULL REFERENCES planner_runs(id),
+    step_id bigint NOT NULL REFERENCES planner_steps(id),
+    phase text NOT NULL CHECK (phase IN ('started','finished')),
+    agent text NOT NULL,
+    task_id text,
+    payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
+    digest text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (step_id, phase)
+);
+CREATE INDEX IF NOT EXISTS agent_events_run_order ON agent_events(run_id,id);
+
 -- The run supplies repository, request and revision. Keep the episode small and
 -- reference the original step instead of copying its details or model inputs.
 CREATE TABLE IF NOT EXISTS agent_memory (
