@@ -306,6 +306,17 @@ retry receives those facts and the approved source. Raw output, exception messag
 replacement text stay out of the retry. Missing or malformed reports are recorded as failures.
 The original attempt limit still applies.
 
+Each developer request includes the exact writable paths and assigned acceptance methods.
+Return a single JSON object with `edits` (complete changed file contents) and `unit_tests`
+(one to thirty distinct new unittest methods in the edited assigned test files). Existing
+methods, acceptance methods and missing definitions cannot satisfy the additional unit
+requirement. Each proposal counts as one attempt. A rejected proposal records up to four
+safe codes with the affected field and optional manifest index or JSON position. The next
+attempt gets those codes and any preceding sandbox failure. Transport failures stop the run
+separately. An assertion may include a zero-based ordinal within the named test, when the
+host can match one assertion to that line. Ambiguous locations have no ordinal.
+Structured output is validated locally against the response schema and the approved handoff.
+
 The reviewer graph first checks for changed existing tests and missing assertions. It then
 reviews the exact tested candidate against the task, source and requirements. Findings must
 identify a changed file and line. A finding blocks the wave. The reviewer cannot edit files.

@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from .build import Build, Candidate
+from pydantic import ValidationError
+from saarang import project
+from .build import Build, Candidate, UnitManifestError, model_rejections
 from .workflow_fixture import WorkflowFixture
 from . import router, spec, developer, images, policy, trace
 
@@ -51,6 +53,59 @@ class Builder(unittest.TestCase):
                        {"edits": {"left.py": "text"}}):
             with self.assertRaises(ValueError):
                 Candidate.model_validate(output)
+
+    def test_manifest_reasons_are_specific_and_do_not_echo_untrusted_fields(self):
+        task = {**self.task, "write_paths": ["left.py", "test.py"]}
+        unit = {"test_file": "test.py", "test_case": "test_extra"}
+        source = {"test.py": "def test_old(): pass\n"}
+        edits = {"test.py": "def test_extra(): pass\n"}
+        for manifest, changed, code in [
+            ([], edits, "empty"),
+            ([unit, unit], edits, "duplicate_unit"),
+            (task["checks"], edits, "acceptance_overlap"),
+            ([{**unit, "test_file": "PRIVATE.py"}], edits, "unit_file_outside_assignment"),
+            ([unit], {"left.py": "changed"}, "unit_file_not_edited"),
+            ([{**unit, "test_case": "test_old"}], edits, "existing_unit"),
+            ([unit], {"test.py": "pass"}, "unit_not_defined"),
+            ([unit], {"test.py": edits["test.py"] * 2}, "duplicate_definition"),
+            ([unit], {"test.py": "def incomplete("}, "invalid_test_syntax"),
+        ]:
+            with self.subTest(code=code), self.assertRaises(UnitManifestError) as raised:
+                Build.validate_units(task, manifest, changed, source)
+            self.assertEqual(raised.exception.rejection.code, code)
+            self.assertNotIn("PRIVATE", raised.exception.rejection.model_dump_json())
+        Build.validate_units(task, [unit], edits, source)
+
+    def test_schema_errors_are_bounded_and_never_copy_model_values(self):
+        for data, field, code in [
+            ({"edits": {"test.py": "PRIVATE"}}, "unit_tests", "missing"),
+            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": []}, "unit_tests", "empty"),
+            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{"test_file": "test.py"}]}, "test_case", "missing"),
+            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{"test_file": "test.py", "test_case": "PRIVATE"}]},
+             "test_case", "invalid_name"),
+            ({"edits": {"test.py": "PRIVATE"}, "unit_tests": [{}] * 20}, "test_file", "missing"),
+        ]:
+            with self.subTest(field=field, code=code), self.assertRaises(ValidationError) as raised:
+                Candidate.model_validate(data)
+            failures = model_rejections(raised.exception)
+            self.assertEqual((failures[0].field, failures[0].code), (field, code))
+            self.assertLessEqual(len(failures), 4)
+            self.assertNotIn("PRIVATE", str(failures))
+
+    def test_cli_parser_distinguishes_incomplete_duplicate_and_missing_responses(self):
+        for text, code in [('{"edits":', "incomplete_json"), ('{"edits": {}, "edits": {}}', "duplicate_fields"),
+                           ("PRIVATE", "invalid_json"), (None, "missing_message")]:
+            events = [{"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 2}}]
+            if text is not None:
+                events.insert(0, {"item": {"type": "agent_message", "text": text}})
+            result = subprocess.CompletedProcess([], 0, "\n".join(map(json.dumps, events)))
+            with self.subTest(code=code), patch.object(project, "run", return_value=result), \
+                    patch.object(project.shutil, "which", return_value="codex"), \
+                    self.assertRaises(project.InvalidModelOutput) as raised:
+                project.model("synthetic", lambda: True, None)
+            report = model_rejections(raised.exception)[0]
+            self.assertEqual((report.category, report.code), ("response", code))
+            self.assertNotIn("PRIVATE", report.model_dump_json())
 
     def test_router_escalation_and_limits(self):
         context = {"security": False, "complex": False, "api": True}
@@ -210,6 +265,83 @@ class Builder(unittest.TestCase):
 
 
 class DeveloperIntegration(WorkflowFixture):
+    def verify_contract(self, count, budget, expected_attempts):
+        """Run one task through the real CLI, with deterministic model fixtures and no publication."""
+        respond = self.response
+        attempts = []
+
+        def reply(schema, data):
+            answer = respond(schema, data)
+            if schema == "NativeDraft":
+                draft = json.loads(json.dumps(answer))
+                task = draft["tasks"][0]
+                for i in range(2, count + 1):
+                    case = {**draft["acceptance"][0], "id": f"A{i}", "test_case": f"test_boundary_{i}"}
+                    task["checks"].append(case["id"])
+                    draft["acceptance"].append(case)
+                return draft
+            if schema != "Candidate":
+                return answer
+            attempts.append(data["failed_candidate"])
+            contract = data["output_contract"]
+            self.assertEqual(len(contract["acceptance_methods"]), count)
+            self.assertEqual(contract["required_test_files"], ["test_app.py"])
+            self.assertEqual(set(contract["allowed_paths"]), {"test_app.py", "app.py"})
+            if len(attempts) == 1 and count > 1:
+                return {**answer, "unit_tests": [contract["acceptance_methods"][0]]}
+            if len(attempts) == 2 and count > 4:
+                return {"edits": {"PRIVATE": "PRIVATE"}}
+            methods = "".join(f"    def test_boundary_{i}(self):\n        self.assertEqual(value() + {i}, {i+1})\n"
+                              for i in range(2, count + 1))
+            return {**answer, "edits": {**answer["edits"], "test_app.py": answer["edits"]["test_app.py"] + methods}}
+
+        self.response = reply
+        plan = self.plan()
+        handoff = plan["spec"]["execution"]["waves"][0]["handoffs"][0]
+        self.assertEqual(len(handoff["checks"]), count)
+        self.assertEqual(handoff["max_attempts"], budget)
+        self.approve(plan["hash"])
+        result = self.cli("build", "repo", self.job, plan["hash"], "--db", self.journal)
+        self.assertEqual(len(attempts), expected_attempts)
+        self.assertEqual(result["status"], "verified")
+        self.assertTrue(result["reviews"][0]["passed"])
+        self.assertEqual(result["verification"][0]["acceptance_ids"], [f"A{i}" for i in range(1, count + 1)])
+        self.assertEqual(result["verification"][0]["unit_count"], 1)
+        self.assertEqual(self.repo.writes, [])
+        steps = self.trace()["steps"]
+        stages = [s for s in steps if s["step"] == "implement"]
+        self.assertEqual(len(stages), expected_attempts)
+        self.assertEqual(len([s for s in steps if s["step"] == "sandbox"]), 1)
+        self.assertNotIn("PRIVATE", json.dumps([attempts, steps]))
+        for index in range(1, expected_attempts):
+            self.assertEqual(attempts[index]["validation"], stages[index - 1]["details"]["validation"])
+        if count > 1:
+            self.assertEqual(attempts[1]["validation"][0]["code"], "acceptance_overlap")
+        if count > 4:
+            self.assertEqual(attempts[2]["validation"][0]["code"], "missing")
+
+    def test_small_contract_keeps_valid_candidate(self):
+        self.verify_contract(1, 2, 1)
+
+    def test_medium_contract_recovers_from_overlap(self):
+        self.verify_contract(3, 2, 2)
+
+    def test_large_contract_recovers_without_dropping_checks(self):
+        self.verify_contract(9, 3, 3)
+
+    def test_transport_failure_does_not_become_an_invalid_candidate_or_trigger_retry(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        with patch.object(project, "run", side_effect=project.PlanningError("PRIVATE")):
+            with self.assertRaises(project.PlanningError):
+                self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        steps = self.trace()["steps"]
+        attempts = [s for s in steps if s["step"] == "implement"]
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["details"]["validation"][0]["category"], "transport")
+        self.assertNotIn("PRIVATE", json.dumps(steps))
+        self.assertFalse(any(s["step"] in ("review", "sandbox", "publish") for s in steps))
+
     def test_malformed_candidate_exhausts_budget_without_a_review(self):
         checksum = self.plan()["hash"]
         self.approve(checksum)
@@ -327,6 +459,25 @@ class DeveloperIntegration(WorkflowFixture):
                 self.assertEqual((failure["kind"], failure["index"], failure["line"]), (category, 0, 4))
                 if category == "subprocess":
                     self.assertEqual(failure["subprocess_exit"], 23)
+
+    def test_synthetic_privacy_failure_records_only_the_second_assertion_reference(self):
+        plan = self.plan()
+        task = plan["spec"]["execution"]["waves"][0]["handoffs"][0]
+        grants = policy.resolve(self.db, "repo", "owner/project", agent="developer")
+        source = {"app.py": "", "test_app.py": "", "protected.py": ""}
+        task = {**task, "task_checks_only": True, "read_paths": sorted(source)}
+        test = """import unittest
+class Case(unittest.TestCase):
+    def test_value(self):
+        data = {"value": "PRIVATE_SENTINEL"}
+        self.assertEqual(len(data), 1)
+        self.assertNotIn("PRIVATE_SENTINEL", str(data))
+"""
+        receipt = developer.verify_candidate(grants, task, source, {"test_app.py": test})
+        failure = receipt["diagnostic"]["failures"][0]
+        self.assertEqual((failure["index"], failure["line"], failure["assertion_index"]), (0, 6, 1))
+        self.assertFalse(receipt["passed"])
+        self.assertNotIn("PRIVATE_SENTINEL", json.dumps(receipt))
 
     def test_attempt_limit_keeps_all_failures_and_blocks_downstream(self):
         self.request.write_text(json.dumps({"kind": "feature", "customer_facing": False}))

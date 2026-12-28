@@ -28,9 +28,13 @@ class PlanningError(RuntimeError):
 
 
 class InvalidModelOutput(PlanningError):
-    def __init__(self, usage, message="The model returned invalid JSON"):
+    def __init__(self, usage, message="The model returned invalid JSON", *, code="invalid_json",
+                 line=None, column=None):
         super().__init__(message)
         self.usage = usage
+        self.code = code
+        self.line = line
+        self.column = column
 
 
 recovery_deadline = ContextVar("recovery_deadline", default=None)
@@ -373,11 +377,17 @@ def codex_model(prompt, active, lock_fd, *, model_name=None, effort=None):
             type(value) is int and 0 <= value <= 10**9 for value in usage.values()):
         raise PlanningError("Incomplete planning response")
     if not messages:
-        raise InvalidModelOutput(usage, "The model returned no answer")
+        raise InvalidModelOutput(usage, "The model returned no answer", code="missing_message")
     try:
         return read_json(messages[-1]), usage
-    except (PlanningError, ValueError, RecursionError) as error:
-        raise InvalidModelOutput(usage) from error
+    except json.JSONDecodeError as error:
+        code = "incomplete_json" if error.pos >= len(messages[-1].rstrip()) or error.msg.startswith(
+            "Unterminated string") else "invalid_json"
+        raise InvalidModelOutput(usage, code=code, line=error.lineno, column=error.colno) from None
+    except PlanningError:
+        raise InvalidModelOutput(usage, code="duplicate_fields") from None
+    except (ValueError, RecursionError):
+        raise InvalidModelOutput(usage, code="invalid_json_value") from None
 
 
 def ask(role, prompt, active, lock_fd, reserve):

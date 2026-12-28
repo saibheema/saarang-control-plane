@@ -1,6 +1,8 @@
 """Run an approved plan in isolated developer workspaces, one verified wave at a time."""
 from concurrent.futures import ThreadPoolExecutor
+import ast
 import os
+import subprocess
 import time
 
 from langgraph.graph import END, START, StateGraph
@@ -8,7 +10,7 @@ from psycopg import connect
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 from saarang import project
 
@@ -27,6 +29,67 @@ class Candidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     edits: dict[str, StrictStr] = Field(min_length=1, max_length=20)
     unit_tests: list[UnitTest] = Field(min_length=1, max_length=30)
+
+
+class Rejection(BaseModel):
+    """Safe retry data. Never include rejected values, exception messages or model text."""
+    model_config = ConfigDict(extra="forbid", strict=True)
+    category: Literal["response", "schema", "manifest", "transport"]
+    code: Literal["invalid_json", "incomplete_json", "duplicate_fields", "invalid_json_value",
+                  "missing_message", "missing", "empty", "too_many", "wrong_type", "extra_field",
+                  "invalid_name", "invalid_shape", "duplicate_unit", "acceptance_overlap",
+                  "unit_file_outside_assignment", "unit_file_not_edited", "existing_unit",
+                  "unit_not_defined", "duplicate_definition", "invalid_test_syntax",
+                  "provider_failure", "provider_timeout", "provider_unavailable"]
+    field: Literal["response", "edits", "unit_tests", "test_file", "test_case"] = "response"
+    index: int | None = Field(default=None, ge=0, lt=30)
+    line: int | None = Field(default=None, ge=1, le=1048576)
+    column: int | None = Field(default=None, ge=1, le=1048576)
+
+
+class UnitManifestError(ValueError):
+    def __init__(self, code, index=None):
+        super().__init__("Require distinct developer unit tests in the assigned test files")
+        self.rejection = Rejection(category="manifest", code=code, field="unit_tests", index=index)
+
+
+def model_rejections(error):
+    if isinstance(error, project.InvalidModelOutput):
+        return [Rejection(category="response", code=error.code, line=error.line, column=error.column)]
+    codes = {"missing": "missing", "too_short": "empty", "too_long": "too_many",
+             "extra_forbidden": "extra_field", "string_pattern_mismatch": "invalid_name",
+             "string_type": "wrong_type", "dict_type": "wrong_type", "list_type": "wrong_type",
+             "model_type": "wrong_type", "model_attributes_type": "wrong_type"}
+    failures = []
+    for item in error.errors(include_input=False, include_context=False, include_url=False)[:4]:
+        location = item["loc"]
+        field = location[0] if location and location[0] in ("edits", "unit_tests") else "response"
+        index = None
+        if field == "unit_tests" and len(location) > 1 and type(location[1]) is int and location[1] < 30:
+            index = location[1]
+            if len(location) > 2 and location[2] in ("test_case", "test_file"):
+                field = location[2]
+        failures.append(Rejection(category="schema", code=codes.get(item["type"], "invalid_shape"),
+                                  field=field, index=index))
+    return failures
+
+
+def candidate_contract(handoff):
+    """Keep the transport shape and the task-specific manifest rules explicit on every attempt."""
+    checks = handoff["checks"]
+    return {
+        "edits": "Object mapping only changed write_paths to complete replacement strings. No patches.",
+        "allowed_paths": handoff["write_paths"],
+        "required_test_files": sorted({check["test_file"] for check in checks}),
+        "acceptance_methods": [{"test_file": c["test_file"], "test_case": c["test_case"]} for c in checks],
+        "unit_tests": "Array of 1 to 30 unique objects with exactly test_file and test_case. "
+                      "Use only newly added unittest methods in edited required_test_files. "
+                      "Each test_case must be a bare test_ name. Exclude all acceptance_methods and existing tests.",
+        "response": "Return exactly edits and unit_tests. Use escaped JSON strings, no prose or fences.",
+        "preflight": "Check the final JSON parses. Compare the unit manifest to new methods in the "
+                     "replacement files. Confirm every assigned acceptance method is present, and "
+                     "at least one separate unit method is listed exactly once.",
+    }
 
 
 class TaskState(TypedDict, total=False):
@@ -186,7 +249,7 @@ class Build:
                     or receipt["developer_image"] != handoff["developer_image"]
                     or receipt["acceptance_ids"] != [check["id"] for check in handoff["checks"]]):
                 raise PermissionError("Invalid task checkpoint")
-            self.validate_units(handoff, receipt["unit_tests"], edits)
+            self.validate_units(handoff, receipt["unit_tests"], edits, source)
             if "review" in receipt and (not receipt["review"]["passed"] or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
@@ -230,27 +293,44 @@ class Build:
                         "handoff": handoff, "source": source, "history": trace.memory.recall(),
                         "failed_candidate": state["previous"], "protected_test": self.test,
                         "metrics": self.spec["metrics"],
-                        "output_contract": ("Return edits and unit_tests. Include every planner test_case in the "
-                                            "edited test code. List only additional, distinct unittest methods "
-                                            "in unit_tests, using test_file and test_case. Do not list any "
-                                            "planner test_case in unit_tests. Add at least one extra method."),
+                        "output_contract": candidate_contract(handoff),
                     }
+
+                    def reject(reason, failures):
+                        records = [item.model_dump(exclude_none=True) for item in failures]
+                        step.details["validation"] = records
+                        step.finish("failed", reason)
+                        previous = state["previous"] or {}
+                        return {"retry": True, "previous": {
+                            "issue": "Correct the rejected fields and return a complete new candidate. "
+                                     "Keep every acceptance test and a distinct new developer unit test.",
+                            "validation": records,
+                            **({"diagnostic": previous["diagnostic"]} if "diagnostic" in previous else {}),
+                        }}
+
                     try:
                         response = model.structured(Candidate, skill, context, effort=route["effort"])
-                    except (project.InvalidModelOutput, ValidationError):
-                        step.finish("failed", "invalid_model_response")
-                        return {"retry": True, "previous": {"issue": "Return a single valid JSON object matching the schema."}}
+                    except (project.InvalidModelOutput, ValidationError) as error:
+                        return reject("invalid_model_response", model_rejections(error))
+                    except (project.PlanningError, OSError, subprocess.TimeoutExpired) as error:
+                        code = "provider_failure"
+                        if isinstance(error, subprocess.TimeoutExpired) or str(error) == "Repository operation timed out":
+                            code = "provider_timeout"
+                        elif isinstance(error, (project.NotLaunched, OSError)):
+                            code = "provider_unavailable"
+                        step.details["validation"] = [Rejection(category="transport", code=code).model_dump(
+                            exclude_none=True)]
+                        raise
                     edits = response.edits
                     if not set(edits) <= set(handoff["write_paths"]) or any(
                             text == source[path] or "\0" in text for path, text in edits.items()):
                         raise PermissionError("Require changed text inside the approved write paths")
                     units = [unit.model_dump() for unit in response.unit_tests]
-                    try:
-                        self.validate_units(handoff, units, edits)
-                    except ValueError as error:
-                        step.finish("failed", "invalid_unit_manifest")
-                        return {"retry": True, "previous": {"issue": str(error)}}
                     step.details["candidate"] = policy.digest(edits)
+                    try:
+                        self.validate_units(handoff, units, edits, source)
+                    except UnitManifestError as error:
+                        return reject("invalid_unit_manifest", [error.rejection])
                     return {"edits": edits, "units": units, "retry": False,
                             "receipt": {"route": route, "skills": versions, "unit_tests": units}}
 
@@ -270,8 +350,9 @@ class Build:
                                                       len(handoff["checks"]) + len(state["units"]))
                 return {"retry": True, "previous": {"diagnostic": evidence,
                         "issue": "The assigned tests failed. Test indices are zero-based, in handoff checks "
-                                 "order followed by developer unit tests. Use the recorded failure codes and "
-                                 "lines as evidence only. Preserve the original expectations."}}
+                                 "order followed by developer unit tests. An assertion_index is zero-based "
+                                 "within the named method. Use the recorded evidence only. Preserve the original "
+                                 "expectations and add a distinct developer unit test."}}
 
             def review(state):
                 self.check(db)
@@ -301,13 +382,45 @@ class Build:
             return result["edits"], result["receipt"]
 
     @staticmethod
-    def validate_units(handoff, units, edits):
+    def validate_units(handoff, units, edits, source=None):
         acceptance = {(check["test_file"], check["test_case"]) for check in handoff["checks"]}
-        selected = {(unit["test_file"], unit["test_case"]) for unit in units}
-        if (not selected or len(selected) != len(units) or selected & acceptance or
-                any(path not in edits or path not in handoff["write_paths"] or
-                    path not in {file for file, _ in acceptance} for path, _ in selected)):
-            raise ValueError("Require distinct developer unit tests in the assigned test files")
+        assigned = {file for file, _ in acceptance}
+        selected = set()
+        if not units:
+            raise UnitManifestError("empty")
+        if len(units) > 30:
+            raise UnitManifestError("too_many")
+        for index, unit in enumerate(units):
+            path, case = unit["test_file"], unit["test_case"]
+            if (path, case) in selected:
+                raise UnitManifestError("duplicate_unit", index)
+            if (path, case) in acceptance:
+                raise UnitManifestError("acceptance_overlap", index)
+            if path not in assigned or path not in handoff["write_paths"]:
+                raise UnitManifestError("unit_file_outside_assignment", index)
+            if path not in edits:
+                raise UnitManifestError("unit_file_not_edited", index)
+            selected.add((path, case))
+        if source is None:
+            return
+        for path in sorted({path for path, _ in selected}):
+            try:
+                old = ast.parse(source[path])
+                new = ast.parse(edits[path])
+            except (SyntaxError, ValueError, RecursionError):
+                raise UnitManifestError("invalid_test_syntax") from None
+            existing = {node.name for node in ast.walk(old) if isinstance(node, ast.FunctionDef)}
+            methods = [node.name for node in ast.walk(new) if isinstance(node, ast.FunctionDef)]
+            for index, unit in enumerate(units):
+                if unit["test_file"] != path:
+                    continue
+                case = unit["test_case"]
+                if case in existing:
+                    raise UnitManifestError("existing_unit", index)
+                if case not in methods:
+                    raise UnitManifestError("unit_not_defined", index)
+                if methods.count(case) != 1:
+                    raise UnitManifestError("duplicate_definition", index)
 
     def run_wave(self, state):
         wave = self.waves[state["wave"]]

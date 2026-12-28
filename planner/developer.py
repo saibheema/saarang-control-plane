@@ -1,4 +1,5 @@
 """Local pilot for isolated candidate checks and read-only merge previews."""
+import ast
 import hashlib
 import json
 import math
@@ -23,6 +24,7 @@ class Failure(BaseModel):
     index: int | None = Field(default=None, ge=0, lt=4096)
     line: int | None = Field(default=None, ge=1, le=1048576)
     subprocess_exit: int | None = Field(default=None, ge=-255, le=255)
+    assertion_index: int | None = Field(default=None, ge=0, lt=1048576)
 
 
 class Diagnostic(BaseModel):
@@ -46,9 +48,33 @@ def failure_report(result, count):
         report = Diagnostic.model_validate_json(payload)
         if report.exit_code != code or any(f.index is not None and f.index >= count for f in report.failures):
             raise ValueError("Mismatched report")
+        if any(f.assertion_index is not None for f in report.failures):
+            raise ValueError("Unexpected assertion reference")
         return report.model_dump(exclude_unset=True)
     except (ValidationError, ValueError):
         return {"exit_code": code, "failures": [{"kind": "invalid_report"}]}
+
+
+def locate_assertions(report, checks, files):
+    """Resolve an assertion ordinal only for one unambiguous call in the named test."""
+    for failure in report["failures"]:
+        if failure["kind"] != "assertion" or failure.get("index") is None or not failure.get("line"):
+            continue
+        path, name = checks[failure["index"]]
+        try:
+            tree = ast.parse(files[path])
+        except (ValueError, SyntaxError, RecursionError):
+            continue
+        methods = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name]
+        if len(methods) != 1:
+            continue
+        assertions = sorted((node for node in ast.walk(methods[0]) if isinstance(node, ast.Assert) or
+                             (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                              and node.func.attr.startswith("assert"))), key=lambda node: (node.lineno, node.col_offset))
+        matches = [pos for pos, node in enumerate(assertions) if node.lineno == failure["line"]]
+        if len(matches) == 1:
+            failure["assertion_index"] = matches[0]
+    return report
 
 
 def retry_diagnostic(trace, task, candidate, count):
@@ -244,8 +270,12 @@ print("SAARANG_CHECKS_PASSED")
     result = sandbox(image, data, runner)
     passed = (result.returncode == 0 and result.stdout.rstrip().rsplit("\n", 1)[-1]
               == "SAARANG_CHECKS_PASSED")
+    diagnostic = {}
+    if not passed:
+        report = failure_report(result, len(data["checks"]))
+        diagnostic["diagnostic"] = locate_assertions(report, data["checks"], data["files"])
     return {"task": handoff["task"], "developer": handoff["developer"], "base": handoff["base_commit"],
-            **({} if passed else {"diagnostic": failure_report(result, len(checks) + len(units))}),
+            **diagnostic,
             "candidate": policy.digest(edits), "test": None if task_only else test,
             "checks": len(checks), "unit_count": len(units), "passed": passed,
             "acceptance_ids": [c["id"] for c in handoff.get("checks", []) if "id" in c] if passed else [],
