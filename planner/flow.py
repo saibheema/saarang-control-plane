@@ -34,6 +34,7 @@ class State(TypedDict, total=False):
     task_order: list[str]
     draft_error: str
     repaired: bool
+    review_repaired: bool
 
 
 class Planner:
@@ -186,6 +187,9 @@ class Planner:
         skill = self.grant(name, "skill")
         if handoff:
             skill += "\n" + self.instructions("review")
+            skill += (" Return repair for issues the planner can resolve from the supplied evidence, "
+                      "including incorrect citations. Give precise correction instructions. Use clarify "
+                      "only when an owner decision is missing. The corrected draft must pass this review.")
         data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
         contract = self.export_context()
         if contract:
@@ -205,6 +209,12 @@ class Planner:
             raise ValueError("Invalid review decision")
         if review.status == "block":
             return {"review": "block", "result": {"status": "blocked", "findings": review.findings}}
+        if review.status == "repair":
+            if not handoff or state.get("review_repaired"):
+                return {"review": "block", "result": {"status": "blocked", "reason": "review_repair_limit",
+                                                     "findings": review.findings}}
+            return {"review": "repair", "review_repaired": True, "questions": [],
+                    "draft_error": "\n".join(review.findings)}
         return {"review": review.status, "questions": review.findings}
 
     def context(self, state):
@@ -328,16 +338,22 @@ class Planner:
         }
         if "export_contract" in self.route["skills"]:
             context["developer_unit"] = {"name": "test_export_filed_attempt_zero_unit",
-                                         "decision_source": "description",
+                                         "decision_source": ("prior_approved_plan" if state.get("approved_plan")
+                                                             else "description"),
                                          "boundary": "Verify a newly filed Store job at attempt zero, "
                                                      "including its queued outcome, identity and absence "
                                                      "of invented evidence."}
             skills.append("Use the host's standalone serializeJobExport(snapshot, jobId) interface. "
                           "Include the distinct developer_unit name and boundary in the task steps. "
-                          "For that decision cite description or an actual Store graph node. "
+                          "For that decision use developer_unit.decision_source or an actual Store graph node. "
                           "The developer_unit field is host guidance and cannot serve as a source ID. "
                           "Keep all nine assigned tests and the protected suite. The existing Job "
                           "card must remain reachable when its job ID is missing for the A05 alert.")
+            if state.get("approved_plan"):
+                skills.append("Cite prior_approved_plan for the standalone serializer and attempt-zero "
+                              "unit decisions. Cite the current Job timeline graph node for rendering "
+                              "and the trace history node for stored history. Keep the requirement "
+                              "sources exactly as registered.")
         if state.get("draft_error"):
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
         draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)
@@ -397,7 +413,8 @@ class Planner:
             if any(not covered.intersection(task.checks) for task in draft.tasks):
                 raise ValueError("Every feature task needs a linked end-to-end scenario")
         nodes = {node["id"]: node["source_file"] for node in state["graph"]["nodes"]}
-        return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]))
+        sources = {"prior_approved_plan"} if state.get("approved_plan") else set()
+        return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]), decision_sources=sources)
 
     def validate(self, state):
         self.grant("dispatch", "script")
@@ -501,6 +518,8 @@ class Planner:
                     step.details.update(kind=result["research"]["kind"], sources=len(result["research"]["sources"]))
                 elif name == "draft":
                     step.details.update(tasks=len(result["draft"]["tasks"]), requirements=len(result["draft"]["requirements"]))
+                elif name == "handoff_review" and result.get("review") == "repair":
+                    step.details["decision"] = "repair"
                 elif result.get("draft_error"):
                     step.finish("failed", "draft_repair_required")
                     step.details["issue"] = result["draft_error"]
@@ -565,7 +584,7 @@ class Planner:
             targets.append("research")
         flow.add_conditional_edges("triage", next_stage, targets)
         flow.add_conditional_edges("handoff_review", lambda s: s["review"],
-                                   {"pass": "validate", "block": END, "clarify": "clarify"})
+                                   {"pass": "validate", "block": END, "clarify": "clarify", "repair": "draft"})
         if self.request.layer:
             flow.add_conditional_edges("assess", lambda s: "clarify" if s["questions"] else "draft",
                                        ["clarify", "draft"])

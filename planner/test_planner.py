@@ -325,16 +325,42 @@ class PlanMode(WorkflowFixture):
             self.assertEqual(prior["tasks"][0]["steps"], previous["spec"]["tasks"][0]["steps"])
             self.assertNotIn("inputs", prior)
             seen.append(schema)
-            return response(schema, data)
+            result = response(schema, data)
+            if schema == "NativeDraft":
+                result = {**result, "decisions": [{**result["decisions"][0], "source": "prior_approved_plan"}]}
+            return result
 
         self.response = inspect
         result = self.plan("--recall-plan", schema, previous_run, previous["hash"])
         self.assertEqual(seen, ["Review", "Triage", "NativeDraft", "Review"])
         self.assertEqual(result["spec"]["recalled_plan"], {"run_id": previous_run, "spec_hash": previous["hash"]})
         self.assertNotEqual(result["hash"], previous["hash"])
+        self.assertEqual(result["spec"]["decisions"][0]["source"], "prior_approved_plan")
         self.assertFalse(self.trace()["metrics"]["approved"])
         with self.assertRaises(PermissionError):
             self.build(result["hash"])
+
+    def test_handoff_review_repairs_a_citation_without_owner_input(self):
+        original = self.response
+        reviews = []
+
+        def inspect(schema, data):
+            if schema == "Review" and "draft" in data:
+                reviews.append(data["draft"])
+                if len(reviews) == 1:
+                    return {"status": "repair", "findings": ["Use the approved graph node for this decision."]}
+            if schema == "NativeDraft" and reviews:
+                self.assertEqual(data["previous_draft"], reviews[0])
+                self.assertIn("approved graph node", data["validation_error"])
+            return original(schema, data)
+
+        self.response = inspect
+        self.assertIn("hash", self.plan())
+        self.assertEqual(len(reviews), 2)
+        steps = self.trace()["steps"]
+        self.assertFalse(any(s["step"] == "clarify" for s in steps))
+        self.assertEqual([s["details"]["decision"] for s in steps if s["step"] == "model" and
+                          s["details"]["capability"] == "handoff_review"], ["repair", "pass"])
 
     def test_market_analysis_uses_only_reviewed_evidence(self):
         request = json.loads(self.request.read_text())

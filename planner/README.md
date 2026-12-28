@@ -99,7 +99,9 @@ and revision. It carries the reviewed decisions and task steps into intake, tria
 and handoff review. When an earlier plan lives in a separate schema, use
 `plan ... --recall-plan SCHEMA RUN HASH` to select it explicitly. The host verifies the
 approval step, plan digest and exact intake content. It records the prior run and hash in
-the trace and new spec. The new plan requires its own review and approval.
+the trace and new spec. Draft decisions may cite `prior_approved_plan` when supplied.
+Handoff review can request one automatic correction from the existing evidence, then
+reviews the revised draft. The new plan requires its own review and approval.
 
 The host records step starts and finishes in PostgreSQL `agent_events`. The JSONB payload
 holds the validated reply, input field names, request digest and recalled event IDs. Model

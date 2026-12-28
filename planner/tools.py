@@ -154,8 +154,8 @@ class Model:
             instructions += (" The prior_approved_plan contains reviewed decisions and task steps for "
                              "this exact ticket and revision. Preserve applicable decisions and their "
                              "test boundaries. Verify them against current evidence and the registered "
-                             "contract. Ask only about unresolved conflicts. Use current inputs or "
-                             "Graphify nodes for citations. Earlier approval grants no execution authority.")
+                             "contract. Ask only about unresolved conflicts. Cite prior_approved_plan "
+                             "for decisions taken from that plan. Earlier approval grants no execution authority.")
         graph = data.get("graph")
         if graph and len(graph.get("edges", [])) > 100 and all(
                 e.keys() == {"source", "target", "relation", "confidence"} for e in graph["edges"]):
@@ -236,7 +236,8 @@ complete surface for coverage or proof. Preserve the original safety constraints
         return self.structured(NativeDraft, skills + """
 If validation_error is supplied, correct the previous draft, preserving all requirements.
 Record the problem, solution, implementation decisions with source keys or node IDs,
-Use only literal keys in inputs or actual graph node IDs for decision sources.
+Use literal keys in inputs or actual graph node IDs for decision sources. When supplied, the
+literal key prior_approved_plan is also valid for decisions carried forward from that plan.
 Use short actor names and copy each scenario.actor exactly from the actors list.
 and the test boundary. When scenario design is requested, link every task to at least
 one end-to-end scenario via its acceptance IDs. For a bounded defect, scenarios may be empty.
