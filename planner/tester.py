@@ -131,8 +131,11 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
             if not isinstance(case.expected, dict) or not case.expected:
                 raise ValueError("Require concrete observable fields")
             if case.driver == "reject":
-                if case.expected != {"alerts": 1, "downloads": 0}:
-                    raise ValueError("Require exactly one alert and no download")
+                expected = {"alerts": 1, "downloads": 0}
+                if "export_job_index" in inputs:
+                    expected["selected"] = True
+                if case.expected != expected:
+                    raise ValueError("Require the selected Job, exactly one alert and no download")
                 index = inputs.get("export_job_index", 0)
                 if type(index) is not int or not 0 <= index < len(inputs["jobs"]):
                     raise ValueError("Require a valid browser fixture selection index")
@@ -199,7 +202,10 @@ def export_contract():
             "protected_browser_gate": "Separately from model fixtures, the host always exercises completed and held "
                                       "jobs and invalid first planner identity in Chromium. On the completed job it "
                                       "clicks Download patch and compares the actual downloaded bytes with a local response.",
-            "reject": "Expected counts are 1 alert and 0 downloads. forbidden_text is checked against the raw alerts before redaction.",
+            "reject": "Expected counts are 1 alert and 0 downloads. forbidden_text is checked against raw alerts before redaction. "
+                      "An explicit inputs.export_job_index selects that card by its unique task label. The driver checks "
+                      "the Job heading before export and returns selected:true only for the intended card; if selection "
+                      "is wrong, it returns selected:false with zero alerts and downloads without clicking export.",
             "serializer": "The host checks the entire source snapshot for mutation including array order. "
                           "Only a thrown rejection produces the driver's {error:true} observation. "
                           "Returning an error document fails.",
@@ -746,8 +752,9 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
     if(pageError) throw pageError;
     if(await page.locator("#title").textContent()==="Jobs") throw new Error("selection_lost");
     await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
-    if (reject && input.export_job_index !== undefined)
-      assert.equal(await page.locator("#view h1").textContent(), job.task);
+    const explicitSelection = reject && input.export_job_index !== undefined;
+    if (explicitSelection && (await page.locator("#view h1").textContent()) !== job.task)
+      return {selected:false,alerts:[],downloads:0};
     const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
     const requests=snapshots;
     mark("download");
@@ -759,7 +766,7 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
       assert.equal(writes,0);
       assert.equal(snapshots,requests);
       assert.deepEqual(await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]),before);
-      return {alerts,downloads:exports};
+      return {...(explicitSelection ? {selected:true} : {}),alerts,downloads:exports};
     }
     const file=await download(page,"Export JSON");
     stage="side_effects";
@@ -1148,8 +1155,12 @@ def export_coverage(handoff):
     missing_id = {k: v for k, v in held.items() if k != "id"}
     reject("A05", "missing_job_id", snapshot({k: v for k, v in filed.items() if k != "job"}, build, jobs=[missing_id, job]))
     second_missing_id = dict(missing_id, task="Second malformed job")
-    reject("A05", "second_missing_job_id",
-           snapshot(filed, build, jobs=[missing_id, second_missing_id, job], export_job_index=1))
+    add("A05", "reject_second_missing_job_id", "reject",
+        snapshot({k: v for k, v in filed.items() if k != "job"}, build,
+                 jobs=[missing_id, second_missing_id, job], export_job_index=1, sample=marker),
+        {"selected": True, "alerts": 1, "downloads": 0},
+        {"selected": False, "alerts": 0, "downloads": 0},
+        "Clicking the second malformed card opens the first one instead.", forbidden_text=[marker])
     add("A05", "unrelated_event_control", "download",
         snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
         {"events": [fields(build)]}, {"alerts": 1, "downloads": 0},
@@ -1596,7 +1607,10 @@ print(json.dumps(rows[0]))
             raise ValueError("Missing rejection alert")
         if contains_marker(alerts, case.forbidden_text):
             raise BrowserFailure("sensitive_rejection_alert")
-        return {"alerts": len(alerts), "downloads": observed["downloads"]}
+        outcome = {"alerts": len(alerts), "downloads": observed["downloads"]}
+        if "export_job_index" in case.inputs:
+            outcome["selected"] = observed.get("selected") is True
+        return outcome
     return observed
 
 
