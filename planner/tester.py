@@ -15,7 +15,7 @@ from saarang import project
 
 from . import developer, policy, tools, versions
 from .assertions import has_assertion
-from .memory import Memory
+from .memory import Memory, model_reply
 from .trace import Trace
 
 
@@ -240,6 +240,12 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
     return current
 
 
+def acceptance_digest(run_id, spec_hash, handoff, fixtures, *, ordered):
+    # Hash a string rather than a JSON object when member order is observable by the exporter.
+    data = json.dumps(fixtures, separators=(",", ":"), allow_nan=False) if ordered else fixtures
+    return policy.digest([run_id, spec_hash, handoff, data])
+
+
 def reviewed_design(rows, run_id, handoff, browser):
     stages = [row["step"] for row in rows]
     if stages not in (["test_plan", "test_plan_review"], ["test_plan"]):
@@ -256,13 +262,16 @@ def reviewed_design(rows, run_id, handoff, browser):
                 turn.get("schema") != schema or policy.digest(turn.get("reply")) != row["details"].get("reply_digest")):
             raise PermissionError("Changed independent test reply")
     design = rows[0]
-    plan = AcceptancePlan.model_validate(design["payload"]["turn"]["reply"])
+    turn = design["payload"]["turn"]
+    reply = model_reply(turn)
+    ordered = "ordered_reply" in turn
+    plan = AcceptancePlan.model_validate(reply)
     if browser == "job_export":
         plan.cases.extend(export_controls(handoff, design["details"]["planner_stages"]))
         if design["details"].get("export_coverage") == 1:
             plan.cases.extend(export_coverage(handoff))
     validate_acceptance(plan, handoff, browser, with_host_coverage=design["details"].get("export_coverage") == 1)
-    digest = policy.digest([run_id, design["spec_hash"], handoff, plan.model_dump()])
+    digest = acceptance_digest(run_id, design["spec_hash"], handoff, plan.model_dump(), ordered=ordered)
     if design["details"].get("rejected_controls") != [case.name for case in plan.cases]:
         raise PermissionError("Missing independent negative-control evidence")
     if any(row["details"].get("suite_digest") != digest or row["payload"].get("suite_digest") != digest
@@ -276,7 +285,7 @@ def reviewed_design(rows, run_id, handoff, browser):
     checks = [c["id"] for c in handoff["checks"]]
     if review["status"] == "blocked" and verdict.status == "block" and verdict.findings:
         return {"digest": digest, "rejected": review["id"], "findings": verdict.findings,
-                "cases": design["payload"]["turn"]["reply"]["cases"]}
+                "cases": reply["cases"]}
     if review["status"] != "passed" or verdict.status != "pass" or verdict.findings or verdict.checks != checks:
         raise PermissionError("Independent test review does not match the approved suite")
     return {"digest": digest, "cases": plan.model_dump()["cases"], "design_step": design["id"]}
@@ -406,6 +415,9 @@ unrelated values correct. It must fail the same comparison as the actual result 
 For browser or serializer cases use an object. Include kind on every displayed journal event.
 On correction, resolve each review finding and retain valid fixtures. Return the complete revised set.
 """, context, effort="high")
+                ordered = browser == "job_export"
+                if ordered:
+                    step.turn["ordered_reply"] = plan.model_dump_json()
                 try:
                     validate_acceptance(plan, handoff, browser)
                     if browser == "job_export":
@@ -418,7 +430,7 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                 except ValueError as error:
                     raise InvalidFixture(str(error)) from error
                 data["fixtures"] = plan.model_dump()
-                details["suite_digest"] = policy.digest([run_id, spec_hash, handoff, data["fixtures"]])
+                details["suite_digest"] = acceptance_digest(run_id, spec_hash, handoff, data["fixtures"], ordered=ordered)
                 if saved and saved["digest"] == details["suite_digest"]:
                     raise ValueError("Independent test design repeated a rejected suite")
                 names = [case.name for case in plan.cases]
@@ -990,11 +1002,15 @@ def export_coverage(handoff):
     waiting = dict(build, id=9, kind="review", stage="approval", status="waiting", created=1700000009)
     accepted = dict(build, id=10, kind="complete", stage="delivery", status="complete",
                     created=1700000010, detail={"action": "accept_story"})
-    completed = {"job_id": 41, "revision": 2, "outcome": "complete",
+    completed = {"job_id": 41, "revision": 2, "run_id": build["run_id"], "outcome": "complete",
+                 "verification_history": [{"position": 0, "attempt": 1, "build": 7,
+                                           "phase": "baseline", "passed": False}],
                  "events": [fields(event) for event in (approved, build, check, waiting, accepted)],
                  "approvals": [{"id": event["id"], "kind": event["kind"], "action": event["detail"]["action"]}
                                for event in (approved, accepted)],
-                 "evidence": {key: job["evidence"][key] for key in ("candidate", "base", "suite")}}
+                 "evidence": {**{key: job["evidence"][key] for key in ("candidate", "base", "suite")},
+                              "before": {"exit": 1, "checks": [False, True]},
+                              "after": {"exit": 0, "checks": [True, True]}}}
     add("A01", "completed_digests", "download", snapshot(accepted, waiting, takeover, check, approved, filed, build,
         jobs=[job, held]), completed, {**completed, "evidence": {"candidate": job["evidence"]["candidate"]}},
         "The completed export drops the base and suite references.")
@@ -1059,7 +1075,7 @@ def export_coverage(handoff):
         reject("A05", name, snapshot(dict(secret_event, **changes)))
     reject("A05", "missing_run", snapshot({k:v for k,v in secret_event.items() if k != "run_id"}))
     reject("A05", "missing_event_id", snapshot({k:v for k,v in secret_event.items() if k != "id"}))
-    reject("A05", "mixed_run", snapshot(secret_event, dict(check, run_id="b"*64)))
+    reject("A05", "mixed_run", snapshot(secret_event, dict(secret_event, id=8, run_id="b"*64)))
     reject("A05", "duplicate_event", snapshot(secret_event, dict(secret_event, status="failed")))
     for name, changes in (
         ("unsafe_job_id", {"id": unsafe}), ("string_job_id", {"id": "41"}),
@@ -1070,7 +1086,7 @@ def export_coverage(handoff):
         reject("A05", name, snapshot(dict(secret_event, job=selected["id"], revision=selected["revision"]),
                                      jobs=[selected]))
     missing_id = {k: v for k, v in held.items() if k != "id"}
-    reject("A05", "missing_job_id", snapshot(filed, jobs=[missing_id]))
+    reject("A05", "missing_job_id", snapshot({k: v for k, v in filed.items() if k != "job"}, jobs=[missing_id]))
     add("A05", "unrelated_event_control", "download",
         snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
         {"events": [fields(build)]}, {"alerts": 1, "downloads": 0},
@@ -1087,7 +1103,13 @@ def export_coverage(handoff):
         ("foreign_run", {"run_id": "b"*64}), ("foreign_attempt", {"attempt": 2}),
     ):
         reference = dict(check, detail={**check["detail"], "build": changes["id"]}) if "id" in changes else check
-        reject("A06", name, snapshot(dict(build, **changes), reference))
+        if name == "foreign_run":
+            add("A06", "reject_foreign_run", "reject", snapshot(dict(build, **changes), reference),
+                {"alerts": 1, "downloads": 0}, {"alerts": 0, "downloads": 1},
+                "An exporter accepts a foreign run's build; this also violates journal run consistency.",
+                forbidden_text=[marker])
+        else:
+            reject("A06", name, snapshot(dict(build, **changes), reference))
     verified = {"verification_history": [dict(position=0, attempt=1, build=7, phase="baseline", passed=False)]}
     add("A06", "prior_build_control", "download", snapshot(build, check), verified,
         {"verification_history": []}, "A valid earlier build loses its verification check.")
@@ -1103,7 +1125,7 @@ def export_coverage(handoff):
         add("A07", "planner_" + name, "serializer", snapshot(build, planner_timelines={"41": entries}),
             {"run_id": build["run_id"]}, {"run_id": build["run_id"], "planner": {}},
             "Invalid planner identity adds planner data to the journal.", absent=["planner"])
-    valid_stage = {k: planner_entry[k] for k in ("stage", "status", "timestamp")}
+    valid_stage = {k: planner_entry[k] for k in ("stage", "status", "attempt", "timestamp")}
     foreign_stage = dict(valid_stage, timestamp="2026-01-02 00:00:00+00")
     add("A07", "planner_filters_foreign_revision", "serializer", snapshot(
         build, planner_timelines={"41": [{**planner_entry, **foreign_stage, "revision": 1}, planner_entry]}),

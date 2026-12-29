@@ -104,6 +104,19 @@ class TesterTests(unittest.TestCase):
                 actual = tester.observe_acceptance(grants, handoff, files, case)
                 self.assertIs(tester.accepts(case, actual), passed)
 
+    def test_frozen_fixture_preserves_check_map_order_after_jsonb_round_trip(self):
+        reply = {"cases": [{"inputs": {"checks": {"beta": True, "alpha": False}}}]}
+        encoded = json.dumps(reply)
+        reordered = json.loads(json.dumps(reply, sort_keys=True))
+        original = tester.model_reply({"reply": reordered, "ordered_reply": encoded})
+        self.assertEqual(list(original["cases"][0]["inputs"]["checks"]), ["beta", "alpha"])
+        fixed = tester.acceptance_digest("run", "spec", {}, original, ordered=True)
+        self.assertNotEqual(fixed, tester.acceptance_digest("run", "spec", {}, reordered, ordered=True))
+        self.assertEqual(tester.acceptance_digest("run", "spec", {}, original, ordered=False),
+                         tester.acceptance_digest("run", "spec", {}, reordered, ordered=False))
+        with self.assertRaises(PermissionError):
+            tester.model_reply({"reply": {"cases": []}, "ordered_reply": encoded})
+
     def test_export_coverage_includes_distinct_build_and_planner_variants(self):
         handoff = {"checks": [{"id": check_id, "test_file": "tests/test_portable.py", "test_case": method}
                               for check_id, method in tester.EXPORT_VARIANT_METHODS.items()],
