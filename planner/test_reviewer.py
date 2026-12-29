@@ -149,11 +149,12 @@ class ReviewIntegration(WorkflowFixture):
         self.calls.clear()
         handoff = {"task": "T1", "read_paths": sorted(SOURCE), "write_paths": list(EDITS)}
         grants = {"grants": {name: {"enabled": True, "kind": "tool", "version": 1, "settings": {}}
-                             for name in ("model", "review_read")}}
+                             for name in ("model", "review_read")}, "paths": sorted(SOURCE)}
         receipt = {"passed": True, "candidate": policy.digest(EDITS)}
+        edits = {**EDITS, "app.py": "def value(): return 2\n"}
         with self.assertRaisesRegex(ValueError, "exact tested candidate"):
-            reviewer.review(self.db, run_id, grants, "", {}, handoff, SOURCE,
-                            {**EDITS, "app.py": "def value(): return 2\n"}, receipt)
+            reviewer.review(self.db, run_id, grants, "", {}, handoff, SOURCE, edits, receipt,
+                            impact_review={"inventory": {"candidate": policy.digest(edits)}, "sources": SOURCE})
         self.assertEqual(self.calls, [])
 
     def test_reviewer_retries_invalid_verdict_once(self):

@@ -1,9 +1,21 @@
 """Host-side episodes. The runner supplies the trusted agent identity and task."""
+import json
 import re
 
 from psycopg import sql
 
 from . import policy
+
+
+def model_reply(turn):
+    # JSONB canonicalizes object keys. Some fixture inputs are ordered maps.
+    reply = turn["reply"]
+    if "ordered_reply" not in turn:
+        return reply
+    ordered = json.loads(turn["ordered_reply"])
+    if policy.digest(ordered) != policy.digest(reply):
+        raise PermissionError("Ordered fixture differs from the durable reply")
+    return ordered
 
 
 class Memory:
@@ -162,7 +174,7 @@ class Memory:
 
     def project_reply(self, turn, data):
         """Reference values already supplied in this request instead of repeating entire files."""
-        reply = turn["reply"]
+        reply = model_reply(turn)
         schema = turn["schema"]
         for field in ("draft", "triage", "current_ui", "previous_ui"):
             if reply == data.get(field):
@@ -171,6 +183,12 @@ class Memory:
             # Required checks are already in the handoff. Preserve the planner's reasoning and links.
             return {k: reply[k] for k in ("goal", "problem", "solution", "decisions", "exclusions",
                                          "scenarios", "test_boundary")}
+        if schema == "AcceptancePlan":
+            cases = reply["cases"]
+            if data.get("fixtures", {}).get("cases", [])[:len(cases)] == cases:
+                return {"provided_as": "fixtures"}
+            if data.get("correction", {}).get("previous_cases") == cases:
+                return {"provided_as": "correction.previous_cases"}
         if schema == "AcceptancePlan" and self.agent == "developer" and "independent_tests" in data:
             return {"provided_as": "independent_tests"}
         if schema == "Verdict" and self.agent == "developer":

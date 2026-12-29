@@ -11,6 +11,7 @@ from psycopg.types.json import Jsonb
 from . import delivery, policy
 from saarang import linear
 from .github_fixture import GitHub
+from .trace import Trace
 from .workflow_fixture import WorkflowFixture, isolated_database
 
 
@@ -37,6 +38,7 @@ class DeliveryTests(unittest.TestCase):
         spec = {"request": self.job, "commit": self.gh.base, "task_order": ["T1"],
                 "acceptance": [{"id": "A1"}], "metrics": [],
                 "execution": {"delivery_policy_hash": policy.digest(grants),
+                              "review_graph": {"version": 1, "commit": self.gh.base},
                               "waves": [{"handoffs": [{"task": "T1"}]}]}}
         self.checksum = policy.digest(spec)
         self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,
@@ -44,9 +46,12 @@ class DeliveryTests(unittest.TestCase):
                         (self.run_id, scope, Jsonb(spec), self.checksum))
         edits = {"app.py": self.gh.change}
         digest = policy.digest(edits)
-        receipts = [{"passed": True, "candidate": digest, "review": {"passed": True, "candidate": digest}},
+        receipts = [{"passed": True, "candidate": digest,
+                     "review": {"passed": True, "candidate": digest, "impact": {"step_id": 1}}},
                     {"passed": True, "security": {"passed": True}, "independent_cases": {"T1": ["test_value"]},
-                     "acceptance_ids": ["A1"]}]
+                     "acceptance_ids": ["A1"], "candidate": digest, "impact_regression": {"candidate": digest}}]
+        with Trace(self.db, self.run_id).step("integrate", wave=1, receipts_digest=policy.digest(receipts)):
+            pass
         self.db.execute("INSERT INTO build_waves(run_id,wave,edits,digest,receipts) VALUES (%s,1,%s,%s,%s)",
                         (self.run_id, Jsonb(edits), digest, Jsonb(receipts)))
         self.build = SimpleNamespace(check=lambda db: None, current_job=lambda: self.job, deadline=float("inf"))
@@ -92,6 +97,14 @@ class DeliveryTests(unittest.TestCase):
     def test_unverified_or_changed_candidate_cannot_write(self):
         self.result["edits"]["app.py"] = "unexpected"
         with self.assertRaises(PermissionError):
+            self.agent.publish(self.build, self.result)
+        self.assertEqual(self.gh.writes, [])
+
+    def test_changed_impact_receipt_cannot_publish(self):
+        receipt = self.db.execute("SELECT receipts FROM build_waves WHERE run_id=%s", (self.run_id,)).fetchone()["receipts"]
+        receipt[0]["review"]["impact"] = {"step_id": 2}
+        self.db.execute("UPDATE build_waves SET receipts=%s WHERE run_id=%s", (Jsonb(receipt), self.run_id))
+        with self.assertRaisesRegex(PermissionError, "impact review and regression evidence"):
             self.agent.publish(self.build, self.result)
         self.assertEqual(self.gh.writes, [])
 

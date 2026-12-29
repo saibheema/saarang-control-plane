@@ -6,7 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from saarang import project
 
-from . import policy, tools
+from . import impact, policy, tools
 from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
@@ -25,9 +25,32 @@ class Finding(BaseModel):
                        "planner_stages", "invalid_timestamp", "case_digest", "planned_commit"] | None = None
 
 
+class VariantEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    id: str
+    source: str = Field(min_length=1, max_length=4000)
+    consumer_path: str
+    consumer_line: int = Field(ge=1)
+    consumer_source: str = Field(min_length=1, max_length=4000)
+    outcome: Literal["preserved", "approved_change", "not_applicable", "missing"]
+    observation: str = Field(min_length=12, max_length=600)
+    requirement_id: str | None = None
+
+
+class ImpactEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str
+    line: int = Field(ge=1)
+    source: str = Field(min_length=1, max_length=4000)
+    outcome: Literal["reviewed", "missing"]
+    observation: str = Field(min_length=12, max_length=600)
+    variants: list[VariantEvidence] = Field(max_length=512)
+
+
 class Verdict(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     findings: list[Finding] = Field(max_length=10)
+    impact_evidence: list[ImpactEvidence] = Field(default_factory=list, max_length=128)
 
 
 class State(TypedDict, total=False):
@@ -35,6 +58,8 @@ class State(TypedDict, total=False):
     retry: bool
     model: str
     correction: dict
+    impact_receipt: dict
+    impact_blocked: bool
 
 
 REVIEW_CASES = {
@@ -117,7 +142,7 @@ def inspect_tests(source, edits, handoff):
     return findings
 
 
-def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt):
+def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt, *, impact_review):
     task = handoff["task"]
     trace = Trace(db, run_id)
     trace.memory = Memory(db, run_id, "reviewer", task_id=task)
@@ -126,6 +151,10 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
     if set(source) != set(handoff["read_paths"]) or not set(edits) <= set(handoff["write_paths"]):
         raise PermissionError("Review scope differs from handoff")
     digest = policy.digest(edits)
+    inventory_digest = policy.digest(impact_review["inventory"])
+    if (not set(impact_review["sources"]) <= set(grants["paths"])
+            or impact_review["inventory"]["candidate"] != digest):
+        raise PermissionError("Impact review exceeds the existing read grant or candidate")
     if not receipt["passed"] or receipt["candidate"] != digest:
         raise ValueError("Review requires the exact tested candidate")
 
@@ -144,25 +173,44 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
             limits = {path: len(text.splitlines()) for path, text in edits.items()}
             feed = trace.memory.task_feed(handoff)
             step.details["episode_ids"] = [item["id"] for item in feed["episodes"]]
-            review_source = source
-            if receipt.get("browser"):
-                from .build import export_sources
-                # Compare the two edited files against their originals and the actual data producers.
-                review_source = {path: source[path] for path in edits}
+            review_source = {path: source[path] for path in edits}
             context = {"handoff": handoff, "source": review_source, "edits": edits, "line_limits": limits,
                        "task_feed": feed, "receipt": receipt}
+            context["impact_review"] = impact_review
+            inventory = impact_review["inventory"]
+            step.details["impact_scope"] = {
+                "paths": inventory["paths"], "variant_count": len(inventory["variants"]),
+                "regression_count": len(inventory["regressions"]), "contract_count": len(inventory["contracts"]),
+            }
             if receipt.get("browser"):
+                from .build import export_sources
+                from .tester import export_contract
                 context["producers"] = export_sources(source)
+                context["export_contract"] = export_contract()
             if retry:
                 context["correction"] = state["correction"]
             try:
                 verdict = model.structured(Verdict, skill + " Use only the supplied text. Do not use tools. "
-                                           "Return an empty findings list if the change meets the contract. "
+                                           "Review the whole story using impact_review, not just the current task or its tests. "
+                                           "Follow dependency edges in both directions. Verify producers, consumers, shared interfaces, "
+                                           "valid data variants and preserved behavior against the pinned source and candidate edits. "
+                                           "An edge or literal is a lead, not proof of a runtime dependency. Explain relevance or "
+                                           "non-applicability using source evidence. For a pass, return exactly one impact_evidence "
+                                           "row per inventory path: cite an exact baseline source line and explain the dependency or "
+                                           "regression reviewed. For every retained, added or removed variant from that path, "
+                                           "quote the supplied producer line from the specified baseline or candidate view. Then "
+                                           "cite the corresponding line of the candidate consumer (use edits if "
+                                           "present, otherwise sources). Explain why it is preserved or does not apply; "
+                                           "cite an approved story requirement ID for intentional behavior changes. Do not claim tests ran unless a "
+                                           "receipt says so. Use outcome missing when evidence is unavailable. "
+                                           "Return an empty findings list only if the change meets the contract. "
                                            "Report only actionable defects in edited files. Give each finding "
                                            "an approved check_id and issue category. For export findings, supply "
-                                           "the matching condition from the schema when applicable. For A01 use "
-                                           "case_digest for missing verification digests. For A09 use planned_commit "
-                                           "for a missing planned artifact reference. For A07 use "
+                                           "the matching condition from the schema only when the approved check "
+                                           "requires that behavior. Treat export_contract.output_fields as the "
+                                           "wire allowlist; producer fields do not become requirements merely "
+                                           "because they exist in a snapshot. Do not require a case_digest or "
+                                           "planned_commit field outside the approved wire contract. For A07 use "
                                            "missing_later_id, malformed_id, mixed_ids or planner_stages. "
                                            "For A04 use repeated_case_label, phase_order, superseded_revision, "
                                            "later_attempt or cleared_evidence. For A08 use invalid_timestamp "
@@ -206,7 +254,18 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
             step.details["findings"] = findings
             if findings:
                 step.finish("blocked", "changes_required")
-            return {"findings": findings, "retry": False, "model": model.name}
+                return {"findings": findings, "retry": False, "model": model.name}
+            evidence = [item.model_dump() for item in verdict.impact_evidence]
+            if not impact.validate_review(evidence, impact_review, edits):
+                step.finish("blocked" if retry else "failed", "incomplete_impact_evidence")
+                if retry:
+                    return {"findings": [], "retry": False, "impact_blocked": True}
+                return {"retry": True, "correction": {
+                    "reason": "Supply one grounded source citation per path and all assigned producer variant IDs."}}
+            proof = {"inventory_digest": inventory_digest, "evidence_digest": policy.digest(evidence),
+                     "step_id": step.step_id}
+            step.details["impact_review"] = proof
+            return {"findings": [], "retry": False, "model": model.name, "impact_receipt": proof}
 
     graph = StateGraph(State)
     graph.add_node("inspect", inspect)
@@ -215,5 +274,24 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
     graph.add_conditional_edges("inspect", lambda s: END if s["findings"] else "assess", [END, "assess"])
     graph.add_conditional_edges("assess", lambda s: "assess" if s["retry"] else END, ["assess", END])
     result = graph.compile().invoke({})
+    if result.get("impact_blocked"):
+        raise PermissionError("Reviewer did not substantiate the approved impact inventory")
     return {"passed": not result["findings"], "findings": result["findings"], "candidate": digest,
-            "model": result.get("model"), "skills": versions}
+            "model": result.get("model"), "skills": versions, "impact": result.get("impact_receipt")}
+
+
+def verify_impact_receipt(db, run_id, task, candidate, proof, packet, edits):
+    if not isinstance(proof, dict) or type(proof.get("step_id")) is not int:
+        raise PermissionError("Missing candidate impact review")
+    row = db.execute("""
+        SELECT s.status,s.details,e.payload,e.digest FROM planner_steps s JOIN agent_events e
+        ON e.run_id=s.run_id AND e.step_id=s.id AND e.phase='finished' AND e.agent='reviewer'
+        WHERE s.run_id=%s AND s.id=%s AND s.step='review' AND s.task_id=%s
+        """, (run_id, proof["step_id"], task)).fetchone()
+    if (not row or row["status"] != "passed" or row["details"].get("candidate") != candidate
+            or row["details"].get("impact_review") != proof or policy.digest(row["payload"]) != row["digest"]
+            or proof.get("inventory_digest") != policy.digest(packet["inventory"])):
+        raise PermissionError("Candidate impact review receipt changed")
+    evidence = row["payload"].get("turn", {}).get("reply", {}).get("impact_evidence")
+    if policy.digest(evidence) != proof.get("evidence_digest") or not impact.validate_review(evidence, packet, edits):
+        raise PermissionError("Candidate impact review evidence changed")

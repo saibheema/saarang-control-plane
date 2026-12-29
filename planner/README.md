@@ -342,6 +342,32 @@ Each of the two test design stages can correct one invalid response per task, in
 after a restart. An invalid reply never qualifies as a design or review. The step records
 bounded validation feedback and a diagnostic filename. Only the private local file in
 `SAARANG_ARTIFACT_DIR/diagnostics` retains the full error and rejected reply when available.
+### Read-only story impact review
+
+A new approved plan pins the Graphify dependency graph and source digests. The host expands the
+review scope in both directions across related approved files, supplementing Graphify with Python
+imports and shared client/server routes. A shared route is a lead, not proof of a dependency.
+Every candidate review receives the whole story, pinned baseline, actual edits, and a literal
+producer inventory. A pass requires complete path coverage, exact source citations, and grounded
+producer/consumer citations for the listed variants. Unauthorized or missing impact evidence holds
+the build; the Developer's handoff and write paths do not change. A reviewer assertion is not a
+substitute for an executed check.
+
+QA reruns the original protected suite and frozen acceptance cases, plus the original named unittest
+methods in connected approved regression files. For executable producer cases, an already approved
+`*.saarang-contract.json` path can declare a version-1 data-only object with `producer` (source path),
+`consumers` (source paths), and `cases`. Each case has a `witness` object with `field` and `value` found
+in pinned producer source, and a `fixture` using the existing independent acceptance case format.
+An example can bind a producer's `{"field":"status","value":"held"}` to an approved public consumer
+function and an exact expected result. QA runs the same case on the immutable baseline and the
+integrated candidate in its existing sandbox, records both observation digests, and blocks either
+failure. The candidate cannot replace its own regression tests or contract inputs.
+
+Static graph analysis is limited to approved paths. Dynamic dispatch, generated code, schema
+evolution, and values assembled at runtime may need additional contract fixtures. Literal inventory
+items are review leads, not proof that every producer/consumer pair exchanges that value. Existing
+plans without the pinned graph must be refreshed and approved before a new build.
+
 For JSON export, test design, review and development share an example snapshot, the output
 field layout and the stage names from the pinned history producer. The tester derives the
 expected values independently and can require absent fields or exact document equality.

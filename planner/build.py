@@ -21,7 +21,7 @@ from typing import Annotated, Literal, TypedDict
 
 from saarang import project
 
-from . import developer, images, policy, reviewer, router, spec, tester, tools, versions
+from . import developer, images, impact, policy, reviewer, router, spec, tester, tools, versions
 from .memory import Memory
 from .trace import Trace, check_pause
 
@@ -43,6 +43,8 @@ class ExportUI(BaseModel):
     functions: list[StrictStr] = Field(min_length=1, max_length=400)
     timeline: list[StrictStr] = Field(min_length=1, max_length=30)
     action: list[StrictStr] = Field(min_length=1, max_length=40)
+    card_selection: StrictStr | None = None
+    detail_selection: StrictStr | None = None
 
 
 class ExportTests(BaseModel):
@@ -120,8 +122,9 @@ uses a Store, create its own temporary directory and local store as in A03.
 Read actual schema and independently check expected results. The actual Store can have non-job
 events. Keep fixture map and array expectations separate. Follow the approved steps for the
 extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
-no extra JS, no dependencies, no skip. The host gates the generated Export class when
-Node, Playwright or Chromium is absent. The sandbox requires every case to run without skips.
+no extra JS, no dependencies, no skip. The host gates the generated Export class only when Node is absent; browser methods
+individually require Playwright and Chromium. Keep serializer methods browser-independent.
+The sandbox requires every case to run without skips.
 Keep all checks and expectations.
 When the implementation is wrong, identify the discrepancy in the test and keep the failing
 assertion. Never change expected behavior to match an implementation error.
@@ -144,7 +147,10 @@ def export_sections(handoff, source):
     start = text.index("  if (planner?.length) {")
     end = text.index("    for (const entry of [...planner].reverse()) {", start)
     return {"navigation": "function navigate(destination, id = null) {", "timeline": text[start:end].rstrip("\n"), "detail": "function detail() {",
-            "actions": '  const actions = group("row space");', "test_end": source[test].splitlines(keepends=True)[-1]}
+            "actions": '  const actions = group("row space");',
+            "card_selection": '  const node = button("", () => openJob(job.id), "card");',
+            "detail_selection": "  const job = data.jobs.find(item => item.id === selected);",
+            "test_end": source[test].splitlines(keepends=True)[-1]}
 
 
 def export_sources(source):
@@ -193,8 +199,12 @@ def export_methods(handoff, bodies):
                 not reviewer.has_assertion(tree.body[0].body[0])):
             raise EditError("invalid_test_definition", handoff["write_paths"].index("tests/test_portable.py"),
                             check_index=index)
+        body_names = {node.id for node in ast.walk(tree.body[0].body[0]) if isinstance(node, ast.Name)}
+        browser_helpers = {"_export_downloads", "_export_rejections", "_export_control", "_EXPORT_BROWSER"}
+        if browser_helpers & body_names or key in ("A01", "A02", "A05", "A06", "A08"):
+            method = '    @unittest.skipUnless(_export_ready(), "Requires Playwright and Chromium")\n' + method
         methods.append(method)
-    return ('@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")\n'
+    return ('@unittest.skipUnless(shutil.which("node"), "Requires Node")\n'
             "class Export(unittest.TestCase):\n" + "\n\n".join(methods) + "\n")
 
 
@@ -413,15 +423,22 @@ def repair_test_boundary(handoff, source, saved, body):
             not reviewer.has_assertion(extra)):
         raise PermissionError("Require two independent serializer rejection cases")
     lines[start-1:privacy.end_lineno] = [textwrap.indent(textwrap.dedent(body).strip("\n"), "        ") + "\n"]
-    guard = '@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")'
-    if len(exported.decorator_list) != 1 or lines[exported.lineno-2].strip() != guard:
+    old_guard = '@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")'
+    browser_guard = '@unittest.skipUnless(_export_ready(), "Requires Playwright and Chromium")'
+    node_guard = '@unittest.skipUnless(shutil.which("node"), "Requires Node")'
+    class_guard = lines[exported.lineno - 2].strip()
+    if len(exported.decorator_list) != 1 or class_guard not in {old_guard, node_guard}:
         raise PermissionError("Unexpected export discovery guard")
-    lines[exported.lineno-2] = '@unittest.skipUnless(shutil.which("node"), "Requires Node")\n'
+    lines[exported.lineno - 2] = node_guard + "\n"
+    if len(privacy.decorator_list) == 1 and lines[privacy.lineno - 2].strip() in {old_guard, browser_guard}:
+        del lines[privacy.lineno - 2]
     browser_methods = [methods[names[key]] for key in ("A01", "A02", "A05", "A06", "A08")]
     for method in sorted(browser_methods, key=lambda item: item.lineno, reverse=True):
-        lines.insert(method.lineno - 1, "    " + guard + "\n")
+        if not method.decorator_list:
+            lines.insert(method.lineno - 1, "    " + browser_guard + "\n")
     ready = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_export_ready")
-    lines.insert(ready.lineno - 1, "@functools.lru_cache(maxsize=1)\n")
+    if not ready.decorator_list:
+        lines.insert(ready.lineno - 1, "@functools.lru_cache(maxsize=1)\n")
     updated = "".join(lines)
     compile(updated, test, "exec")
     return export_patch(handoff, source, {**saved, test: updated})
@@ -715,7 +732,11 @@ Resolve exactly one matching job in snapshot.jobs. The action calls serializeJob
 navigation replaces just the navigate declaration. A click on a card without an id passes undefined.
 The default id=null loses this distinction and returns to Jobs without a button. Preserve undefined
 for destination "Job" and null for other destinations. Keep the existing body. The selected malformed
-job must render, and pressing Export JSON must alert and download nothing.
+job must render, and pressing Export JSON must alert and download nothing. If cards lack IDs,
+they must still be individually selectable. For this case, use card_selection to replace
+the single Job card click handler and detail_selection to replace the single job lookup.
+Retain the clicked malformed record for rendering only; it must never become a valid export identity.
+Keep numeric ID selection unchanged for valid jobs. Return null for either unchanged fragment.
 timeline replaces only the given fragment. Preserve the surrounding loop and balanced braces.
 action is the button and download handler inserted immediately after the actions declaration.
 Use window.alert with a fixed message for rejected input. Preserve patch and polling.
@@ -750,6 +771,10 @@ in different order, preserving repeated occurrences and distinct builds.
             TextEdit(before=sections["actions"], after=sections["actions"] + "\n" + "\n".join(product.action))]
         if product.navigation != sections["navigation"]:
             changes.append(TextEdit(before=sections["navigation"], after=product.navigation))
+        for field in ("card_selection", "detail_selection"):
+            fragment = getattr(product, field)
+            if fragment is not None and fragment != sections[field]:
+                changes.append(TextEdit(before=sections[field], after=fragment))
         check()
         with trace.step("check_ui", task_id=task, attempt_number=attempt, correction=correction) as step:
             try:
@@ -1336,7 +1361,18 @@ class Build:
                                              lambda: time.monotonic() < self.deadline)
         if commit != self.spec["commit"] or set(files) != self.paths:
             raise PermissionError("Repository changed. Replan and approve again.")
+        impact.verify_snapshot(self.execution.get("review_graph"), commit, files)
         return files
+
+    def review_packet(self, files, edits):
+        grants = self.quality["reviewer"]
+        policy.require(grants, "review_read", "tool")
+        protected = policy.require(self.quality["tester"], "qa_test", "tool")["test_file"]
+        return impact.packet(self.spec, files, edits, grants["paths"], protected)
+
+    def verify_review_impact(self, db, handoff, files, edits, review):
+        reviewer.verify_impact_receipt(db, self.run_id, handoff["task"], policy.digest(edits),
+                                       review.get("impact"), self.review_packet(files, edits), edits)
 
     def checkpoint(self, db, handoff, source, state):
         payload = {"input": policy.digest([self.checksum, handoff, source]),
@@ -1408,6 +1444,8 @@ class Build:
             if "review" in receipt and (receipt["review"]["passed"] is not True or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
+            if "review" in receipt:
+                self.verify_review_impact(db, handoff, files, edits, receipt["review"])
             step.details.update(candidate=receipt["candidate"], reviewed="review" in receipt)
             return {"edits": edits, "receipt": receipt}
 
@@ -1664,7 +1702,8 @@ class Build:
                                                state["receipt"].get("independent_acceptance"), "developer")
                 verdict = reviewer.review(db, self.run_id, self.quality["reviewer"],
                                           *self.instructions["reviewer"], handoff, source,
-                                          state["edits"], state["receipt"])
+                                          state["edits"], state["receipt"],
+                                          impact_review=self.review_packet(files, state["edits"]))
                 if not verdict["passed"]:
                     # A tested candidate is provisional. A rejected one must never be restored.
                     db.execute("DELETE FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
@@ -1762,13 +1801,18 @@ class Build:
             units.extend(unit for receipt in state["receipts"] for unit in receipt["unit_tests"])
             self.verify_tasks(number, state["files"], state["edits"], state["receipts"])
             files = {**state["files"], **state["edits"]}
+            impact_regression = self.run_impact_regression(files)
             receipt = tester.verify(self.db, self.run_id, self.quality["tester"], *self.instructions["tester"],
                                     handoffs, files, units, self.metrics, number == len(self.waves))
             if receipt["passed"] is not True:
                 raise ValueError("Combined wave blocked. Inspect the tester trace.")
+            receipt["impact_regression"] = impact_regression
             receipts = [*state["receipts"], receipt]
             step.details.update(checks=receipt["checks"], candidate=policy.digest(files),
-                                receipts_digest=policy.digest(receipts))
+                                receipts_digest=policy.digest(receipts), impact_regression={
+                                    "tests": len(impact_regression["checks"]),
+                                    "contracts": len(impact_regression["candidate_contracts"]),
+                                })
             self.snapshot()
             self.verify_wave(number, files, receipt)
             self.db.execute("""INSERT INTO build_waves(run_id,wave,edits,digest,receipts)
@@ -1791,6 +1835,7 @@ class Build:
                     or review.get("findings") != [] or receipt.get("unit_count") != len(receipt["unit_tests"])
                     or receipt.get("acceptance_ids") != [check["id"] for check in task["checks"]]):
                 raise PermissionError("Incomplete task verification or review")
+            self.verify_review_impact(self.db, task, files, scoped, review)
             self.check_independent_receipt(self.db, task, candidate, receipt.get("independent_acceptance"), "developer")
             self.check_browser_receipt(self.db, task, files, scoped, receipt)
             stages = self.db.execute("""SELECT step FROM planner_steps WHERE run_id=%s AND task_id=%s
@@ -1798,6 +1843,31 @@ class Build:
                 AND status='passed'""", (self.run_id, task["task"], candidate))
             if {item["step"] for item in stages} != {"sandbox", "review_static", "review"}:
                 raise PermissionError("Missing task verification or review step")
+
+    def run_impact_regression(self, files):
+        grants = self.quality["tester"]
+        policy.require(grants, "qa_read", "tool")
+        profile = policy.require(grants, "qa_test", "tool")
+        test = profile["test_file"]
+        checks = impact.regression_checks(self.spec, self.base, test, candidate=files)
+        paths = {entry["test_file"] for entry in checks}
+        if not set(files) <= set(grants["paths"]):
+            raise PermissionError("Impact regression exceeds the existing QA scope")
+        proof = {"checks": checks, "output_digest": None, "candidate": policy.digest(files),
+                 "baseline_contracts": impact.contract_probes(self.spec, self.base, grants, profile,
+                                                              review_snapshot=files),
+                 "candidate_contracts": impact.contract_probes(self.spec, self.base, grants, profile, candidate=files)}
+        if checks:
+            # Use the original test bodies, not candidate-authored substitutes.
+            regression = developer.run_suite(
+                grants, {"task": "impact", "developer": "tester", "base_commit": self.spec["commit"],
+                         "checks": checks, "task_checks_only": True},
+                {**files, **{path: self.base[path] for path in paths}}, {}, test,
+                ("qa_read", "qa_test"), incremental=True)
+            if regression["passed"] is not True:
+                raise ValueError("Impacted baseline regression failed on the integrated candidate")
+            proof["output_digest"] = regression["output_digest"]
+        return proof
 
     def verify_wave(self, number, files, receipt):
         checks = [c for wave in self.waves[:number] for task in wave["handoffs"] for c in task["checks"]]
@@ -1817,6 +1887,21 @@ class Build:
         profile = policy.require(self.quality["tester"], "qa_test", "tool")
         if receipt.get("test") != profile["test_file"]:
             raise PermissionError("Missing protected regression evidence")
+        expected = impact.regression_checks(self.spec, self.base, profile["test_file"], candidate=files)
+        proof = receipt.get("impact_regression", {})
+        paths, _ = impact.selection(self.spec, files)
+        contracts = impact.contract_inventory({path: self.base[path] for path in paths})
+        expected_cases = [(item["path"], case["fixture"]["name"], case["witness"])
+                          for item in contracts for case in item["cases"]]
+        def observed_cases(key):
+            return [(item["path"], item["case"], item["witness"])
+                    for item in proof.get(key, ())
+                    if re.fullmatch(r"[a-f0-9]{64}", item.get("observation_digest", ""))]
+        if (proof.get("candidate") != candidate or proof.get("checks") != expected
+                or bool(proof.get("output_digest")) != bool(expected)
+                or observed_cases("baseline_contracts") != expected_cases
+                or observed_cases("candidate_contracts") != expected_cases):
+            raise PermissionError("Missing or stale impacted regression evidence")
         if number == len(self.waves):
             scenarios = receipt.get("independent_cases", {})
             metrics = receipt.get("metrics", [])
@@ -1845,6 +1930,7 @@ class Build:
         self.trace.recover()
         with self.trace.step("build", spec_hash=self.checksum) as step:
             base = self.snapshot()
+            self.base = base
             self.reuse = None
             self.repair = repair
             if repair and not reuse:

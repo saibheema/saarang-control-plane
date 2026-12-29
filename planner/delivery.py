@@ -130,6 +130,15 @@ class Delivery:
                                and item["candidate"] == item["review"]["candidate"] for item in receipts[:-1])
                     or not receipts[-1]["passed"] or not receipts[-1]["security"]["passed"]):
                 raise PermissionError("Incomplete quality evidence")
+            impact_receipt = receipts[-1].get("impact_regression", {})
+            if (not self.spec["execution"].get("review_graph")
+                    or impact_receipt.get("candidate") != receipts[-1].get("candidate")
+                    or any(not item["review"].get("impact") for item in receipts[:-1])
+                    or not self.db.execute("""
+                        SELECT 1 FROM planner_steps WHERE run_id=%s AND step='integrate'
+                        AND status='passed' AND details->>'wave'=%s AND details->>'receipts_digest'=%s
+                        """, (self.run_id, str(count), policy.digest(receipts))).fetchone()):
+                raise PermissionError("Missing or changed impact review and regression evidence")
         combined = {path: value for wave in waves for path, value in wave["edits"].items()}
         if combined != result["edits"]:
             raise PermissionError("Candidate differs from the verified waves")

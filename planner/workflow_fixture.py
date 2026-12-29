@@ -196,6 +196,23 @@ class WorkflowFixture(unittest.TestCase):
         schema = request["schema"]["title"]
         self.calls.append((schema, command[command.index("--model")+1]))
         answer = self.response(schema, request["data"])
+        if schema == "Verdict" and answer.get("findings") == [] and "impact_evidence" not in answer:
+            packet = request["data"]["impact_review"]
+            evidence = []
+            for path, source in packet["sources"].items():
+                lines = source.splitlines()
+                line = next(n for n, text in enumerate(lines, 1) if text.strip())
+                variants = [{"id": item["id"], "source": (
+                                 request["data"]["edits"][path].splitlines()[item["line"] - 1]
+                                 if item["source_view"] == "candidate" else lines[item["line"] - 1]),
+                             "consumer_path": next(iter(request["data"]["edits"])), "consumer_line": 1,
+                             "consumer_source": next(iter(request["data"]["edits"].values())).splitlines()[0],
+                             "outcome": "preserved", "observation": "Synthetic reviewer checked the linked consumer."}
+                            for item in packet["inventory"]["variants"] if item["path"] == path]
+                evidence.append({"path": path, "line": line, "source": lines[line-1],
+                                 "outcome": "reviewed", "observation": "Synthetic reviewer verified this fixture.",
+                                 "variants": variants})
+            answer = {**answer, "impact_evidence": evidence}
         # Convert the fixture's expected file contents to anchored wire edits. The real
         # candidate parser never accepts the legacy full-file response.
         if schema == "Candidate" and "edits" in answer:

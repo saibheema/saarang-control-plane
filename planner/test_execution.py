@@ -84,6 +84,23 @@ class Downloads(unittest.TestCase):
 
 
 class PortableDiscovery(unittest.TestCase):
+    def test_serializer_and_unit_discovery_do_not_require_a_browser(self):
+        handoff = {"write_paths": [TEST], "steps": [],
+                   "checks": [{"id": check_id, "test_case": "test_" + check_id.lower()}
+                              for check_id in ("A01", "A09")]}
+        bodies = {key: "observed = 1\nself.assertEqual(observed, 1)" for key in ("A01", "A09", "unit")}
+        namespace = {"unittest": unittest, "shutil": __import__("shutil"), "_export_ready": lambda: False}
+        with patch("shutil.which", return_value="/usr/bin/node"):
+            exec(build.export_methods(handoff, bodies), namespace)
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(namespace["Export"])
+        result = unittest.TestResult()
+        suite.run(result)
+        self.assertTrue(result.wasSuccessful())
+        self.assertEqual(result.testsRun, 3)
+        self.assertEqual(len(result.skipped), 1)
+        self.assertIn("test_a01", result.skipped[0][0].id())
+
+
     def test_reuse_pins_both_files_and_only_appends_regressions(self):
         cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
         handoff = {"checks": [{"id": key, "test_case": name, "test_file": TEST}
