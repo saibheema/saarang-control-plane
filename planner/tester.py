@@ -488,6 +488,7 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                         {"check_id": case.check_id, "case": case.name, "driver": case.driver,
                          "expected": case.expected, "exact": case.exact,
                          "absent": case.absent, "absent_or_null": case.absent_or_null,
+                         "rejected_defect": case.defect,
                          "checks_alert_or_output_markers": bool(case.forbidden_text)}
                         for case in host_cases
                     ]
@@ -505,7 +506,9 @@ observation counts alerts and downloads and enforces forbidden_text against the 
 before it is reduced to counts. If supplied, host_observations describes immutable
 host controls that the runner executes with the agent fixtures. Check overall coverage
 using both; assess concrete fixture inputs and counterexamples for the editable agent
-fixtures. For any gap, name the approved behavior and the additional executable agent
+fixtures. Do not require an agent case to repeat an assertion already made by a host
+control (including the host's exact checks of the allowlist). For any genuine gap,
+name the approved behavior and the additional executable agent
 case needed. Do not ask the agent to replace or rewrite an immutable host control. The host separately checks real download bytes,
 browser side effects and patch compatibility. Check the independent data fixtures for
 whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
@@ -1120,12 +1123,27 @@ def export_coverage(handoff):
          "evidence": {"before": {"checks": [False, True]}, "after": {"checks": [True, True]}}},
         "An unmatched draft action is treated as approval.")
 
+    planned_reference = "1" * 40
+    partial_evidence = {key: value for key, value in job["evidence"].items() if key != "base"}
+    add("A03", "no_base_from_planned_commit", "serializer", snapshot(build, jobs=[
+        dict(job, plan=dict(job["plan"], commit=planned_reference), evidence=partial_evidence)]),
+        {"evidence": {"candidate": partial_evidence["candidate"], "suite": partial_evidence["suite"],
+                      "before": {"checks": [False, True]}, "after": {"checks": [True, True]}}},
+        {"evidence": {"candidate": partial_evidence["candidate"], "suite": partial_evidence["suite"],
+                      "before": {"checks": [False, True]}, "after": {"checks": [True, True]},
+                      "base": planned_reference}},
+        "An unobserved evidence base is invented from the pinned plan commit.", forbidden_text=[planned_reference])
+
     later = dict(build, id=10, attempt=2)
     old_revision = dict(build, id=2, revision=1, run_id="d"*64)
     early_build = dict(build, id=5)
     start = dict(check, id=6, detail={**check["detail"], "build": 5, "passed": None})
     end = dict(check, detail={**check["detail"], "build": 5})
     history = [dict(position=0, attempt=1, build=5, phase="baseline", passed=passed) for passed in (None, False)]
+    add("A04", "superseded_revision", "serializer", snapshot(old_revision, end, start, early_build),
+        {"events": [fields(e) for e in (early_build, start, end)], "verification_history": history},
+        {"events": [fields(e) for e in (old_revision, early_build, start, end)], "verification_history": history},
+        "A superseded revision is included in a current revision's ordered journal.")
     for state in ("queued", "building"):
         value = {"events": [fields(e) for e in (early_build, start, end, later)],
                  "outcome": state, "verification_history": history}
