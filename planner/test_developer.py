@@ -158,12 +158,16 @@ class Builder(unittest.TestCase):
         ui, test = "saarang/ui/app.js", "tests/test_portable.py"
         source = {path: Path(path).read_text() for path in (ui, test)}
         task = {"write_paths": [ui, test], "checks": [{"test_file": test, "test_case": "test_a"}]}
-        self.assertEqual(source[test].count("    def test_"), 9)
+        self.assertIn("def test_demo_cli_audit(self):", source[test])
         preserve_baseline(task, source, {test: source[test]+"\n# added\n", ui: source[ui]+"\n// added\n"})
-        for path, text in [(test, source[test].replace("class Portable(", "class Other(")),
+        mutations = [(test, source[test].replace("class Portable(", "class Other(")),
                            (test, source[test].replace("test_demo_cli_audit", "other")),
                            (test, source[test].replace("self.assertTrue", "self.assertFalse", 1)),
-                           (ui, source[ui].replace("function detail()", "function unused()"))]:
+                           (ui, source[ui].replace("function detail()", "function unused()"))]
+        with_export = "def test_export_preserves_postgres_microsecond_order"
+        if with_export in source[test]:
+            mutations.append((test, source[test].replace(with_export, "def renamed")))
+        for path, text in mutations:
             with self.subTest(path=path), self.assertRaises(EditError):
                 preserve_baseline(task, source, {path: text})
 
