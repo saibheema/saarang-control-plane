@@ -130,8 +130,13 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
                 validate_download_journal(case)
             if not isinstance(case.expected, dict) or not case.expected:
                 raise ValueError("Require concrete observable fields")
-            if case.driver == "reject" and case.expected != {"alerts": 1, "downloads": 0}:
-                raise ValueError("Require exactly one alert and no download")
+            if case.driver == "reject":
+                if case.expected != {"alerts": 1, "downloads": 0}:
+                    raise ValueError("Require exactly one alert and no download")
+                if with_host_coverage and (
+                        not case.forbidden_text or not all(
+                            contains_marker(inputs, [marker]) for marker in case.forbidden_text)):
+                    raise ValueError(f"Reject fixture {case.name} must forbid a marker from its input")
             if case.driver in ("download", "reject") and "saarang/ui/index.html" not in handoff["read_paths"]:
                 raise PermissionError("Browser fixture requires the approved page")
             if not isinstance(case.wrong_output, dict):
@@ -186,8 +191,11 @@ def export_contract():
             "Missing evidence can be omitted or null.",
         ],
         "driver_observations": {
-            "download": "Real Chromium opens the Job timeline, clicks one button and parses the download. "
-                        "The driver fails on page errors, alerts, side effects or a download count other than one.",
+            "download": "Real Chromium opens the Job timeline, asserts exactly one Export JSON button, clicks it "
+                        "and parses exactly one download. The driver fails on page errors, alerts or side effects.",
+            "protected_browser_gate": "Separately from model fixtures, the host always exercises completed and held "
+                                      "jobs and invalid first planner identity in Chromium. On the completed job it "
+                                      "clicks Download patch and compares the actual downloaded bytes with a local response.",
             "reject": "Expected counts are 1 alert and 0 downloads. forbidden_text is checked against the raw alerts before redaction.",
             "serializer": "The host checks the entire source snapshot for mutation including array order. "
                           "Only a thrown rejection produces the driver's {error:true} observation. "
@@ -434,6 +442,7 @@ When required_coverage is supplied the host adds those executable cases separate
 recreate or rename them. Supply one compact complementary case per assigned check, and focus
 corrections on flaws in your own cases. A reject case may use forbidden_text with synthetic
 markers; the host checks those against the alerts without recording the alert text.
+For required_coverage, every reject case must include a synthetic input marker in forbidden_text.
 For EVERY case, describe one plausible implementation defect in defect. Supply wrong_output,
 the concrete synthetic JSON result that defect would produce on these exact inputs. Keep
 unrelated values correct. It must fail the same comparison as the actual result would.
@@ -1018,7 +1027,7 @@ def export_coverage(handoff):
                                     defect=defect, **options))
 
     def reject(check_id, name, inputs):
-        add(check_id, "reject_" + name, "reject", inputs, {"alerts": 1, "downloads": 0},
+        add(check_id, "reject_" + name, "reject", {**inputs, "sample": marker}, {"alerts": 1, "downloads": 0},
             {"alerts": 0, "downloads": 1}, "An invalid " + name.replace("_", " ") + " is accepted.",
             forbidden_text=[marker])
 
@@ -1149,7 +1158,7 @@ def export_coverage(handoff):
     ):
         reference = dict(check, detail={**check["detail"], "build": changes["id"]}) if "id" in changes else check
         if name == "foreign_run":
-            add("A06", "reject_foreign_run", "reject", snapshot(dict(build, **changes), reference),
+            add("A06", "reject_foreign_run", "reject", snapshot(dict(build, **changes), reference, sample=marker),
                 {"alerts": 1, "downloads": 0}, {"alerts": 0, "downloads": 1},
                 "An exporter drops both run fences: the selected journal admits mixed runs and "
                 "the verification lookup accepts a building record from the wrong run.",
@@ -1169,7 +1178,8 @@ def export_coverage(handoff):
         ("mixed", [planner_entry, dict(planner_entry, run_id="c"*64)]),
     ):
         add("A07", "planner_" + name, "serializer", snapshot(build, planner_timelines={"41": entries}),
-            {"run_id": build["run_id"]}, {"run_id": build["run_id"], "planner": {}},
+            {"run_id": build["run_id"], "events": [fields(build)]},
+            {"run_id": build["run_id"], "events": [fields(build)], "planner": {}},
             "Invalid planner identity adds planner data to the journal.", absent=["planner"])
     valid_stage = {k: planner_entry[k] for k in ("stage", "status", "attempt", "timestamp")}
     foreign_stage = dict(valid_stage, timestamp="2026-01-02 00:00:00+00")
