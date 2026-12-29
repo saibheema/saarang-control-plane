@@ -152,7 +152,9 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
             context = {"handoff": handoff, "source": review_source, "edits": edits, "line_limits": limits,
                        "task_feed": feed, "receipt": receipt}
             if receipt.get("browser"):
+                from .tester import export_contract
                 context["producers"] = export_sources(source)
+                context["export_contract"] = export_contract()
             if retry:
                 context["correction"] = state["correction"]
             try:
@@ -160,9 +162,11 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt)
                                            "Return an empty findings list if the change meets the contract. "
                                            "Report only actionable defects in edited files. Give each finding "
                                            "an approved check_id and issue category. For export findings, supply "
-                                           "the matching condition from the schema when applicable. For A01 use "
-                                           "case_digest for missing verification digests. For A09 use planned_commit "
-                                           "for a missing planned artifact reference. For A07 use "
+                                           "the matching condition from the schema only when the approved check "
+                                           "requires that behavior. Treat export_contract.output_fields as the "
+                                           "wire allowlist; producer fields do not become requirements merely "
+                                           "because they exist in a snapshot. Do not require a case_digest or "
+                                           "planned_commit field outside the approved wire contract. For A07 use "
                                            "missing_later_id, malformed_id, mixed_ids or planner_stages. "
                                            "For A04 use repeated_case_label, phase_order, superseded_revision, "
                                            "later_attempt or cleared_evidence. For A08 use invalid_timestamp "
