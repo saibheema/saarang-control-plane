@@ -84,6 +84,15 @@ def validate_download_journal(case):
                 raise ValueError(f"Download fixture {case.name} requires a journal stage from journal_stages")
 
 
+def acceptance_target(case, browser):
+    """Identify the public consumer used by an existing isolated fixture driver."""
+    if case.driver == "python":
+        return case.inputs["module"].replace(".", "/") + ".py"
+    if browser == "job_export":
+        return "saarang/ui/app.js"
+    raise PermissionError("No approved browser consumer for this acceptance driver")
+
+
 def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
     """Only inert fixtures for approved public interfaces are allowed in the independent suite."""
     checks = {c["id"] for c in handoff["checks"]}
@@ -110,11 +119,11 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
             if (not isinstance(module, str) or not isinstance(name, str)
                     or not all(part.isidentifier() for part in module.split("."))
                     or not name.isidentifier() or name.startswith("_")
-                    or module.replace(".", "/") + ".py" not in set(handoff["read_paths"]) - test_paths
+                    or acceptance_target(case, browser) not in set(handoff["read_paths"]) - test_paths
                     or not isinstance(inputs["args"], list) or not isinstance(inputs["kwargs"], dict)):
                 raise ValueError("Invalid Python acceptance interface")
         else:
-            if browser != "job_export" or "saarang/ui/app.js" not in handoff["read_paths"]:
+            if acceptance_target(case, browser) not in handoff["read_paths"]:
                 raise PermissionError("Unapproved browser or serializer driver")
             if "store_fixture" in inputs:
                 if (case.driver != "serializer" or set(inputs) != {"store_fixture"}

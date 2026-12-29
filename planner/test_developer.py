@@ -302,6 +302,7 @@ class Builder(unittest.TestCase):
         self.assertEqual(self.builder.db.execute.call_count, 1)
         self.builder.db.reset_mock()
         with patch.object(self.builder, "verify_tasks"), \
+                patch.object(self.builder, "run_impact_regression"), \
                 patch("planner.tester.verify", return_value={"passed": False, "candidate": "digest", "checks": 0}):
             with self.assertRaisesRegex(ValueError, "blocked"):
                 self.builder.integrate(state)

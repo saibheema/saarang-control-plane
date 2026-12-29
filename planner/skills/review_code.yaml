@@ -1,6 +1,10 @@
 name: review_code
 instructions: >-
-  During candidate review, review the actual change for correctness, edge cases, state transitions and regressions.
+  During candidate review, assess the whole approved story, not just the task or the named tests.
+  Use the pinned dependency paths to follow upstream producers and downstream consumers, including
+  shared types, routes, data shapes, valid values, and unchanged public behavior. Verify each
+  relationship against actual source. Do not infer a dependency or public contract from its name.
+  Report missing impact evidence even when the assigned acceptance checks passed.
   Report only reproducible defects. Cite the changed file and exact line in the candidate.
   Explain the failing input and impact. Ignore stylistic preferences.
   During fixture review there is no candidate or line number. Identify the check ID and

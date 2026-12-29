@@ -21,7 +21,7 @@ from typing import Annotated, Literal, TypedDict
 
 from saarang import project
 
-from . import developer, images, policy, reviewer, router, spec, tester, tools, versions
+from . import developer, images, impact, policy, reviewer, router, spec, tester, tools, versions
 from .memory import Memory
 from .trace import Trace, check_pause
 
@@ -1361,7 +1361,18 @@ class Build:
                                              lambda: time.monotonic() < self.deadline)
         if commit != self.spec["commit"] or set(files) != self.paths:
             raise PermissionError("Repository changed. Replan and approve again.")
+        impact.verify_snapshot(self.execution.get("review_graph"), commit, files)
         return files
+
+    def review_packet(self, files, edits):
+        grants = self.quality["reviewer"]
+        policy.require(grants, "review_read", "tool")
+        protected = policy.require(self.quality["tester"], "qa_test", "tool")["test_file"]
+        return impact.packet(self.spec, files, edits, grants["paths"], protected)
+
+    def verify_review_impact(self, db, handoff, files, edits, review):
+        reviewer.verify_impact_receipt(db, self.run_id, handoff["task"], policy.digest(edits),
+                                       review.get("impact"), self.review_packet(files, edits), edits)
 
     def checkpoint(self, db, handoff, source, state):
         payload = {"input": policy.digest([self.checksum, handoff, source]),
@@ -1433,6 +1444,8 @@ class Build:
             if "review" in receipt and (receipt["review"]["passed"] is not True or
                                         receipt["review"]["candidate"] != receipt["candidate"]):
                 raise PermissionError("Invalid checkpoint review")
+            if "review" in receipt:
+                self.verify_review_impact(db, handoff, files, edits, receipt["review"])
             step.details.update(candidate=receipt["candidate"], reviewed="review" in receipt)
             return {"edits": edits, "receipt": receipt}
 
@@ -1689,7 +1702,8 @@ class Build:
                                                state["receipt"].get("independent_acceptance"), "developer")
                 verdict = reviewer.review(db, self.run_id, self.quality["reviewer"],
                                           *self.instructions["reviewer"], handoff, source,
-                                          state["edits"], state["receipt"])
+                                          state["edits"], state["receipt"],
+                                          impact_review=self.review_packet(files, state["edits"]))
                 if not verdict["passed"]:
                     # A tested candidate is provisional. A rejected one must never be restored.
                     db.execute("DELETE FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
@@ -1787,13 +1801,18 @@ class Build:
             units.extend(unit for receipt in state["receipts"] for unit in receipt["unit_tests"])
             self.verify_tasks(number, state["files"], state["edits"], state["receipts"])
             files = {**state["files"], **state["edits"]}
+            impact_regression = self.run_impact_regression(files)
             receipt = tester.verify(self.db, self.run_id, self.quality["tester"], *self.instructions["tester"],
                                     handoffs, files, units, self.metrics, number == len(self.waves))
             if receipt["passed"] is not True:
                 raise ValueError("Combined wave blocked. Inspect the tester trace.")
+            receipt["impact_regression"] = impact_regression
             receipts = [*state["receipts"], receipt]
             step.details.update(checks=receipt["checks"], candidate=policy.digest(files),
-                                receipts_digest=policy.digest(receipts))
+                                receipts_digest=policy.digest(receipts), impact_regression={
+                                    "tests": len(impact_regression["checks"]),
+                                    "contracts": len(impact_regression["candidate_contracts"]),
+                                })
             self.snapshot()
             self.verify_wave(number, files, receipt)
             self.db.execute("""INSERT INTO build_waves(run_id,wave,edits,digest,receipts)
@@ -1816,6 +1835,7 @@ class Build:
                     or review.get("findings") != [] or receipt.get("unit_count") != len(receipt["unit_tests"])
                     or receipt.get("acceptance_ids") != [check["id"] for check in task["checks"]]):
                 raise PermissionError("Incomplete task verification or review")
+            self.verify_review_impact(self.db, task, files, scoped, review)
             self.check_independent_receipt(self.db, task, candidate, receipt.get("independent_acceptance"), "developer")
             self.check_browser_receipt(self.db, task, files, scoped, receipt)
             stages = self.db.execute("""SELECT step FROM planner_steps WHERE run_id=%s AND task_id=%s
@@ -1823,6 +1843,31 @@ class Build:
                 AND status='passed'""", (self.run_id, task["task"], candidate))
             if {item["step"] for item in stages} != {"sandbox", "review_static", "review"}:
                 raise PermissionError("Missing task verification or review step")
+
+    def run_impact_regression(self, files):
+        grants = self.quality["tester"]
+        policy.require(grants, "qa_read", "tool")
+        profile = policy.require(grants, "qa_test", "tool")
+        test = profile["test_file"]
+        checks = impact.regression_checks(self.spec, self.base, test, candidate=files)
+        paths = {entry["test_file"] for entry in checks}
+        if not set(files) <= set(grants["paths"]):
+            raise PermissionError("Impact regression exceeds the existing QA scope")
+        proof = {"checks": checks, "output_digest": None, "candidate": policy.digest(files),
+                 "baseline_contracts": impact.contract_probes(self.spec, self.base, grants, profile,
+                                                              review_snapshot=files),
+                 "candidate_contracts": impact.contract_probes(self.spec, self.base, grants, profile, candidate=files)}
+        if checks:
+            # Use the original test bodies, not candidate-authored substitutes.
+            regression = developer.run_suite(
+                grants, {"task": "impact", "developer": "tester", "base_commit": self.spec["commit"],
+                         "checks": checks, "task_checks_only": True},
+                {**files, **{path: self.base[path] for path in paths}}, {}, test,
+                ("qa_read", "qa_test"), incremental=True)
+            if regression["passed"] is not True:
+                raise ValueError("Impacted baseline regression failed on the integrated candidate")
+            proof["output_digest"] = regression["output_digest"]
+        return proof
 
     def verify_wave(self, number, files, receipt):
         checks = [c for wave in self.waves[:number] for task in wave["handoffs"] for c in task["checks"]]
@@ -1842,6 +1887,21 @@ class Build:
         profile = policy.require(self.quality["tester"], "qa_test", "tool")
         if receipt.get("test") != profile["test_file"]:
             raise PermissionError("Missing protected regression evidence")
+        expected = impact.regression_checks(self.spec, self.base, profile["test_file"], candidate=files)
+        proof = receipt.get("impact_regression", {})
+        paths, _ = impact.selection(self.spec, files)
+        contracts = impact.contract_inventory({path: self.base[path] for path in paths})
+        expected_cases = [(item["path"], case["fixture"]["name"], case["witness"])
+                          for item in contracts for case in item["cases"]]
+        def observed_cases(key):
+            return [(item["path"], item["case"], item["witness"])
+                    for item in proof.get(key, ())
+                    if re.fullmatch(r"[a-f0-9]{64}", item.get("observation_digest", ""))]
+        if (proof.get("candidate") != candidate or proof.get("checks") != expected
+                or bool(proof.get("output_digest")) != bool(expected)
+                or observed_cases("baseline_contracts") != expected_cases
+                or observed_cases("candidate_contracts") != expected_cases):
+            raise PermissionError("Missing or stale impacted regression evidence")
         if number == len(self.waves):
             scenarios = receipt.get("independent_cases", {})
             metrics = receipt.get("metrics", [])
@@ -1870,6 +1930,7 @@ class Build:
         self.trace.recover()
         with self.trace.step("build", spec_hash=self.checksum) as step:
             base = self.snapshot()
+            self.base = base
             self.reuse = None
             self.repair = repair
             if repair and not reuse:

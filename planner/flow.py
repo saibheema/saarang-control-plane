@@ -455,7 +455,10 @@ class Planner:
     def save_plan(self, state):
         with self.trace.step("dispatch") as step:
             draft = spec.NativeDraft.model_validate(state["draft"])
+            from . import impact
+
             execution = dispatch.schedule(draft, state["graph"])
+            execution["review_graph"] = impact.pin_graph(state["graph"], state["sources"])
             execution["developer_image"] = self.policy["images"]["developer"]
             developer = policy.resolve(self.db, self.scope, self.job["repository"], agent="developer")
             routing = developer["grants"].get("dev_router", {}).get("settings") or {}
