@@ -1040,9 +1040,11 @@ def export_coverage(handoff):
                                     defect=defect, **options))
 
     def reject(check_id, name, inputs):
+        defect = ("The exporter coerces an unsafe numeric build reference and continues without "
+                  "requiring a real earlier building event."
+                  if name == "unsafe_build" else "An invalid " + name.replace("_", " ") + " is accepted.")
         add(check_id, "reject_" + name, "reject", {**inputs, "sample": marker}, {"alerts": 1, "downloads": 0},
-            {"alerts": 0, "downloads": 1}, "An invalid " + name.replace("_", " ") + " is accepted.",
-            forbidden_text=[marker])
+            {"alerts": 0, "downloads": 1}, defect, forbidden_text=[marker])
 
     held = dict(job, id=77, revision=3, attempt=0, state="held", task="Held export fixture",
                 ticket="story:held-coverage", approval=marker, plan=None, evidence=None)
