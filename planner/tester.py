@@ -182,7 +182,8 @@ def export_contract():
             "Preserve ordered boolean arrays or map values independently for before and after. "
             "Fixture plans can have four checks and five recorded verdicts. Never infer evidence.base from plan.commit.",
             "Use planner_stages for valid stages. Match request_id to ticket and revision, order by timestamp. "
-            "Omit planner for invalid identity. Missing evidence can be omitted or null.",
+            "Omit planner for invalid identity or unsafe planner stage/status. Do not substitute invented values. "
+            "Missing evidence can be omitted or null.",
         ],
         "driver_observations": {
             "download": "Real Chromium opens the Job timeline, clicks one button and parses the download. "
@@ -1038,6 +1039,7 @@ def export_coverage(handoff):
                  "events": [fields(event) for event in (approved, build, check, waiting, accepted)],
                  "approvals": [{"id": event["id"], "kind": event["kind"], "action": event["detail"]["action"]}
                                for event in (approved, accepted)],
+                 "planned_checks": [0, 1],
                  "evidence": {**{key: job["evidence"][key] for key in ("candidate", "base", "suite")},
                               "before": {"exit": 1, "checks": [False, True]},
                               "after": {"exit": 0, "checks": [True, True]}}}
@@ -1094,6 +1096,17 @@ def export_coverage(handoff):
             snapshot(later, end, old_revision, start, early_build, jobs=[current]),
             value, dict(value, verification_history=[]), "A later attempt discards older recorded check events.",
             absent_or_null=["evidence"])
+
+    current_evidence = {"before": {"exit": 1, "checks": [True, False]},
+                        "after": {"exit": 0, "checks": [False, True]}}
+    add("A04", "current_evidence_is_not_history", "serializer",
+        snapshot(later, end, old_revision, start, early_build,
+                 jobs=[dict(job, state="building", attempt=2, evidence=current_evidence)]),
+        {"events": [fields(e) for e in (early_build, start, end, later)], "evidence": current_evidence,
+         "verification_history": history},
+        {"events": [fields(e) for e in (early_build, start, end, later)], "verification_history": history,
+         "evidence": {**current_evidence, "before": {"exit": 1, "checks": [False]}}},
+        "The earlier failed verification result replaces the current attempt's evidence.")
 
     unsafe = 2**53
     secret_event = dict(build, detail={"prompt": marker})
@@ -1191,8 +1204,9 @@ def export_coverage(handoff):
         add("A09", "private_planner_" + field, "serializer",
             snapshot(build, planner_timelines={"41": [dict(planner_entry, **{field: marker})]}),
             {"job_id": 41, "events": [fields(build)]},
-            {"job_id": 41, "events": [fields(build)], "planner": {"timeline": [dict(valid_stage, **{field: marker})]}},
-            "An unsafe planner " + field + " appears in the export.", forbidden_text=[marker])
+            {"job_id": 41, "events": [fields(build)], "planner": {
+                "run_id": planner_entry["run_id"], "timeline": [dict(valid_stage, **{field: marker})]}},
+            "An unsafe planner " + field + " appears in the export.", absent=["planner"], forbidden_text=[marker])
     return cases
 
 
