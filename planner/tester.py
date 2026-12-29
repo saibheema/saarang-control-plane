@@ -126,7 +126,8 @@ def export_contract():
     """Share the planned wire format, never a candidate's output, with design, review and implementation."""
     job = dict(id=41, revision=2, attempt=1, state="complete", ticket="story:example",
                story=True, executor="repository", task="Example task", approval=None,
-               plan={"commit": "a"*40, "checks": ["left", "right"]},
+               plan={"commit": "a"*40, "branch": "main", "files": ["saarang/ui/app.js"],
+                     "scope": ["saarang/ui/app.js"], "expected_checks": ["left", "right"]},
                evidence={"candidate": "c"*64, "base": "b"*40, "suite": "d"*64,
                          "before": {"exit": 1, "checks": {"left": False, "right": True}},
                          "after": {"exit": 0, "checks": {"left": True, "right": True}}})
@@ -1440,7 +1441,7 @@ if data.get("verify_store_export"):
                      if e.get("job") == job["id"] and e.get("revision") == job["revision"]),
                     key=lambda e: e["id"])
     approvals = [{"id": e["id"], "kind": e["kind"], "action": e["detail"]["action"]}
-                 for e in events if (e["kind"], e.get("detail", {}).get("action"))
+                 for e in events if (e["kind"], (e.get("detail") or {}).get("action"))
                  in (("approved", "approve"), ("complete", "accept_story"))]
     expect = {
         "job_id": job["id"], "revision": job["revision"], "run_id": events[0]["run_id"],
