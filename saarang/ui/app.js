@@ -240,7 +240,8 @@ function execution() {
                       element("small", "Revision " + job.revision, "push")));
     if (latest) {
       const stage = latest.stage === "delivery" ? latest.status : latest.stage + " · " + latest.status;
-      node.append(group("row", element("span", latest.agent + " · " + stage),
+      const agentLabel = latest.agent === "owner_agent" ? "Supervisor Agent" : latest.agent;
+      node.append(group("row", element("span", agentLabel + " · " + stage),
                         element("small", ends.size + " of " + trace.filter(e => e.status === "running").length +
                                 " started steps finished", "push")));
       node.append(element("small", new Date(latest.timestamp).toLocaleString() +

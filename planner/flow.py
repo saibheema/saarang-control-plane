@@ -194,9 +194,11 @@ class Planner:
         skill = self.grant(name, "skill")
         if handoff:
             skill += "\n" + self.instructions("review")
-            skill += (" Return repair for issues the planner can resolve from the supplied evidence, "
-                      "including incorrect citations. Give precise correction instructions. Use clarify "
-                      "only when an owner decision is missing. The corrected draft must pass this review.")
+            skill += (" Check outcomes and regressions against pinned evidence and real approved test capabilities. "
+                      "A proposed test is not an available driver; a reversible design need not already exist. "
+                      "Repair missing necessary evidence, unsupported facts, untestable results or lost constraints: "
+                      "cite the exact claim, impact and correction. Block unsafe or unauthorized behavior; "
+                      "clarify only consequential owner decisions. The corrected draft must pass review.")
         data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
         contract = self.export_context()
         if contract:
