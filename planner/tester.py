@@ -267,7 +267,7 @@ def reviewed_design(rows, run_id, handoff, browser):
     ordered = "ordered_reply" in turn
     plan = AcceptancePlan.model_validate(reply)
     if browser == "job_export":
-        plan.cases.extend(export_controls(handoff, design["details"]["planner_stages"]))
+        plan.cases.extend(export_controls(handoff, design["details"]["planner_stages"], complete=ordered))
         if design["details"].get("export_coverage") == 1:
             plan.cases.extend(export_coverage(handoff))
     validate_acceptance(plan, handoff, browser, with_host_coverage=design["details"].get("export_coverage") == 1)
@@ -422,7 +422,7 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                     validate_acceptance(plan, handoff, browser)
                     if browser == "job_export":
                         step.details["planner_stages"] = data["planner_stages"]
-                        plan.cases.extend(export_controls(handoff, data["planner_stages"]))
+                        plan.cases.extend(export_controls(handoff, data["planner_stages"], complete=ordered))
                         if required:
                             step.details["export_coverage"] = 1
                             plan.cases.extend(required)
@@ -903,7 +903,7 @@ def planner_stages(source):
     return sorted(set(ast.literal_eval(exits)) | {"control", "delivery"})
 
 
-def export_controls(handoff, stages):
+def export_controls(handoff, stages, *, complete=False):
     """Add known regression examples to the agent fixtures for the matching public contracts."""
     checks = {c["test_case"]: c["id"] for c in handoff["checks"]}
     job = dict(id=41, revision=2, state="complete", attempt=1, ticket="story:fixture")
@@ -923,11 +923,17 @@ def export_controls(handoff, stages):
                                        stage="tester", status=status, detail=detail))
                     history.append(dict(position=position, attempt=1, build=7, phase=phase, passed=passed))
         evidence = {"before": {"checks": {"A": False, "B": True}}, "after": {"checks": {"B": True, "A": False}}}
+        fixture_job = job
+        if complete:
+            example = export_contract()["snapshot_example"]["jobs"][0]
+            fixture_job = {**example, **job}
+            evidence = {**example["evidence"], "before": {"exit": 1, **evidence["before"]},
+                        "after": {"exit": 0, **evidence["after"]}}
         expected = {"verification_history": history, "evidence": {"before": {"checks": [False, True]},
                                                                    "after": {"checks": [True, False]}}}
         swapped = [dict(row, position=1-row["position"]) if row["phase"] == "candidate" else row for row in history]
         cases.append(AcceptanceCase(check_id=check, name="phase_local_verdicts", driver="serializer",
-                                    inputs={"jobs": [dict(job, evidence=evidence)], "events": events},
+                                    inputs={"jobs": [dict(fixture_job, evidence=evidence)], "events": events},
                                     expected=expected, defect="Reuse the baseline positions after reversing case order.",
                                     wrong_output=dict(expected, verification_history=swapped)))
     if check := checks.get("test_export_planner_identity_subtests"):
@@ -1012,7 +1018,8 @@ def export_coverage(handoff):
                               "before": {"exit": 1, "checks": [False, True]},
                               "after": {"exit": 0, "checks": [True, True]}}}
     add("A01", "completed_digests", "download", snapshot(accepted, waiting, takeover, check, approved, filed, build,
-        jobs=[job, held]), completed, {**completed, "evidence": {"candidate": job["evidence"]["candidate"]}},
+        jobs=[job, held]), completed, {**completed, "evidence": {
+            key: value for key, value in completed["evidence"].items() if key not in ("base", "suite")}},
         "The completed export drops the base and suite references.")
     held_expected = {"job_id": 77, "revision": 3, "run_id": held_run, "outcome": "held",
                      "requirements": {"job_id": 77, "revision": 3}, "events": [fields(filed), fields(takeover)],
@@ -1086,7 +1093,7 @@ def export_coverage(handoff):
         reject("A05", name, snapshot(dict(secret_event, job=selected["id"], revision=selected["revision"]),
                                      jobs=[selected]))
     missing_id = {k: v for k, v in held.items() if k != "id"}
-    reject("A05", "missing_job_id", snapshot({k: v for k, v in filed.items() if k != "job"}, jobs=[missing_id]))
+    reject("A05", "missing_job_id", snapshot({k: v for k, v in filed.items() if k != "job"}, build, jobs=[missing_id, job]))
     add("A05", "unrelated_event_control", "download",
         snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
         {"events": [fields(build)]}, {"alerts": 1, "downloads": 0},
