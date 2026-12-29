@@ -1434,6 +1434,7 @@ def export_support():
 import functools
 import shutil
 
+@functools.lru_cache(maxsize=1)
 def _export_ready():
     if not shutil.which("node"):
         return False

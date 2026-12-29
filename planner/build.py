@@ -122,8 +122,9 @@ uses a Store, create its own temporary directory and local store as in A03.
 Read actual schema and independently check expected results. The actual Store can have non-job
 events. Keep fixture map and array expectations separate. Follow the approved steps for the
 extra unit named in unit_name, including its exact boundary and expected results. No source assertions,
-no extra JS, no dependencies, no skip. The host gates the generated Export class when
-Node, Playwright or Chromium is absent. The sandbox requires every case to run without skips.
+no extra JS, no dependencies, no skip. The host gates the generated Export class only when Node is absent; browser methods
+individually require Playwright and Chromium. Keep serializer methods browser-independent.
+The sandbox requires every case to run without skips.
 Keep all checks and expectations.
 When the implementation is wrong, identify the discrepancy in the test and keep the failing
 assertion. Never change expected behavior to match an implementation error.
@@ -198,8 +199,12 @@ def export_methods(handoff, bodies):
                 not reviewer.has_assertion(tree.body[0].body[0])):
             raise EditError("invalid_test_definition", handoff["write_paths"].index("tests/test_portable.py"),
                             check_index=index)
+        body_names = {node.id for node in ast.walk(tree.body[0].body[0]) if isinstance(node, ast.Name)}
+        browser_helpers = {"_export_downloads", "_export_rejections", "_export_control", "_EXPORT_BROWSER"}
+        if browser_helpers & body_names or key in ("A01", "A02", "A05", "A06", "A08"):
+            method = '    @unittest.skipUnless(_export_ready(), "Requires Playwright and Chromium")\n' + method
         methods.append(method)
-    return ('@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")\n'
+    return ('@unittest.skipUnless(shutil.which("node"), "Requires Node")\n'
             "class Export(unittest.TestCase):\n" + "\n\n".join(methods) + "\n")
 
 
@@ -418,15 +423,22 @@ def repair_test_boundary(handoff, source, saved, body):
             not reviewer.has_assertion(extra)):
         raise PermissionError("Require two independent serializer rejection cases")
     lines[start-1:privacy.end_lineno] = [textwrap.indent(textwrap.dedent(body).strip("\n"), "        ") + "\n"]
-    guard = '@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")'
-    if len(exported.decorator_list) != 1 or lines[exported.lineno-2].strip() != guard:
+    old_guard = '@unittest.skipUnless(_export_ready(), "Requires Node, Playwright and Chromium")'
+    browser_guard = '@unittest.skipUnless(_export_ready(), "Requires Playwright and Chromium")'
+    node_guard = '@unittest.skipUnless(shutil.which("node"), "Requires Node")'
+    class_guard = lines[exported.lineno - 2].strip()
+    if len(exported.decorator_list) != 1 or class_guard not in {old_guard, node_guard}:
         raise PermissionError("Unexpected export discovery guard")
-    lines[exported.lineno-2] = '@unittest.skipUnless(shutil.which("node"), "Requires Node")\n'
+    lines[exported.lineno - 2] = node_guard + "\n"
+    if len(privacy.decorator_list) == 1 and lines[privacy.lineno - 2].strip() in {old_guard, browser_guard}:
+        del lines[privacy.lineno - 2]
     browser_methods = [methods[names[key]] for key in ("A01", "A02", "A05", "A06", "A08")]
     for method in sorted(browser_methods, key=lambda item: item.lineno, reverse=True):
-        lines.insert(method.lineno - 1, "    " + guard + "\n")
+        if not method.decorator_list:
+            lines.insert(method.lineno - 1, "    " + browser_guard + "\n")
     ready = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_export_ready")
-    lines.insert(ready.lineno - 1, "@functools.lru_cache(maxsize=1)\n")
+    if not ready.decorator_list:
+        lines.insert(ready.lineno - 1, "@functools.lru_cache(maxsize=1)\n")
     updated = "".join(lines)
     compile(updated, test, "exec")
     return export_patch(handoff, source, {**saved, test: updated})
