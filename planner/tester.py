@@ -479,6 +479,20 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                 names = [case.name for case in plan.cases]
                 step.details.update(suite_digest=details["suite_digest"], case_ids=names, rejected_controls=names)
             else:
+                if required:
+                    # The host fixtures are not in the model's response and cannot be repaired by
+                    # the Creator. Show their callable observations and review the agent's additions.
+                    host_cases = [*export_controls(handoff, data["planner_stages"], complete=True), *required]
+                    names = {case.name for case in host_cases}
+                    context["host_observations"] = [
+                        {"check_id": case.check_id, "case": case.name, "driver": case.driver,
+                         "expected": case.expected, "exact": case.exact,
+                         "absent": case.absent, "absent_or_null": case.absent_or_null,
+                         "checks_alert_or_output_markers": bool(case.forbidden_text)}
+                        for case in host_cases
+                    ]
+                    context["fixtures"] = {"cases": [case for case in data["fixtures"]["cases"]
+                                                      if case["name"] not in names]}
                 review = model.structured(AcceptanceReview, skill + """
 This is test_plan_review. There is no candidate yet. Give actionable findings by fixture and
 check ID, with a concrete counterexample and expected result, without file or line references.
@@ -488,8 +502,11 @@ the export_contract when supplied. Document expectations match object subsets an
 lists. Inspect driver_observations for checks made by the host on every execution. Verify that
 the selected driver covers each such assertion. exact requires the entire document. A reject
 observation counts alerts and downloads and enforces forbidden_text against the message
-before it is reduced to counts. If supplied, required_coverage lists deterministic cases;
-use those actual fixtures alongside the model's fixtures when assessing coverage. The host separately checks real download bytes,
+before it is reduced to counts. If supplied, host_observations describes immutable
+host controls that the runner executes with the agent fixtures. Check overall coverage
+using both; assess concrete fixture inputs and counterexamples for the editable agent
+fixtures. For any gap, name the approved behavior and the additional executable agent
+case needed. Do not ask the agent to replace or rewrite an immutable host control. The host separately checks real download bytes,
 browser side effects and patch compatibility. Check the independent data fixtures for
 whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
 unexecutable fixtures. For each case verify that the stated defect realistically produces
@@ -1123,12 +1140,19 @@ def export_coverage(handoff):
 
     current_evidence = {"before": {"exit": 1, "checks": [True, False]},
                         "after": {"exit": 0, "checks": [False, True]}}
+    later_checks = [
+        dict(check, id=11+position, attempt=2, status="passed" if passed else "failed",
+             detail=dict(check["detail"], case=label, build=10, attempt=2, passed=passed))
+        for position, (label, passed) in enumerate((("right", True), ("left", False)))
+    ]
+    full_history = history + [dict(position=i, attempt=2, build=10, phase="baseline",
+                                   passed=e["detail"]["passed"]) for i, e in enumerate(later_checks)]
+    current_events = [fields(e) for e in (early_build, start, end, later, *later_checks)]
     add("A04", "current_evidence_is_not_history", "serializer",
-        snapshot(later, end, old_revision, start, early_build,
+        snapshot(later, end, old_revision, start, early_build, *later_checks,
                  jobs=[dict(job, state="building", attempt=2, evidence=current_evidence)]),
-        {"events": [fields(e) for e in (early_build, start, end, later)], "evidence": current_evidence,
-         "verification_history": history},
-        {"events": [fields(e) for e in (early_build, start, end, later)], "verification_history": history,
+        {"events": current_events, "evidence": current_evidence, "verification_history": full_history},
+        {"events": current_events, "verification_history": full_history,
          "evidence": {**current_evidence, "before": {"exit": 1, "checks": [False]}}},
         "The earlier failed verification result replaces the current attempt's evidence.")
 
@@ -1137,11 +1161,15 @@ def export_coverage(handoff):
     reject("A05", "empty_journal", snapshot())
     for name, changes in (
         ("uppercase_run", {"run_id": "A"*64}), ("short_run", {"run_id": "a"*63}),
-        ("nonhex_run", {"run_id": "z"*64}), ("unsafe_event_id", {"id": unsafe}),
+        ("unsafe_event_id", {"id": unsafe}),
         ("string_event_id", {"id": "7"}), ("null_event_id", {"id": None}),
         ("unsafe_event_attempt", {"attempt": unsafe}), ("string_event_attempt", {"attempt": "1"}),
     ):
         reject("A05", name, snapshot(dict(secret_event, **changes)))
+    nonhex_secret = "private_synthetic_run_id".ljust(64, "z")
+    add("A05", "reject_nonhex_run", "reject", snapshot(dict(secret_event, run_id=nonhex_secret)),
+        {"alerts": 1, "downloads": 0}, {"alerts": 0, "downloads": 1},
+        "The exporter accepts nonhex journal identity.", forbidden_text=[nonhex_secret])
     reject("A05", "missing_run", snapshot({k:v for k,v in secret_event.items() if k != "run_id"}))
     reject("A05", "missing_event_id", snapshot({k:v for k,v in secret_event.items() if k != "id"}))
     reject("A05", "mixed_run", snapshot(secret_event, dict(secret_event, id=8, run_id="b"*64)))
@@ -1165,8 +1193,8 @@ def export_coverage(handoff):
         "Clicking the second malformed card opens the first one instead.", forbidden_text=[marker])
     add("A05", "unrelated_event_control", "download",
         snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
-        {"events": [fields(build)]}, {"alerts": 1, "downloads": 0},
-        "An unrelated row invalidates a selected job's valid journal.")
+        {"events": [fields(build)]}, {"driver_failure": "alert_or_missing_download"},
+        "An unrelated row invalidates a selected job's valid journal, so the download driver would fail.")
 
     for name, changes in (
         ("detail_revision", {"revision": 3}), ("detail_attempt", {"attempt": 2}), ("unsafe_build", {"build": unsafe}),
@@ -1229,6 +1257,10 @@ def export_coverage(handoff):
         {**safe_document, "evidence": {**safe_document["evidence"], digest_key: False}},
         "A digest-shaped private check-map key is copied into an unapproved evidence field.",
         forbidden_text=[marker, digest_key], exact=True)
+    add("A09", "private_outcome", "serializer", snapshot(build, jobs=[dict(job, state=marker)]),
+        {"error": True}, {"job_id": 41, "outcome": marker},
+        "An unsafe job state is copied into the output instead of rejecting the export.",
+        forbidden_text=[marker])
     for field in ("stage", "status"):
         add("A09", "private_event_" + field, "serializer", snapshot(dict(build, **{field: marker})),
             {"error": True}, {"events": [dict(fields(build), **{field: marker})]},
