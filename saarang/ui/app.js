@@ -56,7 +56,8 @@ function button(label, click, className) {
   return node;
 }
 
-function navigate(destination, id = null) {
+function navigate(destination, id) {
+  if (destination !== "Job") id = null;
   if (destination !== page || id !== selected) revisionDraft = null;
   page = destination;
   selected = id;
@@ -89,7 +90,7 @@ function eventLabel(event, interrupted = false) {
 function card(job) {
   const recent = ["planning", "building"].includes(job.state) &&
     data.events.find(event => event.job === job.id);
-  const node = button("", () => openJob(job.id), "card");
+  const node = button("", () => openJob(Number.isSafeInteger(job.id) && job.id > 0 ? job.id : job), "card");
   node.append(element("small", job.linear?.identifier || "Job " + job.id),
               element("strong", job.task),
               group("row", element("span", recent ? eventLabel(recent) : refreshingPR.has(job.id) ? "Checking CI…" :
@@ -294,7 +295,7 @@ function timeline(id) {
   if (id === null || (!planner?.length && !data.planner_error)) return journal;
   const history = group("timeline");
   if (data.planner_error) history.append(element("p", data.planner_error));
-  if (planner?.length) {
+  if (Array.isArray(planner) && planner.length && planner.every(entry => entry && typeof entry.run_id === "string" && /^[0-9a-f]{64}$/.test(entry.run_id) && entry.run_id === planner[0].run_id && (typeof entry.timestamp === "string" || typeof entry.timestamp === "number"))) {
     history.append(element("h3", "Planner run " + planner[0].run_id.slice(0, 12)));
     for (const entry of [...planner].reverse()) {
       const label = [new Date(entry.timestamp).toLocaleTimeString(), entry.stage, entry.task_id,
@@ -309,8 +310,117 @@ function timeline(id) {
   return group("stack", history, journal);
 }
 
+// BEGIN JOB EXPORT
+function serializeJobExport(snapshot, jobId) {
+  const invalid = () => { throw new Error("Invalid export data"); };
+  const integer = value => Number.isSafeInteger(value) && value >= 0;
+  const digest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  const stages = new Set(["intake", "planner", "approval", "developer", "tester", "delivery", "worker", "runner"]);
+  const statuses = new Set(["accepted", "revised", "running", "waiting", "approved", "draft", "complete", "queued", "blocked", "failed", "interrupted", "held", "rejected", "superseded", "passed", "started", "pending", "success", "failure", "cancelled", "skipped", "neutral", "timed_out", "action_required", "stale", "requested", "reconciled", "published", "resumed", "filed", "planning", "building", "review", "design", "model call", "verification check", "Linear import", "on", "off", "pause"]);
+  const journalProducerStatuses = new Map([
+    ["delivery", new Set(["CI failed","CI missing","CI passed","CI pending","CI requested","branch requested","branch retired locally","draft requested","publication absence confirmed"])],
+    ["intake", new Set(["Linear comment absent","Linear comment cancelled","Linear comment confirmed","Linear comment reserved"])],
+    ["worker", new Set(["closed PR archived","cloud ended","cloud link corrected","cloud started","cloud work resumed","dispatch","duplicate runs","legacy evidence abandoned","legacy run linked","operator confirmed absent","unrelated candidate","unrelated workflow excluded"])]
+  ]);
+  const outcomes = new Set(["queued", "planning", "design", "approved", "building", "review", "draft", "interrupted", "failed", "publish_pending", "publishing", "publication_pending", "blocked", "rejected", "held", "complete"]);
+  const plannerStages = new Set(["approve", "assess", "browser_diagnostic", "browser_gate", "browser_probe", "build", "check_draft", "check_methods", "check_ui", "clarify", "compose_tests", "compose_ui", "context", "control", "delivery", "dispatch", "draft", "extension", "extensions", "graphify_index", "handoff", "handoff_review", "hawkeye", "implement", "intake_review", "integrate", "measure", "memory_read", "merge_preview", "method_feedback", "model", "preflight", "prepare", "public_evidence", "public_search", "publish", "recall", "recheck", "repo_read", "research", "restore", "review", "review_static", "rewrite", "route_model", "sandbox", "security_scan", "test_acceptance", "test_behavior", "test_browser", "test_design", "test_plan", "test_plan_review", "test_scenarios", "test_wave", "triage", "validate", "watch"]);
+  const plannerStatuses = new Set(["running", "passed", "failed", "blocked", "waiting", "scheduled", "skipped", "cancelled", "paused", "resumed", "approved", "approval_continuity", "merged", "closed", "awaiting_review", "changes_requested", "complete"]);
+  const plannerDeliveryStatuses = new Set(["branch_intent","build_verified","feedback","followup_filed","followup_queued","learning_proposed","publication_prepared","pull_request_intent","recheck_failed","recheck_passed"]);
+  const timestamp = value => typeof value === "string" && /^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d(?::?\d\d)?)$/.test(value) && Number.isFinite(Date.parse(value));
+  if (!integer(jobId) || !snapshot || !Array.isArray(snapshot.jobs) || !Array.isArray(snapshot.events)) invalid();
+  const matches = snapshot.jobs.filter(item => item && item.id === jobId);
+  if (matches.length !== 1) invalid();
+  const job = matches[0];
+  if (!integer(job.revision) || !integer(job.attempt) || !outcomes.has(job.state)) invalid();
+  const events = snapshot.events.filter(event => event && event.job === jobId && event.revision === job.revision).slice().sort((a, b) => a.id - b.id);
+  if (!events.length || !digest(events[0].run_id)) invalid();
+  const runId = events[0].run_id;
+  const ids = new Map();
+  for (const event of events) {
+    if (!integer(event.id) || !integer(event.attempt) || event.run_id !== runId || ids.has(event.id)) invalid();
+    if (!stages.has(event.stage) || !(statuses.has(event.status) || journalProducerStatuses.get(event.stage)?.has(event.status))) invalid();
+    if (!(typeof event.created === "number" && Number.isFinite(event.created)) && !timestamp(event.created)) invalid();
+    ids.set(event.id, event);
+  }
+  const history = [];
+  const groups = new Map();
+  for (const event of events) {
+    if (event.kind !== "verification check") continue;
+    const detail = event.detail;
+    if (!detail || detail.revision !== job.revision || detail.attempt !== event.attempt || !integer(detail.build)) invalid();
+    const build = ids.get(detail.build);
+    if (!build || build.kind !== "building" || build.id >= event.id || build.attempt !== event.attempt) invalid();
+    if (!["baseline", "candidate"].includes(detail.phase) || typeof detail.case !== "string" || ![true, false, null].includes(detail.passed)) invalid();
+    const key = JSON.stringify([event.attempt, detail.build, detail.phase]);
+    if (!groups.has(key)) groups.set(key, new Map());
+    const positions = groups.get(key);
+    if (!positions.has(detail.case)) positions.set(detail.case, positions.size);
+    history.push({position: positions.get(detail.case), attempt: event.attempt, build: detail.build, phase: detail.phase, passed: detail.passed});
+  }
+  const planned = Array.isArray(job.plan?.expected_checks) ? job.plan.expected_checks : Array.isArray(job.plan?.checks) ? job.plan.checks : [];
+  const result = {
+    job_id: job.id, revision: job.revision, run_id: runId, outcome: job.state,
+    requirements: {job_id: job.id, revision: job.revision},
+    events: events.map(event => ({id: event.id, stage: event.stage, status: event.status, created: event.created, attempt: event.attempt})),
+    approvals: events.filter(event => (event.kind === "approved" && event.detail?.action === "approve") || (event.kind === "complete" && event.detail?.action === "accept_story")).map(event => ({id: event.id, kind: event.kind, action: event.detail.action})),
+    planned_checks: planned.map((_, index) => index), verification_history: history
+  };
+  const currentBuild = events.findLast(event => event.kind === "building" && event.attempt === job.attempt);
+  if (job.evidence && typeof job.evidence === "object" && !Array.isArray(job.evidence)) {
+    const evidence = {};
+    for (const key of ["candidate", "base", "suite"]) {
+      const value = job.evidence[key];
+      if (digest(value) || (key === "base" && typeof value === "string" && /^[0-9a-f]{40}$/.test(value))) evidence[key] = value;
+    }
+    for (const phase of ["before", "after"]) {
+      const source = job.evidence[phase];
+      if (!source || typeof source !== "object" || Array.isArray(source)) continue;
+      const item = {};
+      if (Number.isSafeInteger(source.exit)) item.exit = source.exit;
+      const checks = source.checks;
+      if (checks && typeof checks === "object" && Object.values(checks).every(value => typeof value === "boolean")) {
+        // Evidence maps are stored with sorted keys; their order is not the journal's check order.
+        const historyPhase = phase === "before" ? "baseline" : "candidate";
+        const positions = currentBuild && groups.get(JSON.stringify([job.attempt, currentBuild.id, historyPhase]));
+        if (Array.isArray(checks)) {
+          item.checks = checks.slice();
+        } else if (positions && positions.size) {
+          item.checks = Array.from(positions.keys(), name => Object.hasOwn(checks, name) ? checks[name] : null);
+          for (const name of Object.keys(checks)) {
+            if (!positions.has(name)) item.checks.push(checks[name]);
+          }
+        } else {
+          item.checks = Object.values(checks);
+        }
+      }
+      if (Object.keys(item).length) evidence[phase] = item;
+    }
+    if (Object.keys(evidence).length) result.evidence = evidence;
+  }
+  const source = snapshot.planner_timelines?.[job.id];
+  if (Array.isArray(source) && typeof job.ticket === "string") {
+    const entries = source.filter(entry => entry && entry.request_id === job.ticket && entry.revision === job.revision);
+    if (entries.length && digest(entries[0].run_id) && entries.every(entry => entry.run_id === entries[0].run_id && plannerStages.has(entry.stage) && (plannerStatuses.has(entry.status) || (entry.stage === "delivery" && plannerDeliveryStatuses.has(entry.status)) || (entry.stage !== "control" && entry.stage !== "delivery" && entry.status === "stopped")) && (entry.attempt === null || integer(entry.attempt)) && timestamp(entry.timestamp))) {
+      const timeline = entries.map(entry => ({stage: entry.stage, status: entry.status, attempt: entry.attempt, timestamp: entry.timestamp}));
+      // Date.parse retains the millisecond; compare the remaining fractional digits on ties.
+      const submillisecond = value => (/:\d{2}\.(\d+)/.exec(value)?.[1] ?? "").slice(3);
+      timeline.sort((a, b) => {
+        const milliseconds = Date.parse(a.timestamp) - Date.parse(b.timestamp);
+        if (milliseconds) return milliseconds;
+        const left = submillisecond(a.timestamp), right = submillisecond(b.timestamp);
+        const width = Math.max(left.length, right.length);
+        const lhs = left.padEnd(width, "0"), rhs = right.padEnd(width, "0");
+        return lhs < rhs ? -1 : lhs > rhs ? 1 : 0;
+      });
+      result.planner = {run_id: entries[0].run_id, timeline};
+    }
+  }
+  return result;
+}
+// END JOB EXPORT
+
 function detail() {
-  const job = data.jobs.find(item => item.id === selected);
+  const job = selected && typeof selected === "object" ? selected : data.jobs.find(item => item.id === selected);
   if (!job) return navigate("Jobs");
   const prior = view.querySelector("details[open]");
   const editor = view.querySelector("details[data-job]");
@@ -321,6 +431,20 @@ function detail() {
   const cursor = previous && [previous.selectionStart, previous.selectionEnd, previous.selectionDirection];
   const editing = previous === document.activeElement;
   const actions = group("row space");
+  actions.append(button("Export JSON", () => {
+    let exported;
+    try {
+      exported = serializeJobExport(data, job.id);
+    } catch (_) {
+      window.alert("Unable to export this job.");
+      return;
+    }
+    const link = element("a");
+    link.download = "saarang-job-" + exported.job_id + "-rev-" + exported.revision + ".json";
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(exported, null, 2)], {type: "application/json;charset=utf-8"}));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }));
   const act = (label, action) => {
     const control = button(label, () => request("/act", {
       id: job.id, action, approval: job.approval
