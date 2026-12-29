@@ -11,7 +11,7 @@ from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
-from saarang import project
+from saarang import audit, project
 
 from . import developer, policy, tools, versions
 from .assertions import has_assertion
@@ -68,6 +68,22 @@ def contains_marker(value, markers):
     return isinstance(value, list) and any(contains_marker(item, markers) for item in value)
 
 
+def journal_stages():
+    # Planner timeline stages are a separate vocabulary; e.g. journal review is approval/waiting.
+    return {stage for stage, _ in audit.STAGES.values()} | {"tester"}
+
+
+def validate_download_journal(case):
+    job = case.inputs["jobs"][0]
+    valid = journal_stages()
+    for event in case.inputs["events"]:
+        if not isinstance(event, dict):
+            raise ValueError(f"Download fixture {case.name} requires journal objects")
+        if event.get("job") == job.get("id") and event.get("revision") == job.get("revision"):
+            if event.get("stage") not in valid:
+                raise ValueError(f"Download fixture {case.name} requires a journal stage from journal_stages")
+
+
 def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
     """Only inert fixtures for approved public interfaces are allowed in the independent suite."""
     checks = {c["id"] for c in handoff["checks"]}
@@ -110,6 +126,8 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
             elif (not isinstance(inputs.get("jobs"), list) or not inputs["jobs"] or
                     not isinstance(inputs["jobs"][0], dict) or not isinstance(inputs.get("events"), list)):
                 raise ValueError("Require a synthetic snapshot with jobs and events")
+            if case.driver == "download" and with_host_coverage:
+                validate_download_journal(case)
             if not isinstance(case.expected, dict) or not case.expected:
                 raise ValueError("Require concrete observable fields")
             if case.driver == "reject" and case.expected != {"alerts": 1, "downloads": 0}:
@@ -138,6 +156,9 @@ def export_contract():
     entry = dict(request_id=job["ticket"], revision=2, run_id="b"*64, stage="test_plan",
                  status="passed", attempt=1, timestamp="2026-01-01 00:00:00+00")
     return {
+        "journal_stages": sorted(journal_stages()),
+        "journal_examples": {kind: {"stage": stage, "status": status}
+                             for kind, (stage, status) in audit.STAGES.items()},
         "snapshot_example": dict(mode="off", runner=True, generation=1, desktop=True, sample="Example",
                                  repository="owner/project", pending_creations=[], linear_retries=[],
                                  jobs=[job], events=[check, build], planner_timelines={"41": [entry]}),
@@ -404,7 +425,9 @@ add the missing variants as new cases under the original check ID.
 Use serializer for independent structural and privacy fixtures. The developer separately tests the
 actual Store, all named variants and patch download. The host adds phase_local_verdicts and
 all_planner_stages after your reply. Do not reuse these names. Still supply every assigned ID.
-Use {error:true} for a serializer rejection. Use the actual history stage names. Include reversed
+Use {error:true} for a serializer rejection. Journal events use export_contract.journal_stages
+and journal_examples (review is stage approval with status waiting), not planner_stages.
+Do not use a success download for an invalid selected journal. Include reversed
 check order with distinct verdicts and a valid multi-stage planner timeline when applicable.
 When required_coverage is supplied the host adds those executable cases separately. Do not
 recreate or rename them. Supply one compact complementary case per assigned check, and focus

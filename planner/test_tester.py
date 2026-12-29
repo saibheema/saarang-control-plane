@@ -117,6 +117,21 @@ class TesterTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             tester.model_reply({"reply": {"cases": []}, "ordered_reply": encoded})
 
+    def test_success_download_requires_the_journal_not_planner_stage_vocabulary(self):
+        paths = ["saarang/ui/app.js", "saarang/ui/index.html"]
+        handoff = {"checks": [{"id": "A01", "test_file": "tests/test_portable.py"}], "read_paths": paths}
+        case = tester.AcceptanceCase(
+            check_id="A01", name="waiting_review", driver="download",
+            inputs={"jobs": [{"id": 41, "revision": 2}],
+                    "events": [{"job": 41, "revision": 2, "stage": "review", "status": "waiting"}]},
+            expected={"job_id": 41}, wrong_output={"job_id": 42},
+            defect="The export identifies the unrelated job.")
+        plan = tester.AcceptancePlan(cases=[case])
+        with self.assertRaisesRegex(ValueError, "requires a journal stage"):
+            tester.validate_acceptance(plan, handoff, "job_export", with_host_coverage=True)
+        case.inputs["events"][0]["stage"] = "approval"
+        tester.validate_acceptance(plan, handoff, "job_export", with_host_coverage=True)
+
     def test_export_coverage_includes_distinct_build_and_planner_variants(self):
         handoff = {"checks": [{"id": check_id, "test_file": "tests/test_portable.py", "test_case": method}
                               for check_id, method in tester.EXPORT_VARIANT_METHODS.items()],
