@@ -68,13 +68,14 @@ def contains_marker(value, markers):
     return isinstance(value, list) and any(contains_marker(item, markers) for item in value)
 
 
-def validate_acceptance(plan, handoff, browser):
+def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
     """Only inert fixtures for approved public interfaces are allowed in the independent suite."""
     checks = {c["id"] for c in handoff["checks"]}
     if (len(checks) != len(handoff["checks"]) or {c.check_id for c in plan.cases} != checks
             or len({c.name for c in plan.cases}) != len(plan.cases)):
         raise ValueError("Require distinct fixtures covering every assigned check")
-    if len(json.dumps(plan.model_dump(), allow_nan=False).encode()) > 128000:
+    limit = 256000 if with_host_coverage else 128000
+    if len(json.dumps(plan.model_dump(), allow_nan=False).encode()) > limit:
         raise ValueError("Acceptance fixtures exceed the size limit")
     test_paths = {c["test_file"] for c in handoff["checks"]}
     for case in plan.cases:
@@ -83,7 +84,7 @@ def validate_acceptance(plan, handoff, browser):
         if omitted and (case.driver not in ("serializer", "download") or not isinstance(case.expected, dict)
                         or set(omitted).intersection(case.expected) or len(set(omitted)) != len(omitted)):
             raise ValueError("Only omitted document fields can be listed as absent")
-        if case.forbidden_text and (case.driver not in ("serializer", "download")
+        if case.forbidden_text and (case.driver not in ("serializer", "download", "reject")
                                     or not all(case.forbidden_text) or contains_marker(case.expected, case.forbidden_text)):
             raise ValueError("Use nonempty privacy markers outside the expected result")
         if case.driver == "python":
@@ -164,14 +165,15 @@ def export_contract():
         "driver_observations": {
             "download": "Real Chromium opens the Job timeline, clicks one button and parses the download. "
                         "The driver fails on page errors, alerts, side effects or a download count other than one.",
-            "reject": "The browser driver observes alerts and downloads. Expected counts are 1 and 0.",
+            "reject": "Expected counts are 1 alert and 0 downloads. forbidden_text is checked against the raw alerts before redaction.",
             "serializer": "The host checks the entire source snapshot for mutation including array order. "
                           "Only a thrown rejection produces the driver's {error:true} observation. "
                           "Returning an error document fails.",
             "store_inputs": "Use serializer inputs {store_fixture:'filed'} for the extra queued attempt-zero "
                             "boundary and {store_fixture:'review'} for the A03 actual offline Store. The driver "
                             "files fixture.TASK, and for review advances, approves and advances again. "
-                            "Both select job 1 revision 1. Assert deterministic fields only, excluding timestamps. "
+                            "Both select job 1 revision 1. Host coverage_store cases compare actual Store identity, "
+                            "event tuples, outcome and approvals, including the timestamps of the same snapshot. "
                             "Use separate synthetic snapshots for repository maps and recovery actions.",
             "comparison": "absent forbids a field. absent_or_null accepts omission or null. Keep these keys "
                           "outside expected. forbidden_text rejects each synthetic sentinel recursively in all "
@@ -256,7 +258,9 @@ def reviewed_design(rows, run_id, handoff, browser):
     plan = AcceptancePlan.model_validate(design["payload"]["turn"]["reply"])
     if browser == "job_export":
         plan.cases.extend(export_controls(handoff, design["details"]["planner_stages"]))
-    validate_acceptance(plan, handoff, browser)
+        if design["details"].get("export_coverage") == 1:
+            plan.cases.extend(export_coverage(handoff))
+    validate_acceptance(plan, handoff, browser, with_host_coverage=design["details"].get("export_coverage") == 1)
     digest = policy.digest([run_id, design["spec_hash"], handoff, plan.model_dump()])
     if design["details"].get("rejected_controls") != [case.name for case in plan.cases]:
         raise PermissionError("Missing independent negative-control evidence")
@@ -330,6 +334,9 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
     if browser == "job_export":
         data["planner_stages"] = planner_stages(source)
         data["export_contract"] = export_contract()
+    required = export_coverage(handoff) if browser == "job_export" else []
+    if required:
+        data["required_coverage"] = coverage_inventory(required)
     trace = Trace(db, run_id)
     if saved and saved.get("rejected"):
         details["revises"] = saved["rejected"]
@@ -388,6 +395,10 @@ actual Store, all named variants and patch download. The host adds phase_local_v
 all_planner_stages after your reply. Do not reuse these names. Still supply every assigned ID.
 Use {error:true} for a serializer rejection. Use the actual history stage names. Include reversed
 check order with distinct verdicts and a valid multi-stage planner timeline when applicable.
+When required_coverage is supplied the host adds those executable cases separately. Do not
+recreate or rename them. Supply one compact complementary case per assigned check, and focus
+corrections on flaws in your own cases. A reject case may use forbidden_text with synthetic
+markers; the host checks those against the alerts without recording the alert text.
 For EVERY case, describe one plausible implementation defect in defect. Supply wrong_output,
 the concrete synthetic JSON result that defect would produce on these exact inputs. Keep
 unrelated values correct. It must fail the same comparison as the actual result would.
@@ -399,7 +410,10 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                     if browser == "job_export":
                         step.details["planner_stages"] = data["planner_stages"]
                         plan.cases.extend(export_controls(handoff, data["planner_stages"]))
-                        validate_acceptance(plan, handoff, browser)
+                        if required:
+                            step.details["export_coverage"] = 1
+                            plan.cases.extend(required)
+                        validate_acceptance(plan, handoff, browser, with_host_coverage=bool(required))
                 except ValueError as error:
                     raise InvalidFixture(str(error)) from error
                 data["fixtures"] = plan.model_dump()
@@ -417,7 +431,9 @@ given, when and expect. Check exact values, isolation, failure cases, public int
 the export_contract when supplied. Document expectations match object subsets and full ordered
 lists. Inspect driver_observations for checks made by the host on every execution. Verify that
 the selected driver covers each such assertion. exact requires the entire document. A reject
-observation counts alerts and downloads. The host separately checks real download bytes,
+observation counts alerts and downloads and enforces forbidden_text against the message
+before it is reduced to counts. If supplied, required_coverage lists deterministic cases;
+use those actual fixtures alongside the model's fixtures when assessing coverage. The host separately checks real download bytes,
 browser side effects and patch compatibility. Check the independent data fixtures for
 whether an incorrect implementation could pass. Reject missing, ambiguous, tautological or
 unexecutable fixtures. For each case verify that the stated defect realistically produces
@@ -916,6 +932,176 @@ def export_controls(handoff, stages):
     return cases
 
 
+EXPORT_VARIANT_METHODS = {
+    **EXPORT_CASES,
+    "A03": "test_export_check_positions_and_approval_pairs",
+    "A04": "test_export_revision_and_attempt_isolation",
+    "A05": "test_export_rejects_invalid_journal_identity",
+    "A06": "test_export_rejects_verification_identity_mismatches",
+    "A07": "test_export_planner_identity_subtests",
+    "A09": "test_export_privacy_allowlist_unit",
+}
+
+
+def coverage_inventory(cases):
+    inventory = {}
+    for case in cases:
+        inventory.setdefault(case.check_id, []).append(case.name)
+    return inventory
+
+
+def export_coverage(handoff):
+    """Freeze executable variants for the registered nine-check export contract."""
+    assigned = {check["id"]: check["test_case"] for check in handoff["checks"]}
+    if assigned != EXPORT_VARIANT_METHODS:
+        return []
+    original = export_contract()["snapshot_example"]
+    job = original["jobs"][0]
+    check, build = original["events"]
+    timeline = original["planner_timelines"]["41"]
+    marker = "PRIVATE_SYNTHETIC_EXPORT_COVERAGE"
+    cases = []
+
+    def snapshot(*events, **changes):
+        return {**original, "events": list(events), **changes}
+
+    def fields(event):
+        return {key: event[key] for key in ("id", "stage", "status", "created", "attempt")}
+
+    def add(check_id, name, driver, inputs, expected, wrong, defect, **options):
+        cases.append(AcceptanceCase(check_id=check_id, name="coverage_" + name, driver=driver,
+                                    inputs=inputs, expected=expected, wrong_output=wrong,
+                                    defect=defect, **options))
+
+    def reject(check_id, name, inputs):
+        add(check_id, "reject_" + name, "reject", inputs, {"alerts": 1, "downloads": 0},
+            {"alerts": 0, "downloads": 1}, "An invalid " + name.replace("_", " ") + " is accepted.",
+            forbidden_text=[marker])
+
+    held = dict(job, id=77, revision=3, attempt=0, state="held", task="Held export fixture",
+                ticket="story:held-coverage", approval=marker, plan=None, evidence=None)
+    held_run = "f" * 64
+    filed = dict(build, id=2, job=77, revision=3, attempt=0, run_id=held_run, kind="filed",
+                 stage="intake", status="accepted", detail={})
+    takeover = dict(filed, id=4, kind="held", stage="approval", status="held",
+                    detail={"action": "takeover", "label": marker})
+    approved = dict(build, id=5, kind="approved", stage="approval", status="approved", detail={"action": "approve"})
+    accepted = dict(build, id=9, kind="complete", stage="delivery", status="complete", detail={"action": "accept_story"})
+    held_expected = {"job_id": 77, "revision": 3, "run_id": held_run, "outcome": "held",
+                     "requirements": {"job_id": 77, "revision": 3}, "events": [fields(filed), fields(takeover)],
+                     "approvals": [], "planned_checks": [], "verification_history": []}
+    add("A02", "held_takeover", "download", snapshot(accepted, takeover, check, approved, filed, build,
+        jobs=[held, job]), held_expected, {**held_expected, "evidence": job["evidence"]},
+        "The held job inherits the completed job's evidence.", exact=True, absent_or_null=["evidence"])
+
+    add("A03", "store_review", "serializer", {"store_fixture": "review"},
+        {"planned_checks": [0, 1, 2, 3], "evidence": {
+            "before": {"exit": 1, "checks": [False] * 4 + [True]},
+            "after": {"exit": 0, "checks": [True] * 5}}},
+        {"planned_checks": [0, 1, 2, 3], "evidence": {"before": {"exit": 1, "checks": [False] * 4}}},
+        "The exporter truncates Store results to the number of planned checks.")
+    add("A03", "store_filed", "serializer", {"store_fixture": "filed"},
+        {"outcome": "queued", "approvals": [], "events": [{"attempt": 0}]},
+        {"outcome": "queued", "approvals": [], "events": [{"attempt": 1}]},
+        "A filed job is incorrectly recorded as having started an attempt.", absent_or_null=["evidence"])
+    recovery = [dict(build, id=10+i, kind=kind, stage="approval", status="waiting", detail={"action": action})
+                for i, (kind, action) in enumerate((("held", "handback"), ("interrupted", "resume"),
+                    ("reconciled", "reconcile"), ("draft", "approve"), ("approved", "resume"), ("complete", "approve")))]
+    approvals = [{"id": e["id"], "kind": e["kind"], "action": e["detail"]["action"]} for e in (approved, accepted)]
+    add("A03", "recovery_is_not_approval", "serializer", snapshot(*recovery, accepted, approved, build, check),
+        {"approvals": approvals, "evidence": {"before": {"checks": [False, True]}, "after": {"checks": [True, True]}}},
+        {"approvals": approvals + [{"id": 13, "kind": "draft", "action": "approve"}],
+         "evidence": {"before": {"checks": [False, True]}, "after": {"checks": [True, True]}}},
+        "An unmatched draft action is treated as approval.")
+
+    later = dict(build, id=10, attempt=2)
+    old_revision = dict(build, id=2, revision=1, run_id="d"*64)
+    early_build = dict(build, id=5)
+    start = dict(check, id=6, detail={**check["detail"], "build": 5, "passed": None})
+    end = dict(check, detail={**check["detail"], "build": 5})
+    history = [dict(position=0, attempt=1, build=5, phase="baseline", passed=passed) for passed in (None, False)]
+    for state in ("queued", "building"):
+        value = {"events": [fields(e) for e in (early_build, start, end, later)],
+                 "outcome": state, "verification_history": history}
+        add("A04", "cleared_" + state, "serializer",
+            snapshot(later, end, old_revision, start, early_build, jobs=[dict(job, state=state, attempt=2, evidence=None)]),
+            value, dict(value, verification_history=[]), "A later attempt discards older recorded check events.",
+            absent_or_null=["evidence"])
+
+    unsafe = 2**53
+    secret_event = dict(build, detail={"prompt": marker})
+    reject("A05", "empty_journal", snapshot())
+    for name, changes in (
+        ("uppercase_run", {"run_id": "A"*64}), ("short_run", {"run_id": "a"*63}),
+        ("nonhex_run", {"run_id": "z"*64}), ("unsafe_event_id", {"id": unsafe}),
+        ("string_event_id", {"id": "7"}), ("null_event_id", {"id": None}),
+        ("unsafe_event_attempt", {"attempt": unsafe}), ("string_event_attempt", {"attempt": "1"}),
+    ):
+        reject("A05", name, snapshot(dict(secret_event, **changes)))
+    reject("A05", "missing_run", snapshot({k:v for k,v in secret_event.items() if k != "run_id"}))
+    reject("A05", "missing_event_id", snapshot({k:v for k,v in secret_event.items() if k != "id"}))
+    reject("A05", "mixed_run", snapshot(secret_event, dict(check, run_id="b"*64)))
+    reject("A05", "duplicate_event", snapshot(secret_event, dict(secret_event, status="failed")))
+    for name, changes in (
+        ("unsafe_job_id", {"id": unsafe}), ("string_job_id", {"id": "41"}),
+        ("unsafe_revision", {"revision": unsafe}), ("string_revision", {"revision": "2"}),
+        ("unsafe_job_attempt", {"attempt": unsafe}), ("missing_job_id", {"id": None}),
+    ):
+        selected = dict(job, **changes)
+        reject("A05", name, snapshot(dict(secret_event, job=selected["id"], revision=selected["revision"]),
+                                     jobs=[selected]))
+    add("A05", "unrelated_event_control", "serializer",
+        snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
+        {"events": [fields(build)]}, {"events": []}, "An unrelated row invalidates a selected job's valid journal.")
+
+    for name, changes in (
+        ("detail_revision", {"revision": 3}), ("detail_attempt", {"attempt": 2}), ("unsafe_build", {"build": unsafe}),
+        ("missing_build", {"build": None}), ("unknown_build", {"build": 99}),
+    ):
+        reject("A06", name, snapshot(build, dict(check, detail={**check["detail"], **changes, "label": marker})))
+    for name, changes in (
+        ("later_build", {"id": 9}), ("not_building", {"kind": "filed"}),
+        ("foreign_job", {"job": 77}), ("foreign_revision", {"revision": 3}),
+        ("foreign_run", {"run_id": "b"*64}), ("foreign_attempt", {"attempt": 2}),
+    ):
+        reject("A06", name, snapshot(dict(build, **changes), check))
+    verified = {"verification_history": [dict(position=0, attempt=1, build=7, phase="baseline", passed=False)]}
+    add("A06", "prior_build_control", "serializer", snapshot(build, check), verified,
+        {"verification_history": []}, "A valid earlier build loses its verification check.")
+
+    planner_entry = timeline[0]
+    for name, entries in (
+        ("absent", []), ("foreign_revision", [dict(planner_entry, revision=1)]),
+        ("missing_later_id", [planner_entry, {k:v for k,v in planner_entry.items() if k != "run_id"}]),
+        ("uppercase", [dict(planner_entry, run_id="B"*64)]),
+        ("malformed", [dict(planner_entry, run_id="b"*63)]),
+        ("mixed", [planner_entry, dict(planner_entry, run_id="c"*64)]),
+    ):
+        add("A07", "planner_" + name, "serializer", snapshot(build, planner_timelines={"41": entries}),
+            {"run_id": build["run_id"]}, {"run_id": build["run_id"], "planner": {}},
+            "Invalid planner identity adds planner data to the journal.", absent=["planner"])
+    add("A07", "planner_filters_foreign_revision", "serializer", snapshot(
+        build, planner_timelines={"41": [dict(planner_entry, revision=1, run_id="d"*64), planner_entry]}),
+        {"planner": {"run_id": planner_entry["run_id"], "timeline": [
+            {k: planner_entry[k] for k in ("stage", "status", "timestamp")}]}},
+        {"planner": {"run_id": "d"*64}}, "Planner history includes a foreign revision.")
+
+    tagged = {k: marker for k in ("credentials", "prompt", "review", "diff", "logs", "approval")}
+    private_job = dict(job, **tagged, task=marker, ticket=marker, evidence={
+        **job["evidence"], **tagged, "before": {"checks": {marker: False, "right": True}}})
+    private_timeline = [dict(planner_entry, **tagged, request_id=marker)]
+    add("A09", "private_markers", "serializer", snapshot(dict(build, detail=tagged), jobs=[private_job],
+        planner_timelines={"41": private_timeline}), {"job_id": 41, "evidence": {"before": {"checks": [False, True]}}},
+        {"job_id": 41, "evidence": {"before": {"checks": [False, True]}, "prompt": marker}},
+        "A sensitive field or map key is copied to the export.", forbidden_text=[marker])
+    for field in ("stage", "status"):
+        add("A09", "private_planner_" + field, "serializer",
+            snapshot(build, planner_timelines={"41": [dict(planner_entry, **{field: marker})]}),
+            {"job_id": 41, "events": [fields(build)]}, {"job_id": 41, "events": [fields(build)], "planner": {}},
+            "An unsafe planner " + field + " appears in the export.", absent=["planner"], forbidden_text=[marker])
+    return cases
+
+
 def export_regression_probe(grants, source, code):
     """Independent, deterministic checks for phase ordering and complete planner history."""
     policy.require(grants, "dev_test", "tool")
@@ -1209,6 +1395,8 @@ def observe_acceptance(grants, handoff, files, case):
         raise PermissionError("Acceptance inputs exceed approved paths")
     assets = {key: files[key] for key in paths}
     data = {"files": assets, "inputs": case.inputs}
+    if case.name in ("coverage_store_filed", "coverage_store_review"):
+        data["verify_store_export"] = True
     if case.driver == "python":
         runner = developer.WORKSPACE + """
 import importlib
@@ -1244,6 +1432,25 @@ if result.returncode:
 rows = json.loads(result.stdout)
 if len(rows) != 1:
     raise ValueError("Require one browser or serializer observation")
+if data.get("verify_store_export"):
+    # The fixture is generated by the pinned, read-only Store. Check actual event
+    # tuples, approval pairs and identity without guessing dynamic timestamps.
+    job = data["inputs"]["jobs"][0]
+    events = sorted((e for e in data["inputs"]["events"]
+                     if e.get("job") == job["id"] and e.get("revision") == job["revision"]),
+                    key=lambda e: e["id"])
+    approvals = [{"id": e["id"], "kind": e["kind"], "action": e["detail"]["action"]}
+                 for e in events if (e["kind"], e.get("detail", {}).get("action"))
+                 in (("approved", "approve"), ("complete", "accept_story"))]
+    expect = {
+        "job_id": job["id"], "revision": job["revision"], "run_id": events[0]["run_id"],
+        "outcome": job["state"], "approvals": approvals,
+        "events": [{k: e[k] for k in ("id", "stage", "status", "created", "attempt")} for e in events],
+    }
+    actual = rows[0]
+    if not isinstance(actual, dict) or any(
+            json.dumps(actual.get(k), sort_keys=True) != json.dumps(v, sort_keys=True) for k,v in expect.items()):
+        raise ValueError("Export does not match the Store journal")
 print(json.dumps(rows[0]))
 """
     result = developer.sandbox(grants["images"]["developer"]["image"], data, runner)
@@ -1260,6 +1467,8 @@ print(json.dumps(rows[0]))
         alerts = observed["alerts"]
         if not isinstance(alerts, list) or any(not isinstance(alert, str) or not alert.strip() for alert in alerts):
             raise ValueError("Missing rejection alert")
+        if contains_marker(alerts, case.forbidden_text):
+            raise BrowserFailure("sensitive_rejection_alert")
         return {"alerts": len(alerts), "downloads": observed["downloads"]}
     return observed
 

@@ -104,6 +104,46 @@ class TesterTests(unittest.TestCase):
                 actual = tester.observe_acceptance(grants, handoff, files, case)
                 self.assertIs(tester.accepts(case, actual), passed)
 
+    def test_export_coverage_includes_distinct_build_and_planner_variants(self):
+        handoff = {"checks": [{"id": check_id, "test_file": "tests/test_portable.py", "test_case": method}
+                              for check_id, method in tester.EXPORT_VARIANT_METHODS.items()],
+                   "read_paths": ["saarang/ui/app.js", "saarang/ui/index.html",
+                                  "saarang/store.py", "saarang/fixture.py"]}
+        cases = {case.name: case for case in tester.export_coverage(handoff)}
+        self.assertEqual(cases["coverage_reject_foreign_attempt"].inputs["events"][0]["attempt"], 2)
+        self.assertEqual(cases["coverage_reject_unsafe_build"].inputs["events"][1]["detail"]["build"], 2**53)
+        blocked = cases["coverage_planner_mixed"]
+        self.assertTrue(tester.accepts(blocked, blocked.expected))
+        self.assertFalse(tester.accepts(blocked, {**blocked.expected, "planner": {}}))
+        held = cases["coverage_held_takeover"]
+        self.assertTrue(tester.accepts(held, {**held.expected, "evidence": None}))
+        self.assertFalse(tester.accepts(held, held.wrong_output))
+        self.assertTrue(all(not tester.accepts(case, case.wrong_output) for case in cases.values()))
+        self.assertEqual(tester.export_coverage({"checks": handoff["checks"][:1]}), [])
+
+    def test_rejection_checks_alert_markers_without_exposing_text(self):
+        path = "saarang/ui/app.js"
+        page = "saarang/ui/index.html"
+        files = {path: "", page: ""}
+        grants = {"paths": list(files), "images": {"developer": {"image": "sha256:" + "a"*64}}}
+        handoff = {"checks": [], "read_paths": list(files)}
+        case = tester.AcceptanceCase(check_id="A05", name="reject", driver="reject",
+                                     inputs={"jobs": [{"id": 1}], "events": []},
+                                     expected={"alerts": 1, "downloads": 0},
+                                     forbidden_text=["PRIVATE_SENTINEL"],
+                                     defect="Allow a rejected export to download.",
+                                     wrong_output={"alerts": 0, "downloads": 1})
+        for alert, leaked in (("Unable to export", False), ("Error: PRIVATE_SENTINEL", True)):
+            result = subprocess.CompletedProcess([], 0, json.dumps({"alerts": [alert], "downloads": 0}), "")
+            with patch.object(tester.developer, "sandbox", return_value=result):
+                if leaked:
+                    with self.assertRaises(tester.BrowserFailure) as failure:
+                        tester.observe_acceptance(grants, handoff, files, case)
+                    self.assertEqual(failure.exception.code, "sensitive_rejection_alert")
+                    self.assertNotIn(alert, str(failure.exception))
+                else:
+                    self.assertEqual(tester.observe_acceptance(grants, handoff, files, case), case.expected)
+
     def test_acceptance_plan_requires_covered_public_interfaces(self):
         handoff = {"checks": [{"id": "A1", "test_file": "test_app.py"}, {"id": "A2", "test_file": "test_app.py"}],
                    "read_paths": ["app.py", "test_app.py"]}
