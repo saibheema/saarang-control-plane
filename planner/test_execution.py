@@ -281,6 +281,10 @@ class Execution(WorkflowFixture):
         self.job = self.store.file_story(str(uuid4()), REPO, "Verify fixture downloads",
                                          "Offer the two fixed synthetic documents on the jobs page.")
         self.source = {path: Path(path).read_text() for path in [UI, TEST, PROTECTED, *READ_ONLY]}
+        # These tests exercise bootstrap/repair, not an edit of the shipped exporter.
+        # Freeze the actual pre-export Job UI (b81dc92), not a second button on today's UI.
+        self.source[UI] = Path(__file__).with_name("fixtures").joinpath("pre_export_job_ui.js").read_text()
+        self.source[TEST] = legacy_export_sources()[TEST]
         self.enterContext(patch.object(images, "read_snapshot",
                                         side_effect=lambda repo, paths, settings, image, active:
                                         (settings["commit"], {k: self.source[k] for k in paths})))
