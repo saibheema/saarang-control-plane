@@ -988,6 +988,11 @@ def export_coverage(handoff):
                     detail={"action": "takeover", "label": marker})
     approved = dict(build, id=5, kind="approved", stage="approval", status="approved", detail={"action": "approve"})
     accepted = dict(build, id=9, kind="complete", stage="delivery", status="complete", detail={"action": "accept_story"})
+    completed = {"job_id": 41, "revision": 2, "outcome": "complete",
+                 "evidence": {key: job["evidence"][key] for key in ("candidate", "base", "suite")}}
+    add("A01", "completed_digests", "download", snapshot(accepted, takeover, check, approved, filed, build,
+        jobs=[job, held]), completed, {**completed, "evidence": {"candidate": job["evidence"]["candidate"]}},
+        "The completed export drops the base and suite references.")
     held_expected = {"job_id": 77, "revision": 3, "run_id": held_run, "outcome": "held",
                      "requirements": {"job_id": 77, "revision": 3}, "events": [fields(filed), fields(takeover)],
                      "approvals": [], "planned_checks": [], "verification_history": []}
@@ -999,12 +1004,14 @@ def export_coverage(handoff):
         {"planned_checks": [0, 1, 2, 3], "evidence": {
             "before": {"exit": 1, "checks": [False] * 4 + [True]},
             "after": {"exit": 0, "checks": [True] * 5}}},
-        {"planned_checks": [0, 1, 2, 3], "evidence": {"before": {"exit": 1, "checks": [False] * 4}}},
+        {"planned_checks": [0, 1, 2, 3], "evidence": {
+            "before": {"exit": 1, "checks": [False] * 4},
+            "after": {"exit": 0, "checks": [True] * 5}}},
         "The exporter truncates Store results to the number of planned checks.")
     add("A03", "store_filed", "serializer", {"store_fixture": "filed"},
-        {"outcome": "queued", "approvals": [], "events": [{"attempt": 0}]},
-        {"outcome": "queued", "approvals": [], "events": [{"attempt": 1}]},
-        "A filed job is incorrectly recorded as having started an attempt.", absent_or_null=["evidence"])
+        {"job_id": 1, "revision": 1, "approvals": []},
+        {"job_id": 1, "revision": 1, "approvals": [{"id": 1, "kind": "approved", "action": "approve"}]},
+        "A newly filed job incorrectly exports an approval.", absent_or_null=["evidence"])
     recovery = [dict(build, id=10+i, kind=kind, stage="approval", status="waiting", detail={"action": action})
                 for i, (kind, action) in enumerate((("held", "handback"), ("interrupted", "resume"),
                     ("reconciled", "reconcile"), ("draft", "approve"), ("approved", "resume"), ("complete", "approve")))]
@@ -1051,9 +1058,9 @@ def export_coverage(handoff):
         selected = dict(job, **changes)
         reject("A05", name, snapshot(dict(secret_event, job=selected["id"], revision=selected["revision"]),
                                      jobs=[selected]))
-    add("A05", "unrelated_event_control", "serializer",
+    add("A05", "unrelated_event_control", "download",
         snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
-        {"events": [fields(build)]}, {"events": []}, "An unrelated row invalidates a selected job's valid journal.")
+        {"events": [fields(build)]}, {"error": True}, "An unrelated row invalidates a selected job's valid journal.")
 
     for name, changes in (
         ("detail_revision", {"revision": 3}), ("detail_attempt", {"attempt": 2}), ("unsafe_build", {"build": unsafe}),
@@ -1065,9 +1072,10 @@ def export_coverage(handoff):
         ("foreign_job", {"job": 77}), ("foreign_revision", {"revision": 3}),
         ("foreign_run", {"run_id": "b"*64}), ("foreign_attempt", {"attempt": 2}),
     ):
-        reject("A06", name, snapshot(dict(build, **changes), check))
+        reference = dict(check, detail={**check["detail"], "build": changes["id"]}) if "id" in changes else check
+        reject("A06", name, snapshot(dict(build, **changes), reference))
     verified = {"verification_history": [dict(position=0, attempt=1, build=7, phase="baseline", passed=False)]}
-    add("A06", "prior_build_control", "serializer", snapshot(build, check), verified,
+    add("A06", "prior_build_control", "download", snapshot(build, check), verified,
         {"verification_history": []}, "A valid earlier build loses its verification check.")
 
     planner_entry = timeline[0]
@@ -1081,11 +1089,13 @@ def export_coverage(handoff):
         add("A07", "planner_" + name, "serializer", snapshot(build, planner_timelines={"41": entries}),
             {"run_id": build["run_id"]}, {"run_id": build["run_id"], "planner": {}},
             "Invalid planner identity adds planner data to the journal.", absent=["planner"])
+    valid_stage = {k: planner_entry[k] for k in ("stage", "status", "timestamp")}
+    foreign_stage = dict(valid_stage, timestamp="2026-01-02 00:00:00+00")
     add("A07", "planner_filters_foreign_revision", "serializer", snapshot(
-        build, planner_timelines={"41": [dict(planner_entry, revision=1, run_id="d"*64), planner_entry]}),
-        {"planner": {"run_id": planner_entry["run_id"], "timeline": [
-            {k: planner_entry[k] for k in ("stage", "status", "timestamp")}]}},
-        {"planner": {"run_id": "d"*64}}, "Planner history includes a foreign revision.")
+        build, planner_timelines={"41": [{**planner_entry, **foreign_stage, "revision": 1}, planner_entry]}),
+        {"planner": {"run_id": planner_entry["run_id"], "timeline": [valid_stage]}},
+        {"planner": {"run_id": planner_entry["run_id"], "timeline": [valid_stage, foreign_stage]}},
+        "Planner history includes a foreign revision.")
 
     tagged = {k: marker for k in ("credentials", "prompt", "review", "diff", "logs", "approval")}
     private_job = dict(job, **tagged, task=marker, ticket=marker, evidence={
@@ -1096,10 +1106,14 @@ def export_coverage(handoff):
         {"job_id": 41, "evidence": {"before": {"checks": [False, True]}, "prompt": marker}},
         "A sensitive field or map key is copied to the export.", forbidden_text=[marker])
     for field in ("stage", "status"):
+        add("A09", "private_event_" + field, "serializer", snapshot(dict(build, **{field: marker})),
+            {"error": True}, {"events": [dict(fields(build), **{field: marker})]},
+            "An unsafe journal " + field + " appears in the export.", forbidden_text=[marker])
         add("A09", "private_planner_" + field, "serializer",
             snapshot(build, planner_timelines={"41": [dict(planner_entry, **{field: marker})]}),
-            {"job_id": 41, "events": [fields(build)]}, {"job_id": 41, "events": [fields(build)], "planner": {}},
-            "An unsafe planner " + field + " appears in the export.", absent=["planner"], forbidden_text=[marker])
+            {"job_id": 41, "events": [fields(build)]},
+            {"job_id": 41, "events": [fields(build)], "planner": {"timeline": [dict(valid_stage, **{field: marker})]}},
+            "An unsafe planner " + field + " appears in the export.", forbidden_text=[marker])
     return cases
 
 
