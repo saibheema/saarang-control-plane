@@ -1,4 +1,5 @@
 """One synthetic story through the CLI, with real protected suites and Chromium downloads."""
+import ast
 import copy
 import hashlib
 import json
@@ -83,6 +84,34 @@ class Downloads(unittest.TestCase):
 """ + "".join(f"\n    def {CASES[key]}(self):\n        {assertion}\n" for key, assertion in methods.items())
 
 
+def legacy_export_sources():
+    """Minimal historical bootstrap shape, independent of the shipped exporter."""
+    ui = """function navigate(destination, id = null) {
+  open(destination, id);
+}
+function card(job) {
+  const node = button("", () => openJob(job.id), "card");
+  return node;
+}
+function timeline(planner) {
+  if (planner?.length) {
+    for (const entry of [...planner].reverse()) {
+      append(entry);
+    }
+  }
+}
+function detail() {
+  const job = data.jobs.find(item => item.id === selected);
+  const actions = group("row space");
+  return actions;
+}
+"""
+    tests = Path(TEST).read_text()
+    portable = next(node for node in ast.parse(tests).body
+                    if isinstance(node, ast.ClassDef) and node.name == "Portable")
+    return {UI: ui, TEST: "".join(tests.splitlines(keepends=True)[:portable.end_lineno])}
+
+
 class PortableDiscovery(unittest.TestCase):
     def test_serializer_and_unit_discovery_do_not_require_a_browser(self):
         handoff = {"write_paths": [TEST], "steps": [],
@@ -105,7 +134,7 @@ class PortableDiscovery(unittest.TestCase):
         cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
         handoff = {"checks": [{"id": key, "test_case": name, "test_file": TEST}
                               for key, name in cases.items()], "steps": [], "write_paths": [UI, TEST]}
-        source = {path: Path(path).read_text() for path in (UI, TEST)}
+        source = legacy_export_sources()
         bodies = dict.fromkeys([*cases, "unit"], "self.assertTrue(_export_downloads())")
         saved = {UI: source[UI] + "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n",
                  TEST: source[TEST] + tester.export_support() + build.export_methods(handoff, bodies)}
@@ -148,7 +177,7 @@ class PortableDiscovery(unittest.TestCase):
         cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
         handoff = {"checks": [{"id": key, "test_case": name, "test_file": TEST}
                               for key, name in cases.items()], "steps": [], "write_paths": [UI, TEST]}
-        source = {path: Path(path).read_text() for path in (UI, TEST)}
+        source = legacy_export_sources()
         bodies = dict.fromkeys([*cases, "unit"], "self.assertTrue(_export_downloads())")
         bodies["A04"] += "\nwith self.subTest(name='phase_order'):\n    self.assertEqual(positions, [1, 0])"
         saved = {UI: source[UI] + "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n",
@@ -170,7 +199,7 @@ class PortableDiscovery(unittest.TestCase):
         cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
         handoff = {"checks": [{"id": key, "test_case": name} for key, name in cases.items()],
                    "steps": [], "write_paths": [UI, TEST]}
-        source = {path: Path(path).read_text() for path in (UI, TEST)}
+        source = legacy_export_sources()
         bodies = dict.fromkeys([*cases, "unit"], "self.assertTrue(_export_serialize(snapshot, job))")
         bodies["A09"] += "\nheld_job = {}\nself.assertTrue(_export_rejections([held_job]))"
         saved = {UI: source[UI] + "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n",
@@ -187,20 +216,58 @@ class PortableDiscovery(unittest.TestCase):
         self.assertNotIn("_export_rejections([held_job])", result[TEST])
         with self.assertRaises(PermissionError):
             build.repair_test_boundary(handoff, source, saved, suffix + "\n_export_rejections([])")
+        already_repaired = {**saved, TEST: saved[TEST].replace("held_job = {}", "other_job = {}")}
+        with self.assertRaisesRegex(PermissionError, "rejected browser suffix"):
+            build.repair_test_boundary(handoff, source, already_repaired, suffix)
+
+
+    def test_shipped_exporter_does_not_bootstrap_a_second_serializer(self):
+        cases = {**CASES, "A09": "test_export_privacy_allowlist_unit"}
+        handoff = {"checks": [{"id": key, "test_case": name, "test_file": TEST}
+                              for key, name in cases.items()], "steps": [], "write_paths": [UI, TEST]}
+        source = legacy_export_sources()
+        source[UI] += "\n// BEGIN JOB EXPORT\n// END JOB EXPORT\n"
+        self.assertIsNone(build.export_sections(handoff, source))
+        with self.assertRaisesRegex(PermissionError, "pinned export candidate"):
+            build.load_export_candidate(handoff, source, ".", "a" * 64)
 
     def test_python_only_discovery_preserves_baseline(self):
         handoff = {"checks": [{"id": key, "test_case": name} for key, name in CASES.items()],
                    "steps": [], "write_paths": [UI, TEST]}
         bodies = dict.fromkeys([*CASES, "unit"], "self.assertTrue(_export_downloads())")
         source = Path(TEST).read_text()
-        with tempfile.TemporaryDirectory() as directory:
-            target = Path(directory) / "test_portable.py"
-            target.write_text(source + tester.export_support() + build.export_methods(handoff, bodies))
-            result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", directory],
-                                    env=dict(os.environ, PATH=directory), text=True, capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Ran 19 tests", result.stderr)
-        self.assertIn("OK (skipped=10)", result.stderr)
+        generated = build.export_methods(handoff, bodies).replace("class Export(", "class SyntheticExport(", 1)
+        runner = """
+import json, sys, unittest
+class Trace(unittest.TestResult):
+    def __init__(self):
+        super().__init__()
+        self.ids = []
+    def startTest(self, test):
+        super().startTest(test)
+        self.ids.append(test.id())
+result = Trace()
+unittest.defaultTestLoader.discover(sys.argv[1]).run(result)
+print(json.dumps({"passed": result.wasSuccessful(), "run": result.ids,
+                  "skipped": [test.id() for test, reason in result.skipped]}))
+"""
+        def discover(text):
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, "test_portable.py").write_text(text)
+                proc = subprocess.run([sys.executable, "-c", runner, directory],
+                                      env=dict(os.environ, PATH=directory), text=True, capture_output=True, check=True)
+                return json.loads(proc.stdout)
+
+        baseline = discover(source)
+        extended = discover(source + tester.export_support() + generated)
+        synthetic = {"test_portable.SyntheticExport." + name
+                     for name in [*CASES.values(), build.export_unit(handoff)]}
+        self.assertTrue(baseline["passed"])
+        self.assertTrue(extended["passed"])
+        self.assertIn("test_portable.Portable.test_demo_cli_audit", baseline["run"])
+        self.assertNotIn("test_portable.Portable.test_demo_cli_audit", extended["skipped"])
+        self.assertCountEqual(extended["run"], [*baseline["run"], *synthetic])
+        self.assertCountEqual(extended["skipped"], [*baseline["skipped"], *synthetic])
 
 
 @unittest.skipUnless(os.getenv("SAARANG_TEST_DEVELOPER_IMAGE"), "Requires local Chromium sandbox")

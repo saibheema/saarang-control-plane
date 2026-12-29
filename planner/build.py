@@ -144,12 +144,25 @@ def export_sections(handoff, source):
             not any(c["test_case"] == "test_export_privacy_allowlist_unit" for c in handoff["checks"])):
         return None
     text = source[ui]
-    start = text.index("  if (planner?.length) {")
-    end = text.index("    for (const entry of [...planner].reverse()) {", start)
-    return {"navigation": "function navigate(destination, id = null) {", "timeline": text[start:end].rstrip("\n"), "detail": "function detail() {",
-            "actions": '  const actions = group("row space");',
-            "card_selection": '  const node = button("", () => openJob(job.id), "card");',
-            "detail_selection": "  const job = data.jobs.find(item => item.id === selected);",
+    # The composer inserts a new serializer. An existing exporter must take the
+    # ordinary anchored edit path, not bootstrap a duplicate implementation.
+    if "// BEGIN JOB EXPORT" in text:
+        return None
+    opening = "  if (planner?.length) {"
+    loop = "    for (const entry of [...planner].reverse()) {"
+    anchors = {
+        "navigation": "function navigate(destination, id = null) {",
+        "detail": "function detail() {",
+        "actions": '  const actions = group("row space");',
+        "card_selection": '  const node = button("", () => openJob(job.id), "card");',
+        "detail_selection": "  const job = data.jobs.find(item => item.id === selected);",
+    }
+    if not source[test].splitlines() or any(text.count(anchor) != 1 for anchor in (*anchors.values(), opening, loop)):
+        return None
+    start, end = text.index(opening), text.index(loop)
+    if end <= start:
+        return None
+    return {**anchors, "timeline": text[start:end].rstrip("\n"),
             "test_end": source[test].splitlines(keepends=True)[-1]}
 
 
@@ -407,12 +420,21 @@ def repair_test_boundary(handoff, source, saved, body):
     original = saved[test]
     lines = original.splitlines(keepends=True)
     tree = ast.parse(original)
-    exported = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Export")
+    exported_classes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Export"]
+    if len(exported_classes) != 1:
+        raise PermissionError("Require one saved Export test class")
+    exported = exported_classes[0]
     methods = {node.name: node for node in exported.body if isinstance(node, ast.FunctionDef)}
     names = {c["id"]: c["test_case"] for c in handoff["checks"]}
+    keys = ("A01", "A02", "A05", "A06", "A08", "A09")
+    if any(names.get(key) not in methods for key in keys):
+        raise PermissionError("Missing approved saved export method")
     privacy = methods[names["A09"]]
-    start = next(node.lineno for node in privacy.body if isinstance(node, ast.Assign)
-                 and any(isinstance(t, ast.Name) and t.id == "held_job" for t in node.targets))
+    suffix = [node.lineno for node in privacy.body if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "held_job" for t in node.targets)]
+    if len(suffix) != 1:
+        raise PermissionError("Missing or ambiguous rejected browser suffix")
+    start = suffix[0]
     if "_export_rejections(" not in "".join(lines[start-1:privacy.end_lineno]):
         raise PermissionError("Missing rejected browser suffix")
     extra = ast.parse(textwrap.dedent(body))
