@@ -176,9 +176,10 @@ def export_contract():
                             "Both select job 1 revision 1. Host coverage_store cases compare actual Store identity, "
                             "event tuples, outcome and approvals, including the timestamps of the same snapshot. "
                             "Use separate synthetic snapshots for repository maps and recovery actions.",
-            "comparison": "absent forbids a field. absent_or_null accepts omission or null. Keep these keys "
-                          "outside expected. forbidden_text rejects each synthetic sentinel recursively in all "
-                          "keys and string values. exact checks the whole remaining document recursively."}}
+            "comparison": "absent forbids a field. absent_or_null accepts omission or null and removes that key "
+                          "before comparison, even with exact=true. Keep these keys outside expected. "
+                          "forbidden_text rejects synthetic sentinels recursively in keys and strings, or raw "
+                          "alert text for rejection cases. exact compares the remaining document."}}
 
 
 def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
@@ -1020,7 +1021,8 @@ def export_coverage(handoff):
     add("A01", "completed_digests", "download", snapshot(accepted, waiting, takeover, check, approved, filed, build,
         jobs=[job, held]), completed, {**completed, "evidence": {
             key: value for key, value in completed["evidence"].items() if key not in ("base", "suite")}},
-        "The completed export drops the base and suite references.")
+        "The completed export drops the base and suite references.",
+        forbidden_text=[marker, held_run, held["ticket"], held["task"]])
     held_expected = {"job_id": 77, "revision": 3, "run_id": held_run, "outcome": "held",
                      "requirements": {"job_id": 77, "revision": 3}, "events": [fields(filed), fields(takeover)],
                      "approvals": [], "planned_checks": [], "verification_history": []}
@@ -1113,7 +1115,8 @@ def export_coverage(handoff):
         if name == "foreign_run":
             add("A06", "reject_foreign_run", "reject", snapshot(dict(build, **changes), reference),
                 {"alerts": 1, "downloads": 0}, {"alerts": 0, "downloads": 1},
-                "An exporter accepts a foreign run's build; this also violates journal run consistency.",
+                "An exporter drops both run fences: the selected journal admits mixed runs and "
+                "the verification lookup accepts a building record from the wrong run.",
                 forbidden_text=[marker])
         else:
             reject("A06", name, snapshot(dict(build, **changes), reference))
