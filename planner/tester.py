@@ -133,6 +133,9 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
             if case.driver == "reject":
                 if case.expected != {"alerts": 1, "downloads": 0}:
                     raise ValueError("Require exactly one alert and no download")
+                index = inputs.get("export_job_index", 0)
+                if type(index) is not int or not 0 <= index < len(inputs["jobs"]):
+                    raise ValueError("Require a valid browser fixture selection index")
                 if with_host_coverage and (
                         not case.forbidden_text or not all(
                             contains_marker(inputs, [marker]) for marker in case.forbidden_text)):
@@ -663,7 +666,8 @@ async function rejectBatch(session, inputs) {
       for (let index=first; index<end; index++) {
         caseIndex=index;
         const input=inputs[index];
-        const outcome=await exercise(page,input.jobs[0],false,input,true,false,index,index===first);
+        const selectedIndex = input.export_job_index ?? 0;
+        const outcome=await exercise(page,input.jobs[selectedIndex],false,input,true,false,index,index===first);
         results.push(outcome);
       }
     });
@@ -742,6 +746,8 @@ async function exercise(page, job, missingPlanner, input, reject, control, index
     if(pageError) throw pageError;
     if(await page.locator("#title").textContent()==="Jobs") throw new Error("selection_lost");
     await page.getByRole("button",{name:"Timeline",exact:true}).waitFor();
+    if (reject && input.export_job_index !== undefined)
+      assert.equal(await page.locator("#view h1").textContent(), job.task);
     const before=await page.evaluate(()=>[JSON.stringify(localStorage),JSON.stringify(sessionStorage)]);
     const requests=snapshots;
     mark("download");
@@ -1141,6 +1147,9 @@ def export_coverage(handoff):
                                      jobs=[selected]))
     missing_id = {k: v for k, v in held.items() if k != "id"}
     reject("A05", "missing_job_id", snapshot({k: v for k, v in filed.items() if k != "job"}, build, jobs=[missing_id, job]))
+    second_missing_id = dict(missing_id, task="Second malformed job")
+    reject("A05", "second_missing_job_id",
+           snapshot(filed, build, jobs=[missing_id, second_missing_id, job], export_job_index=1))
     add("A05", "unrelated_event_control", "download",
         snapshot(dict(build, id=1, revision=1, run_id=None), dict(build, id=2, job=77, run_id=None), build),
         {"events": [fields(build)]}, {"alerts": 1, "downloads": 0},

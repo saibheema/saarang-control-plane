@@ -43,6 +43,8 @@ class ExportUI(BaseModel):
     functions: list[StrictStr] = Field(min_length=1, max_length=400)
     timeline: list[StrictStr] = Field(min_length=1, max_length=30)
     action: list[StrictStr] = Field(min_length=1, max_length=40)
+    card_selection: StrictStr | None = None
+    detail_selection: StrictStr | None = None
 
 
 class ExportTests(BaseModel):
@@ -144,7 +146,10 @@ def export_sections(handoff, source):
     start = text.index("  if (planner?.length) {")
     end = text.index("    for (const entry of [...planner].reverse()) {", start)
     return {"navigation": "function navigate(destination, id = null) {", "timeline": text[start:end].rstrip("\n"), "detail": "function detail() {",
-            "actions": '  const actions = group("row space");', "test_end": source[test].splitlines(keepends=True)[-1]}
+            "actions": '  const actions = group("row space");',
+            "card_selection": '  const node = button("", () => openJob(job.id), "card");',
+            "detail_selection": "  const job = data.jobs.find(item => item.id === selected);",
+            "test_end": source[test].splitlines(keepends=True)[-1]}
 
 
 def export_sources(source):
@@ -715,7 +720,11 @@ Resolve exactly one matching job in snapshot.jobs. The action calls serializeJob
 navigation replaces just the navigate declaration. A click on a card without an id passes undefined.
 The default id=null loses this distinction and returns to Jobs without a button. Preserve undefined
 for destination "Job" and null for other destinations. Keep the existing body. The selected malformed
-job must render, and pressing Export JSON must alert and download nothing.
+job must render, and pressing Export JSON must alert and download nothing. If cards lack IDs,
+they must still be individually selectable. For this case, use card_selection to replace
+the single Job card click handler and detail_selection to replace the single job lookup.
+Retain the clicked malformed record for rendering only; it must never become a valid export identity.
+Keep numeric ID selection unchanged for valid jobs. Return null for either unchanged fragment.
 timeline replaces only the given fragment. Preserve the surrounding loop and balanced braces.
 action is the button and download handler inserted immediately after the actions declaration.
 Use window.alert with a fixed message for rejected input. Preserve patch and polling.
@@ -750,6 +759,10 @@ in different order, preserving repeated occurrences and distinct builds.
             TextEdit(before=sections["actions"], after=sections["actions"] + "\n" + "\n".join(product.action))]
         if product.navigation != sections["navigation"]:
             changes.append(TextEdit(before=sections["navigation"], after=product.navigation))
+        for field in ("card_selection", "detail_selection"):
+            fragment = getattr(product, field)
+            if fragment is not None and fragment != sections[field]:
+                changes.append(TextEdit(before=sections[field], after=fragment))
         check()
         with trace.step("check_ui", task_id=task, attempt_number=attempt, correction=correction) as step:
             try:

@@ -140,6 +140,11 @@ class TesterTests(unittest.TestCase):
         cases = {case.name: case for case in tester.export_coverage(handoff)}
         self.assertEqual(cases["coverage_reject_foreign_attempt"].inputs["events"][0]["attempt"], 2)
         self.assertEqual(cases["coverage_reject_unsafe_build"].inputs["events"][1]["detail"]["build"], 2**53)
+        two_cards = cases["coverage_reject_second_missing_job_id"].inputs
+        self.assertEqual(two_cards["export_job_index"], 1)
+        self.assertNotIn("id", two_cards["jobs"][1])
+        self.assertNotIn("id", two_cards["jobs"][0])
+        self.assertNotEqual(two_cards["jobs"][0]["task"], two_cards["jobs"][1]["task"])
         blocked = cases["coverage_planner_mixed"]
         self.assertTrue(tester.accepts(blocked, blocked.expected))
         self.assertFalse(tester.accepts(blocked, {**blocked.expected, "planner": {}}))
