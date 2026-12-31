@@ -66,6 +66,16 @@ class Review(Record):
     findings: list[Text]
 
 
+class RepairResolution(Record):
+    finding: str = Field(pattern=r"^[a-f0-9]{64}$")
+    status: Literal["resolved", "unresolved"]
+    reason: Detail
+
+
+class RepairReview(Review):
+    resolutions: list[RepairResolution] = Field(min_length=1, max_length=100)
+
+
 class Choice(Record):
     id: Text
     question: Text

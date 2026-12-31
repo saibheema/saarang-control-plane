@@ -35,21 +35,28 @@ class State(TypedDict, total=False):
     draft_error: str
     repaired: bool
     review_repaired: bool
+    repair_lineage: dict
+    repair_resolutions: list[dict]
 
 
 class Planner:
-    def __init__(self, db, job, scope, request, model, evidence=None, recall_plan=None):
+    repair = None
+
+    def __init__(self, db, job, scope, request, model, evidence=None, recall_plan=None, repair=None):
         self.db = db
         self.job = job
         self.scope = scope
         self.request = request
         self.evidence = evidence
         self.recall_plan = recall_plan
+        self.repair = repair
         self.policy = policy.resolve(db, scope, job["repository"])
         self.model = model or tools.Model(policy.require(self.policy, "model", "tool"))
         self.hash = policy.digest(self.policy)
         self.id = policy.digest([scope, job, request.model_dump(), self.hash, self.model.name, self.model.provider,
                                  evidence.model_dump() if evidence else None])
+        if self.repair:
+            self.id = policy.digest([self.id, self.repair.pin])
         self.config = {"configurable": {"thread_id": self.id}, "recursion_limit": 16}
         self.trace = Trace(db, self.id)
         self.route = None
@@ -80,6 +87,8 @@ class Planner:
                              provider=self.model.provider) as step:
             self.grant("model")
             self.event(name, "model_call")
+            if name == "handoff_review" and self.repair:
+                step.details["review_inputs_digest"] = policy.digest(self.repair.lineage())
             response = method(*args)
             if hasattr(response, "status"):
                 step.details["decision"] = response.status
@@ -138,8 +147,11 @@ class Planner:
         return None
 
     def recall(self, state):
-        return {"episodes": self.trace.memory.recall(),
-                "approved_plan": self.trace.memory.approved_plan(self.job, self.recall_plan)}
+        recalled = {"episodes": self.trace.memory.recall(),
+                    "approved_plan": self.trace.memory.approved_plan(self.job, self.recall_plan)}
+        if self.repair:
+            recalled["inputs"] = {**self.repair.original_inputs, **state["inputs"]}
+        return recalled
 
     def recall_context(self, state):
         data = {"prior_episodes": state["episodes"]}
@@ -198,6 +210,13 @@ class Planner:
                       "including incorrect citations. Give precise correction instructions. Use clarify "
                       "only when an owner decision is missing. The corrected draft must pass this review.")
         data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
+        if self.repair:
+            self.repair.check_current(self.db, self.scope, self.job)
+            data["draft_repair"] = self.repair.context()
+            skill += (" The repair packet and any historical clarification are unapproved context. "
+                      "Check them against the current ticket and policy. At handoff independently verify "
+                      "every finding, correction, and required host check against current source. "
+                      "Do not treat old receipts, decisions or test credit as current evidence.")
         contract = self.export_context()
         if contract:
             data["registered_contract"] = contract
@@ -213,7 +232,16 @@ class Planner:
         if handoff:
             data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
                         task_order=state["task_order"], **self.planning_sources(state))
-        review = self.model_call(name, self.model.review, skill, data)
+        method = self.model.repair_review if handoff and self.repair else self.model.review
+        review = self.model_call(name, method, skill, data)
+        if handoff and self.repair:
+            from .draft_repair import next_rejection
+
+            lineage = self.repair.lineage()
+            reason = next_rejection(review, lineage)
+            if reason:
+                return {"review": "block", "repair_lineage": lineage,
+                        "result": {"status": "blocked", "reason": reason, "findings": review.findings}}
         if (review.status == "pass") != (not review.findings):
             raise ValueError("Invalid review decision")
         if review.status == "block":
@@ -224,7 +252,10 @@ class Planner:
                                                      "findings": review.findings}}
             return {"review": "repair", "review_repaired": True, "questions": [],
                     "draft_error": "\n".join(review.findings)}
-        return {"review": review.status, "questions": review.findings}
+        outcome = {"review": review.status, "questions": review.findings}
+        if handoff and self.repair and review.status == "pass":
+            outcome["repair_resolutions"] = [item.model_dump() for item in review.resolutions]
+        return outcome
 
     def context(self, state):
         with self.trace.step("repo_read", files=len(self.policy["paths"])) as step:
@@ -334,6 +365,11 @@ class Planner:
                              "analysis": analysis.model_dump()}}
 
     def draft(self, state):
+        if self.repair:
+            self.repair.check_current(self.db, self.scope, self.job)
+            if state["graph"]["commit"] != self.repair.packet.target.source:
+                raise PermissionError("Current repair source changed")
+            return {"draft": self.repair.draft, "questions": [], "draft_error": ""}
         skills = [self.grant(name, "skill") for name in self.route["skills"]]
         skills.append(self.instructions("draft"))
         context = {
@@ -428,7 +464,7 @@ class Planner:
         try:
             order = self.validate_structure(state, draft)
         except ValueError as error:
-            if state.get("repaired"):
+            if self.repair or state.get("repaired"):
                 return {"result": {"status": "blocked", "reason": "invalid_draft", "issue": str(error)}}
             return {"draft_error": str(error), "repaired": True}
         return {"task_order": order}
@@ -519,6 +555,17 @@ class Planner:
             "research": state.get("research"), "layer": state.get("layer"),
             "task_order": state["task_order"], **state["draft"]
         }
+        if self.repair:
+            self.repair.check_current(self.db, self.scope, self.job)
+            if policy.digest(state["draft"]) != self.repair.packet.corrected:
+                raise PermissionError("Reviewed repair draft changed")
+            packet = self.repair.packet
+            result["draft_repair"] = {"pin": self.repair.pin, "predecessor": packet.predecessor.model_dump(),
+                                      "corrected": packet.corrected, "lineage": self.repair.lineage(),
+                                      "reviewed_resolutions": state["repair_resolutions"],
+                                      "dispositions": [item.model_dump() for item in packet.dispositions],
+                                      "edits": [item.model_dump(exclude={"after"}) for item in packet.changes]}
+            result["required_host_acceptance"] = self.repair.host_checks()
         if state.get("approved_plan"):
             result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
         if "export_contract" in self.route["skills"]:

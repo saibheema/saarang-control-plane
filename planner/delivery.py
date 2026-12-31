@@ -113,6 +113,8 @@ class Delivery:
         return self.db.execute("SELECT * FROM delivery_runs WHERE run_id=%s", (self.run_id,)).fetchone()
 
     def verified(self, result):
+        if self.spec.get("required_host_acceptance"):
+            raise PermissionError("Required independent host acceptance is not verified")
         if (result["status"] != "verified" or result["run_id"] != self.run_id
                 or result["spec_hash"] != self.plan["spec_hash"] or result["base"] != self.spec["commit"]
                 or not result["edits"] or policy.digest(result["edits"]) != result["candidate"]):

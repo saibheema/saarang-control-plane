@@ -136,7 +136,16 @@ def run(db, args, *, request=None, expected_run=None, on_ready=None):
         policy.require(grants, "images", "script")
         return {**policy.route(request, grants), "images": grants["images"]}
     evidence = spec.Sources.model_validate_json(args.evidence.read_text()) if args.evidence else None
-    planner = Planner(db, job, args.scope, request, None, evidence, recall_plan=getattr(args, "recall_plan", None))
+    repair = None
+    if getattr(args, "draft_repair", None):
+        if evidence or any(getattr(args, key, None) for key in ("recall_plan", "continuation", "repair_proof")):
+            raise ValueError("Draft repair cannot reuse prior approval, continuity or research evidence")
+        from . import draft_repair
+
+        policy.require(policy.resolve(db, args.scope, job["repository"]), "memory_read", "tool")
+        repair = draft_repair.load(db, args.draft_repair, args.scope, job, request)
+    planner = Planner(db, job, args.scope, request, None, evidence, recall_plan=getattr(args, "recall_plan", None),
+                      repair=repair)
     if expected_run is not None and planner.id != expected_run:
         raise PermissionError("Planner launch inputs changed")
     if not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
@@ -310,6 +319,8 @@ def main():
         command.add_argument("request", type=Path)
         command.add_argument("--evidence", type=Path)
         command.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
+        if name in ("plan", "approve"):
+            command.add_argument("--draft-repair", type=Path, help="Host-reviewed ordinary draft correction packet")
         if name == "plan":
             command.add_argument("--answer")
             command.add_argument("--recall-plan", nargs=3, metavar=("SCHEMA", "RUN", "HASH"),

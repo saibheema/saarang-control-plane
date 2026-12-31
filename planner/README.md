@@ -948,3 +948,34 @@ paused binding allows its same acknowledgement to be used; reopening a consumed
 claim does not run it twice. If a process dies after claiming but before a
 confirmed stop or finish, report unavailable and use separately reviewed
 recovery rather than redispatching uncertain work.
+
+### Local-only rejected draft repair
+
+`planner plan ... --draft-repair PACKET` is a host CLI input for an ordinary
+local-source revision immediately following an eligible unapproved
+handoff-review stop on the same intake. It is not an agent capability or a
+generic draft import. The packet binds the predecessor catalog/run/latest
+checkpoint/draft, the current ticket/revision/source and role policy digests,
+each original finding's exact digest and proposed disposition, allowed fields
+with exact preimages/results, and the resulting draft digest. Source scope,
+grants and images may not expand. Never edit the predecessor to make it eligible.
+
+Normal intake review, pinned source and graph, triage, validation and
+independent handoff review still run. At draft time the verified edits replace
+only drafting. The Reviewer receives the exact new draft, historical findings,
+before/after fields and separate required host obligations. Each finding
+requires an exact digest-keyed independent resolution. One follow-up ingress is
+allowed for genuine new findings on the same source and profile pins.
+The terminal checkpoint lineage must match the native review event. It retains
+previously resolved fields and host obligations, and the Reviewer rechecks
+those resolutions. Repeated or unresolved findings, unchanged repairs, and a
+rejection after the follow-up stop explicitly. To approve a sealed result, use
+the same packet with the ordinary named-owner exact-hash approval command.
+An approval or test receipt never carries forward.
+
+A removed ordinary check must be retained explicitly in the separate required
+host lane. Its original check and current walkthrough are sealed, but the
+platform has no general trusted producer for these external host receipts. A
+build with such remaining obligations reaches Human Review with NOT TESTED and
+cannot publish even if assigned QA passed. Ordinary failed QA still fails.
+Neither a proposed disposition nor a submitted status is a host receipt.
