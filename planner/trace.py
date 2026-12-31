@@ -19,6 +19,7 @@ def record_usage(model, usage):
 
 
 EXITS = {
+    "test_host_walkthrough": "Independently observe the exact staged application through a finite host contract",
     "preflight": "Safe intake, resolved route, authorized capabilities and approved paths",
     "recall": "Read bounded prior episodes for the same repository and request, including an empty result",
     "intake_review": "Review passes, requests clarification or blocks unsafe input",

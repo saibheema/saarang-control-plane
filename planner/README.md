@@ -979,3 +979,31 @@ platform has no general trusted producer for these external host receipts. A
 build with such remaining obligations reaches Human Review with NOT TESTED and
 cannot publish even if assigned QA passed. Ordinary failed QA still fails.
 Neither a proposed disposition nor a submitted status is a host receipt.
+
+### Independent finite host walkthroughs
+
+A repair's separate required host checks are not ordinary assigned QA. Native
+review sees the recognized contract and harness pins, and the exact plan hash
+seals them. Graphify keeps its existing authorized startup/browser profile.
+Dashboard H01 uses the versioned
+[Dashboard browser interface](fixtures/host_walkthrough/dashboard-contract.json).
+That interface is copied into the sealed task handoffs for TDD and Developer;
+it does not add a grant or an ordinary assigned test.
+
+H01 runs in the existing pinned, disposable, network-isolated fixture. It
+loads exact staged presentation bytes, clicks the rendered Pause and Resume
+buttons, and compares rendered stage/child records and control transitions to
+independently reopened native state. The native worker, test repository and
+input provider are host-owned fixture components. A candidate that changes
+the trusted server or other staged Python cannot be loaded with the fixture
+writer through this driver; a separately isolated binding would be needed.
+An absent Dashboard yields NOT TESTED. The test-only reference surface is
+excluded from the host bundle and never produces a product receipt.
+
+The host appends a tester trace and receipt index for actual finite observations.
+Reassessment checks the current run, revision, plan, source, candidate, staged
+snapshot, check, contract, harness and QA anchor. Dashboard also binds the native
+fixture episode and checkpoint evidence. A wrong rendered observation is FAIL;
+unavailable tooling or evidence is NOT TESTED. Neither clears Human Review or
+Delivery. There is no receipt import or new executor/grant, and ordinary
+approval and release checks still apply.

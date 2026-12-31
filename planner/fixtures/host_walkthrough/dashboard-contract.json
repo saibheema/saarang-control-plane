@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "region": "[data-run-health]",
+  "identityAttributes": ["data-run", "data-revision"],
+  "stages": ["Planner", "Plan Review", "TDD Writer", "TDD Review", "Developer", "Code Review", "QA", "Human Review"],
+  "stageRow": "[data-health-stage]",
+  "stageAttributes": ["data-health-stage", "data-status", "data-elapsed-ms", "data-blocker"],
+  "childList": "details[data-health-checklist]",
+  "childRow": "[data-health-child]",
+  "childAttributes": ["data-health-child", "data-status", "data-role", "data-evidence", "data-reason"],
+  "control": "[data-health-control]",
+  "controlAttributes": ["data-phase", "data-episode", "data-durable-paused"],
+  "runtimeBoundary": "Use actual staged UI assets over the existing host-owned operator. This driver does not execute changed staged Python with native writer authority; such a candidate is NOT TESTED unless a separately approved isolated fixture can observe it.",
+  "pause": "Pause",
+  "resume": "Resume",
+  "endpoint": "/planner/control",
+  "unavailable": "NOT TESTED",
+  "notApplicable": "NA",
+  "notes": [
+    "Render each marked row visibly with only the nonempty attribute values in listed order, whitespace normalized. Expose unknown values as empty attributes, never fabricated identities or raw payloads.",
+    "The existing job card opens the exact job. The health details summary expands its child records. Child IDs and safe evidence digests come from the current scoped native ledger.",
+    "Finished stage elapsed time uses the wall span from earliest start to latest finish, rounded in milliseconds; ongoing or missing spans use an empty attribute.",
+    "The independent driver clicks accessible native buttons. Status requests are read-only; same-episode duplicate Resume remains unchanged before later work is consumed."
+  ]
+}
