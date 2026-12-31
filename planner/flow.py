@@ -212,7 +212,10 @@ class Planner:
         data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
         if self.repair:
             self.repair.check_current(self.db, self.scope, self.job)
+            from . import host_walkthrough
+
             data["draft_repair"] = self.repair.context()
+            data["draft_repair"]["installed_host_walkthroughs"] = host_walkthrough.pins(self.repair.host_checks())
             skill += (" The repair packet and any historical clarification are unapproved context. "
                       "Check them against the current ticket and policy. At handoff independently verify "
                       "every finding, correction, and required host check against current source. "
@@ -511,6 +514,17 @@ class Planner:
                 role: policy.digest(policy.resolve(self.db, self.scope, self.job["repository"], agent=role))
                 for role in ("reviewer", "tester")
             }
+            if self.repair:
+                from . import host_walkthrough
+
+                host_contracts = host_walkthrough.pins(self.repair.host_checks())
+                execution["host_walkthroughs"] = host_contracts
+                for wave in execution["waves"]:
+                    for task in wave["handoffs"]:
+                        interfaces = {key: pin["interface"] for key, pin in host_contracts.items()
+                                      if "interface" in pin}
+                        if interfaces:
+                            task["host_observation_interface"] = interfaces
             for number, wave in enumerate(execution["waves"], 1):
                 for handoff in wave["handoffs"]:
                     if routing.get("issue_retries") and self.grant("repo_read").get("local"):

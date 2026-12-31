@@ -2066,8 +2066,15 @@ class Build:
                       "reviews": reviews, "verification": verified, "metrics": verified[-1].get("metrics", []),
                       "candidate": candidate}
             if self.spec.get("required_host_acceptance"):
-                from .draft_repair import host_review
+                from . import host_walkthrough
 
-                result.update(status="human_review", host_acceptance=host_review(self.spec, self.run_id, candidate))
-                step.finish("waiting", "independent_host_acceptance_required")
+                self.check(self.db)
+                checks = host_walkthrough.observe(self.db, self.run_id, self.spec, candidate, files)
+                self.check(self.db)
+                result["host_acceptance"] = checks
+                if any(check["status"] != "PASS" for check in checks):
+                    result["status"] = "human_review"
+                    failed = any(check["status"] == "FAIL" for check in checks)
+                    step.finish("failed" if failed else "waiting",
+                                "independent_host_acceptance_failed" if failed else "independent_host_acceptance_required")
             return result

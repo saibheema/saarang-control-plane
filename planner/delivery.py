@@ -113,7 +113,7 @@ class Delivery:
         return self.db.execute("SELECT * FROM delivery_runs WHERE run_id=%s", (self.run_id,)).fetchone()
 
     def verified(self, result):
-        if self.spec.get("required_host_acceptance"):
+        if self.spec.get("required_host_acceptance") and not self.spec["execution"].get("host_walkthroughs"):
             raise PermissionError("Required independent host acceptance is not verified")
         if (result["status"] != "verified" or result["run_id"] != self.run_id
                 or result["spec_hash"] != self.plan["spec_hash"] or result["base"] != self.spec["commit"]
@@ -150,6 +150,11 @@ class Delivery:
                 or len(final.get("metrics", [])) != len(self.spec["metrics"])
                 or not all(m["passed"] for m in final.get("metrics", []))):
             raise PermissionError("Missing acceptance, scenario or metric evidence")
+
+        if self.spec.get("required_host_acceptance"):
+            from . import host_walkthrough
+
+            host_walkthrough.require(self.db, self.run_id, self.spec, result["candidate"], final["candidate"])
 
     def publish(self, build, result):
         self.authorize("github_publish")
