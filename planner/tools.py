@@ -9,7 +9,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from saarang.providers import coding_provider
 
-from .spec import Assessment, NativeDraft, Research, Review, Stretch, Triage
+from .spec import Assessment, NativeDraft, Research, RepairReview, Review, Stretch, Triage
 
 DEFAULT_MODEL = "gpt-6.1-terra"
 
@@ -231,6 +231,16 @@ class Model:
                                "approved sources when supplied. Return pass with an empty findings list only if safe, "
                                "consistent and complete for this stage. For clarify or block, give concise "
                                "actionable findings without reproducing secret values.", data)
+
+    def repair_review(self, skill, data):
+        return self.structured(RepairReview, skill + """
+Give one resolution for every exact finding digest in draft_repair.dispositions and
+draft_repair.retained_resolutions. Recheck retained resolutions against all new changes.
+Mark resolved only if the corrected draft closes that finding against current evidence.
+Emit remaining or newly evidenced defects in findings. Do not paraphrase an unresolved
+finding as a new defect. Prior reviewed resolutions are fixed, not permission or test credit.
+Pass requires all resolutions resolved and no findings. No source or receipt may be invented.
+""", data)
 
     def triage(self, skills, context):
         return self.structured(Triage, skills + """

@@ -2060,7 +2060,14 @@ class Build:
             verified = [row["receipts"][-1] for row in receipts]
             reviews = [item["review"] for row in receipts for item in row["receipts"][:-1]]
             step.details.update(waves=len(self.waves), candidate=policy.digest(edits))
-            return {"status": "verified", "run_id": self.run_id, "spec_hash": self.checksum,
-                    "base": self.spec["commit"], "waves": len(self.waves), "edits": edits,
-                    "reviews": reviews, "verification": verified, "metrics": verified[-1].get("metrics", []),
-                    "candidate": policy.digest(edits)}
+            candidate = policy.digest(edits)
+            result = {"status": "verified", "run_id": self.run_id, "spec_hash": self.checksum,
+                      "base": self.spec["commit"], "waves": len(self.waves), "edits": edits,
+                      "reviews": reviews, "verification": verified, "metrics": verified[-1].get("metrics", []),
+                      "candidate": candidate}
+            if self.spec.get("required_host_acceptance"):
+                from .draft_repair import host_review
+
+                result.update(status="human_review", host_acceptance=host_review(self.spec, self.run_id, candidate))
+                step.finish("waiting", "independent_host_acceptance_required")
+            return result
