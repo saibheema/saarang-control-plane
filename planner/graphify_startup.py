@@ -43,7 +43,7 @@ def support_files():
     paths.update(ROOT/"planner"/name for name in ("__init__.py","__main__.py","schema.sql"))
     paths.update(graphify_observer.ROOT/name for name in graphify_observer.RUNNERS)
     paths.update({ROOT/PROBE, graphify_observer.graphify_fixture_artifacts.DECLARATIONS,
-                  graphify_observer.ROOT/"combined-browser.cjs"})
+                  graphify_observer.ROOT/"combined-browser.cjs", graphify_observer.ASSERTIONS})
     return {path.relative_to(ROOT).as_posix():path.read_text(encoding="utf-8") for path in paths}
 
 
