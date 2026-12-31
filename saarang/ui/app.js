@@ -12,6 +12,7 @@ let page = "Home";
 let selected = null;
 let revisionDraft = null;
 let tab = "Timeline";
+let graph = null;
 let layout = "Board";
 let pending = Promise.resolve();
 let polling = false;
@@ -61,6 +62,7 @@ function navigate(destination, id) {
   if (destination !== page || id !== selected) revisionDraft = null;
   page = destination;
   selected = id;
+  graph = null;
   tab = "Timeline";
   if (page !== "Jobs") search.value = "";
   render();
@@ -419,6 +421,96 @@ function serializeJobExport(snapshot, jobId) {
 }
 // END JOB EXPORT
 
+function graphRun(job) {
+  const current = data.planner_current_runs?.[job.id];
+  if (current) {
+    return current.ticket === job.ticket && current.revision === job.revision ? current.run : null;
+  }
+  const planner = data.planner_timelines?.[job.id];
+  if (Array.isArray(planner) && planner.length) {
+    const run = planner[0]?.run_id;
+    return planner.every(entry => entry?.run_id === run &&
+      (entry.revision === undefined || entry.revision === job.revision) &&
+      (entry.request_id === undefined || entry.request_id === job.ticket)) ? run : null;
+  }
+  return job.run_id ?? data.events.find(event =>
+    event.job === job.id && event.revision === job.revision)?.run_id;
+}
+
+function dependencyGraph(job, refresh = false) {
+  const run = graphRun(job);
+  const identity = JSON.stringify([job.id, job.revision, run]);
+  if (!refresh && graph?.identity === identity) return graph.panel;
+
+  // Keep the open view mounted, but give each request its own generation.
+  const panel = graph?.panel ?? group("space");
+  panel.dataset.graph = "";
+  const inspector = graph?.inspector ?? group("space");
+  inspector.dataset.graphInspector = "";
+  inspector.replaceChildren();
+  const current = graph = {identity, panel, inspector};
+  const unavailable = () => panel.replaceChildren(element("p", "Graph unavailable"));
+  if (!Number.isSafeInteger(job.id) || job.id < 1 || !Number.isSafeInteger(job.revision) ||
+      job.revision < 1 || typeof run !== "string" || !/^[0-9a-f]{64}$/.test(run)) {
+    unavailable();
+    return panel;
+  }
+  panel.replaceChildren(element("p", "Loading graph…", "muted"), inspector);
+  const query = new URLSearchParams({job: job.id, revision: job.revision, run});
+  fetch("/planner/graph?" + query, {
+    headers: {Authorization: "Bearer " + secret},
+    redirect: "error",
+    signal: AbortSignal.timeout(15000)
+  }).then(response => {
+    if (response.ok) return response.json();
+    if (current === graph && !authRejected(response)) throw new Error();
+  }).then(result => {
+    if (current !== graph) return;
+    if (result?.availability !== "available" || !Array.isArray(result.nodes) ||
+        !Array.isArray(result.edges) || !result.nodes.length) return unavailable();
+    const nodes = new Map();
+    for (const node of result.nodes) {
+      if (typeof node?.id !== "string" || !node.id || nodes.has(node.id)) return unavailable();
+      nodes.set(node.id, node);
+    }
+    const choices = group("row");
+    const links = group("row");
+    function selectNode(id) {
+      const node = nodes.get(id);
+      for (const choice of choices.children) {
+        choice.setAttribute("aria-pressed", choice.textContent === id);
+      }
+      inspector.replaceChildren(element("h2", id));
+      if (typeof node.file !== "string" || !node.file) {
+        inspector.append(" ", element("p", "Reference unavailable"));
+      } else {
+        const location = typeof node.location === "string" && node.location
+          ? "Location · " + node.location : "Location unavailable";
+        const symbol = typeof node.symbol === "string" && node.symbol
+          ? "Symbol · " + node.symbol : "Symbol unavailable";
+        inspector.append(" ", element("p", "File · " + node.file),
+                         " ", element("p", location),
+                         " ", element("p", symbol));
+      }
+      links.replaceChildren();
+      for (const {source, target} of result.edges) {
+        if (!nodes.has(source) || !nodes.has(target)) continue;
+        if (source === id) links.append(button("Outgoing " + target, () => selectNode(target)));
+        if (target === id) links.append(button("Incoming " + source, () => selectNode(source)));
+      }
+    }
+    for (const id of nodes.keys()) {
+      const choice = button(id, () => selectNode(id));
+      choice.setAttribute("aria-pressed", "false");
+      choices.append(choice);
+    }
+    panel.replaceChildren(choices, inspector, links);
+  }).catch(() => {
+    if (current === graph) unavailable();
+  });
+  return panel;
+}
+
 function detail() {
   const job = selected && typeof selected === "object" ? selected : data.jobs.find(item => item.id === selected);
   if (!job) return navigate("Jobs");
@@ -659,12 +751,21 @@ function detail() {
     plan.append(edit);
   }
   const tabs = group("row");
-  for (const name of ["Timeline", "Diff", "Evidence", "History"]) {
-    const control = button(name, () => { tab = name; render(); });
+  for (const name of ["Timeline", "Diff", "Evidence", "History", "Dependency graph"]) {
+    const control = button(name, () => {
+      if (name === "Dependency graph" && tab === name) {
+        dependencyGraph(job, true);
+        return;
+      }
+      graph = null;
+      tab = name;
+      render();
+    });
     control.setAttribute("aria-pressed", name === tab);
     tabs.append(control);
   }
   const output = group("panel", tabs);
+  if (tab === "Dependency graph") output.append(dependencyGraph(job));
   if (tab === "Timeline") output.append(timeline(job.id));
   if (tab === "Diff") output.append(element("pre", job.evidence?.diff || "No candidate yet."));
   if (tab === "Evidence") {
@@ -1101,6 +1202,7 @@ function authRejected(response) {
   page = "Home";
   selected = null;
   revisionDraft = null;
+  graph = null;
   tab = "Timeline";
   search.value = "";
   document.querySelector("#title").textContent = "Home";

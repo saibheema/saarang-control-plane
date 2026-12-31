@@ -867,3 +867,33 @@ The readiness manifest labels the existing Export download observer explicitly.
 Its expected observations and NOT TESTED status are metadata, not permission
 to use an observer. A profile absent from the installed runtime, such as a
 historically scoped observer that has not been ported, remains unsupported.
+
+### Graphify metadata for an approved local revision
+
+The desktop can show the closed graph for the current repository Job and
+Planner revision. The Planner seals metadata from pinned, scoped source and
+binds it to the exact local plan. The artifact is separate from the public
+plan and checkpoints; no arbitrary graph fields, labels, source content or
+credentials are returned by the reader. Only the approved matching run and
+current intake can be displayed. Older plans are not backfilled.
+
+The Graphify reader uses the existing restricted Planner read connection.
+It requires a read-only transaction and rejects a connection with access to
+Planner history. An already-authorized Timeline connection may supply the
+current run identity via the separate Timeline setting; it is never a graph
+reader fallback. No role or capability grant is installed by this feature.
+
+The explicitly configured local Graphify QA profile uses its fixed HTTP and
+Chromium observer, not the Export observer. The host pins the observer and
+supplies only current, independently verified observations to the scoped
+tests. A separate installed-reader startup case must also pass: real
+Timeline navigation, current-revision graph and inspector, no history grant
+on the graph role, rejection of stale/foreign/unapproved identities, and no
+owner substitution. Unsupported or absent runtime proof is not a pass.
+
+Run the opt-in native fixture on macOS/Linux with the two exact cached
+sandbox images: `SAARANG_TEST_NATIVE_GRAPHIFY=1 python -m unittest
+planner.test_graphify_view -v`. It starts only the approved temporary
+synthetic reader in a disposable loopback-only database and removes it.
+The default suite reports this isolated browser/startup coverage as skipped
+when the fixture is not requested.

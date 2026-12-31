@@ -174,10 +174,10 @@ def resume_feedback(trace, task, attempts, handoff):
             "diagnostic": retry_diagnostic(trace, task, candidate, count)}
 
 
-def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
+def verify_candidate(grants, handoff, snapshot, edits, *, trace=None, observations=None):
     """When attached to a run, budget attempts and log the actual candidate checks."""
     if trace is None:
-        return _verify_candidate(grants, handoff, snapshot, edits)
+        return _verify_candidate(grants, handoff, snapshot, edits, **({"observations": observations} if observations is not None else {}))
     task_id = handoff["task"]
     candidate = policy.digest(edits)
     with trace.step("sandbox", task_id=task_id, developer=handoff["developer"],
@@ -201,7 +201,7 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
         if step.status == "stopped":
             return {"task": task_id, "passed": False, "status": "stopped", "reason": step.reason}
         try:
-            receipt = _verify_candidate(grants, handoff, snapshot, edits)
+            receipt = _verify_candidate(grants, handoff, snapshot, edits, **({"observations": observations} if observations is not None else {}))
         except (subprocess.TimeoutExpired, OSError, ValueError, PermissionError, RuntimeError) as error:
             kind = "timeout" if isinstance(error, subprocess.TimeoutExpired) else "configuration"
             failure = {"kind": kind}
@@ -240,7 +240,7 @@ def verify_candidate(grants, handoff, snapshot, edits, *, trace=None):
         return receipt
 
 
-def _verify_candidate(grants, handoff, snapshot, edits):
+def _verify_candidate(grants, handoff, snapshot, edits, *, observations=None):
     """Run a protected Python test file on a disposable workspace."""
     options = policy.require(grants, "dev_test", "tool")
     policy.require(grants, "dev_read", "tool")
@@ -257,10 +257,10 @@ def _verify_candidate(grants, handoff, snapshot, edits):
         raise PermissionError("Candidate exceeds the task handoff")
     if test not in readable or test in edits:
         raise PermissionError("The approved test must be present and protected")
-    return run_suite(grants, handoff, snapshot, edits, test, ("dev_read", "dev_write", "dev_test"))
+    return run_suite(grants, handoff, snapshot, edits, test, ("dev_read", "dev_write", "dev_test"), observations=observations)
 
 
-def run_suite(grants, handoff, snapshot, edits, test, capabilities, *, incremental=False):
+def run_suite(grants, handoff, snapshot, edits, test, capabilities, *, incremental=False, observations=None):
     """Execute one approved suite. Callers enforce role-specific access before launch."""
     binding = grants["images"]["developer"]
     image = images.validate(binding["image"])
@@ -286,7 +286,9 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities, *, increment
     data = {"files": {**snapshot, **edits}, "test": None if task_only else test,
             "checks": checks + units, "baseline": baseline, "incremental": incremental,
             "failfast": incremental and not handoff.get("issue_retries")}
-    runner = WORKSPACE + """
+    if observations is not None:
+        data["host_observations"] = observations
+    runner = WORKSPACE + OBSERVATION_BRIDGE + """
 import subprocess
 import time
 import unittest
@@ -473,7 +475,23 @@ sys.path.insert(0, str(pathlib.Path.cwd()))
 """
 
 
-def sandbox(image, data, runner):
+# Host-owned values only. The calling workflow verifies the producing
+# receipt and snapshot before this isolated assertion process is launched.
+OBSERVATION_BRIDGE = """
+if "host_observations" in data:
+    import types
+    bridge = types.ModuleType("saarang_observations")
+    def cases_for(check_id):
+        if check_id not in data["host_observations"]:
+            raise ValueError("No verified observation for this check")
+        return json.loads(json.dumps(data["host_observations"][check_id]))
+    bridge.cases_for = cases_for
+    sys.modules[bridge.__name__] = bridge
+"""
+
+
+
+def sandbox(image, data, runner, *, isolated_fixture=None):
     name = "saarang-dev-" + uuid4().hex
     command = [
         # Reap Chromium children and leave headroom for renderer threads under the 64 PID limit.
@@ -485,6 +503,14 @@ def sandbox(image, data, runner):
         "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m", "--workdir=/work",
         "--entrypoint=python", image, "-I", "-B", "-c", runner
     ]
+    if isolated_fixture is not None:
+        if not re.fullmatch(r"saarang-startup-[a-f0-9]{32}", isolated_fixture):
+            raise PermissionError("Invalid disposable startup fixture")
+        network = subprocess.check_output(["docker", "inspect", "--format", "{{.HostConfig.NetworkMode}}",
+                                           isolated_fixture], text=True, timeout=5).strip()
+        if network != "none":
+            raise PermissionError("Startup fixture must use an isolated namespace")
+        command[command.index("--network=none")] = "--network=container:" + isolated_fixture
     try:
         result = subprocess.run(command, input=json.dumps(data), text=True, capture_output=True, timeout=60)
     except subprocess.TimeoutExpired:

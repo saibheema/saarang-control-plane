@@ -378,6 +378,27 @@ class Runner:
         self.wake.set()
         return self.snapshot()
 
+    def read_graphify_metadata(self, job_id, revision, run_id):
+        unavailable = {"availability": "unavailable"}
+        if self.factory or not self.planner_scope:
+            return unavailable
+        try:
+            from planner import graphify_view, trace
+            from planner.__main__ import intake
+
+            job = intake(self.store.path, job_id)
+            if job["revision"] != revision:
+                return unavailable
+            with trace.read_connection() as db:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                projection = graphify_view.read(db, self.planner_scope, job, run_id)
+            if intake(self.store.path, job_id) == job:
+                return projection
+        except Exception:
+            # Planner and storage errors can contain private details.
+            return unavailable
+        return unavailable
+
     def snapshot(self, cursor=None):
         with self.settings_lock:
             data = self.store.snapshot(cursor)
@@ -473,6 +494,8 @@ class Handler(BaseHTTPRequestHandler):
             file, kind = ASSETS[path]
             data = (Path(__file__).parent / "ui" / file).read_bytes()
             return self.send_data(data, kind)
+        if path == "/planner/graph" and self.authorized():
+            return self.planner_graph()
         if path == "/planner/events" and self.authorized() and self.server.runner.planner_scope:
             return self.planner_events()
         if path == "/snapshot" and self.authorized():
@@ -481,6 +504,23 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
         self.reply({"error": "Access denied"}, 403)
+
+    def planner_graph(self):
+        unavailable = {"availability": "unavailable"}
+        try:
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True,
+                              strict_parsing=True, max_num_fields=3)
+        except ValueError:
+            return self.reply(unavailable)
+        if (set(params) != {"job", "revision", "run"} or any(len(v) != 1 for v in params.values())
+                or not re.fullmatch(r"[a-f0-9]{64}", params["run"][0])):
+            return self.reply(unavailable)
+        for key in ("job", "revision"):
+            value = params[key][0]
+            if not re.fullmatch(r"[1-9][0-9]{0,18}", value) or int(value) >= 2**63:
+                return self.reply(unavailable)
+        return self.reply(self.server.runner.read_graphify_metadata(
+            int(params["job"][0]), int(params["revision"][0]), params["run"][0]))
 
     def planner_events(self):
         """Authenticated SSE with a reconnect cursor. Never put credentials in the URL."""

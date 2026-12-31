@@ -37,7 +37,10 @@ def manifest(execution, paths, developer, tester):
             readable = set(task["read_paths"])
             if not readable <= set(paths) & set(developer["paths"]) & set(tester["paths"]):
                 raise PermissionError("Required staged input outside role scope")
-            modes = ("download", "reject", "serializer", "python") if qa.get("browser") == "job_export" else ("python",)
+            modes = {
+                "job_export": ("download", "reject", "serializer", "python"),
+                "graphify_metadata": ("graphify_http", "graphify_browser"),
+            }.get(qa.get("browser"), ("python",))
             assigned = {c["id"]: c["test_case"] for c in task["checks"]}
             browser = "download" in modes
             if (browser and any(assigned.get(key) != name for key, name in EXPORT_CASES.items())
@@ -59,6 +62,10 @@ def manifest(execution, paths, developer, tester):
         observers.append({"profile": "job_export", "required_checks": sorted(EXPORT_CASES),
                           "evidence": ["authenticated_download", "scoped_document", "rejection"],
                           "status": "not_tested"})
+    if qa.get("browser") == "graphify_metadata":
+        observers.append({"profile":"graphify_metadata",
+                          "evidence":["independent_http","independent_browser","installed_reader_startup"],
+                          "status":"not_tested"})
     return {"version": 1, "image": image, "profiles": {"developer": dev, "tester": qa},
             "checks": rows, "observers": observers}
 

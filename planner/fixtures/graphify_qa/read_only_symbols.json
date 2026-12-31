@@ -1,0 +1,18 @@
+{
+  "purpose": "Test-only independent declaration bindings for the existing read_only corpus; never a production alias rule.",
+  "source_file": "app.py",
+  "source": "def alpha_fn(): return 1\ndef beta_fn(): return 2\n",
+  "source_sha256": "b211e8e6a8698c0041e4267a185555f78bae27d3b32d6e646edf0f77d9c2f476",
+  "bindings": [
+    {
+      "id": "alpha",
+      "location": "L1",
+      "name": "alpha_fn"
+    },
+    {
+      "id": "beta",
+      "location": "L2",
+      "name": "beta_fn"
+    }
+  ]
+}

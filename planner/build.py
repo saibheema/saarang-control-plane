@@ -1638,9 +1638,19 @@ class Build:
                 self.check(db)
                 sandbox = {**handoff, "read_paths": sorted(set(source) | {self.test}),
                            "task_checks_only": self.browser_profile != "job_export", "unit_tests": state["units"]}
+                independent = None
+                options = {}
+                if self.browser_profile == "graphify_metadata":
+                    staged = {**files, **state["edits"]}
+                    independent = tester.run_acceptance(db, self.run_id, self.quality["tester"], handoff,
+                        staged, policy.digest(state["edits"]), "developer", evidence_base=files)
+                    if not independent["passed"]:
+                        raise ValueError("Independent Graphify observations did not pass")
+                    options["observations"] = tester.graphify_bridge(
+                        db, self.run_id, [handoff], [independent], staged, "developer")
                 try:
                     receipt = developer.verify_candidate(self.grants, sandbox, {**source, self.test: files[self.test]},
-                                                         state["edits"], trace=trace)
+                                                         state["edits"], trace=trace, **options)
                 except subprocess.TimeoutExpired:
                     if self.browser_profile != "job_export":
                         raise
@@ -1676,8 +1686,9 @@ class Build:
                                 "issue": "The named tests assert on source text. Exercise the actual behavior.",
                                 "diagnostic": {"source_only_checks": missing, "candidate": receipt["candidate"]}}}
                     self.check(db)
-                    independent = tester.run_acceptance(db, self.run_id, self.quality["tester"], handoff,
-                                                        {**files, **state["edits"]}, receipt["candidate"], "developer", evidence_base=files)
+                    if independent is None:
+                        independent = tester.run_acceptance(db, self.run_id, self.quality["tester"], handoff,
+                            {**files, **state["edits"]}, receipt["candidate"], "developer", evidence_base=files)
                     if not independent["passed"]:
                         with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"],
                                         acceptance_step=independent["step_id"]) as step:
@@ -1958,7 +1969,7 @@ class Build:
                     or not receipt.get("scenario_digest") or len(metrics) != len(self.metrics)
                     or any(metric.get("passed") is not True for metric in metrics)):
                 raise PermissionError("Missing final scenario or metric evidence")
-        if number == len(self.waves) and (profile.get("browser") or
+        if number == len(self.waves) and (profile.get("browser") == "job_export" or
                 any(c["test_case"] in tester.EXPORT_CASES.values() for c in checks)):
             match = self.db.execute("""SELECT details FROM planner_steps
                 WHERE run_id=%s AND step='test_browser' AND status='passed'

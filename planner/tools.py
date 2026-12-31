@@ -42,7 +42,7 @@ def validate_settings(name, settings):
             allowed.add("browser")
         if "test_file" not in settings or settings.keys() - allowed:
             raise ValueError("Use an approved Python test file")
-        if "browser" in settings and settings["browser"] != "job_export":
+        if "browser" in settings and settings["browser"] not in ("job_export", "graphify_metadata"):
             raise ValueError("Unknown independent browser profile")
         for key in ("test_file", "metric_file"):
             if key in settings and (not isinstance(settings[key], str)
