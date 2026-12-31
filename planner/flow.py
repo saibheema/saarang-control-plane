@@ -519,6 +519,12 @@ class Planner:
             result["registered_contract"] = self.export_context()
             result["execution_gates"] = self.execution_gates(result["registered_contract"])
         self.check()
+        from . import checklist
+
+        prior = self.db.execute("SELECT spec FROM planner_runs WHERE id=%s", (self.id,)).fetchone()
+        # Do not retrofit a checklist into an already sealed legacy plan.
+        if not prior["spec"] or "checklist" in prior["spec"].get("execution", {}):
+            execution["checklist"] = checklist.seal(self.id, self.job["revision"], execution, result["acceptance"])
         checksum = policy.digest(result)
         updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
             WHERE id=%s AND (spec_hash IS NULL OR spec_hash=%s)""",

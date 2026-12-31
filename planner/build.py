@@ -1399,6 +1399,9 @@ class Build:
     def checkpoint(self, db, handoff, source, state):
         payload = {"input": policy.digest([self.checksum, handoff, source]),
                    "edits": state["edits"], "receipt": state["receipt"]}
+        if self.spec.get("execution", {}).get("checklist"):
+            from .trace import runtime_pin
+            payload["runtime_pin"] = runtime_pin(self.spec)
         db.execute("""INSERT INTO build_checkpoints(run_id,task_id,payload,digest)
                       VALUES (%s,%s,%s,%s) ON CONFLICT (run_id,task_id) DO UPDATE
                       SET payload=excluded.payload,digest=excluded.digest""",

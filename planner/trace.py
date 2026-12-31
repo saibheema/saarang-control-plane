@@ -54,6 +54,7 @@ EXITS = {
     "integrate": "Verify the combined wave and all earlier acceptance checks before saving edits",
     "measure": "Measure every approved target with a protected probe and compare on the host",
     "review": "Accept the scoped change or stop with a concrete defect and a source location",
+    "review_runtime": "Record independent review of one exact scoped runtime successor",
     "review_static": "Preserve existing tests and check that new test methods contain assertions",
     "test_scenarios": "Execute every independent task scenario in a fresh container",
     "test_plan": "Design independent input and expected-output fixtures for every assigned check",
@@ -123,7 +124,7 @@ def agent_for(name):
     if name in ("build", "route_model", "implement", "compose_ui", "check_ui", "compose_tests", "check_methods", "method_feedback", "sandbox", "browser_probe", "browser_diagnostic", "browser_gate", "test_behavior",
                 "restore", "integrate", "merge_preview"):
         actor = "developer"
-    elif name in ("review", "review_static", "test_plan_review"):
+    elif name in ("review", "review_static", "test_plan_review", "review_runtime"):
         actor = "reviewer"
     elif name.startswith("test_") or name in ("security_scan", "measure"):
         actor = "tester"
@@ -205,12 +206,44 @@ class Trace:
                 for key in ("model", "capability", "candidate", "acceptance_ids", "failed_check_ids",
                             "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
                             "request_bytes", "reply_digest", "decision", "missing_methods",
-                            "received_methods", "requested_methods", "suite_digest", "case_ids", "results_digest"):
+                            "received_methods", "requested_methods", "suite_digest", "case_ids", "results_digest",
+                            "checklist", "review_inputs_digest"):
                     if key in record.details:
                         event[key] = record.details[key]
                 if record.turn is not None:
                     event["turn"] = record.turn
                 self.event(row["id"], name, task_id, "finished", event)
+
+
+def runtime_pin(spec):
+    """Identify the approved execution scope and installed host implementation."""
+    from pathlib import Path
+    from . import checklist, fixture_continuation, policy
+
+    return policy.digest(["runtime-v1", spec["execution"], policy.scripts(),
+                          *[policy.digest(Path(module.__file__).read_text(encoding="utf-8"))
+                            for module in (checklist, fixture_continuation)]])
+
+
+def finished_evidence(db, run_id, step_id, name, task, role):
+    """Read exactly one durable role event, without writing or reclassifying it."""
+    from .policy import digest
+
+    rows = db.execute("""
+        SELECT s.status,s.details,e.payload,e.digest
+        FROM planner_steps s JOIN agent_events e ON e.run_id=s.run_id AND e.step_id=s.id
+        AND e.task_id IS NOT DISTINCT FROM s.task_id
+        WHERE s.run_id=%s AND s.id=%s AND s.step=%s AND s.task_id IS NOT DISTINCT FROM %s
+        AND e.phase='finished' AND e.agent=%s
+        """, (run_id,step_id,name,task,role)).fetchall()
+    if len(rows) != 1:
+        raise PermissionError("Missing or duplicate scoped trace event")
+    row, = rows
+    body = row["payload"]
+    if (row["digest"] != digest(body) or body.get("status") != row["status"]
+            or body.get("step") != name):
+        raise PermissionError("Invalid sealed trace evidence")
+    return row
 
 
 def history(db, scope, job, *, run_id=None, task_id=None):

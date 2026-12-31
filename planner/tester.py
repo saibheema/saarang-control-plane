@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from saarang import audit, project
 
+from . import checklist
 from . import developer, policy, tools, versions
 from .assertions import has_assertion
 from .memory import Memory, model_reply
@@ -286,6 +287,14 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
     if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
                      AND step='implement' AND id<%s""", (run_id, task, rows[-1]["id"])).fetchone():
         raise PermissionError("Independent tests must precede implementation")
+    if not current.get("pending") and not current.get("rejected"):
+        bound = checklist.load(db, run_id, handoff)
+        if bound:
+            expected = checklist.mark(bound, current["cases"], current["digest"])
+            for authored in rows[-2:]:
+                if (authored["details"].get("checklist") != expected
+                        or authored["payload"].get("checklist") != expected):
+                    raise PermissionError("Independent suite checklist attestation changed")
     return current
 
 
@@ -384,6 +393,7 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
     if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
                      AND step='implement'""", (run_id, task)).fetchone():
         raise PermissionError("Missing independent tests for an existing implementation")
+    bound = checklist.load(db, run_id, handoff)
     details = {"spec_hash": spec_hash, "handoff_digest": policy.digest(handoff)}
     test_paths = {c["test_file"] for c in handoff["checks"]}
     interfaces = {path: [node.name + "(" + ast.unparse(node.args) + ")" for node in ast.parse(source[path]).body
@@ -403,6 +413,8 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
     elif saved:
         data["fixtures"] = {"cases": saved["cases"]}
         details["suite_digest"] = saved["digest"]
+        if bound:
+            details["checklist"] = checklist.mark(bound, saved["cases"], saved["digest"])
         if saved.get("revises"):
             details["revises"] = saved["revises"]
     for role, stage in (("tester", "test_plan"), ("reviewer", "test_plan_review")):
@@ -487,6 +499,9 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                     raise ValueError("Independent test design repeated a rejected suite")
                 names = [case.name for case in plan.cases]
                 step.details.update(suite_digest=details["suite_digest"], case_ids=names, rejected_controls=names)
+                if bound:
+                    details["checklist"] = checklist.mark(bound, data["fixtures"]["cases"], details["suite_digest"])
+                    step.details["checklist"] = details["checklist"]
             else:
                 if required:
                     # The host fixtures are not in the model's response and cannot be repaired by
@@ -1726,6 +1741,11 @@ def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, st
                 or result.get("expected") != observation(case["expected"])
                 or (result.get("passed") is not True and status == "passed")):
             raise PermissionError("Missing or mismatched independent fixture result")
+    bound = checklist.load(db, run_id, handoff)
+    if bound:
+        expected = checklist.mark(bound, suite["cases"], suite["digest"])
+        if details.get("checklist") != expected or row["payload"].get("checklist") != expected:
+            raise PermissionError("Execution checklist attestation changed")
     return results
 
 
@@ -1740,6 +1760,9 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
     trace.memory = Memory(db, run_id, "tester", task_id=handoff["task"])
     with trace.step("test_acceptance", task_id=handoff["task"], gate=stage, candidate=candidate,
                     suite_digest=suite["digest"], case_ids=[c["name"] for c in suite["cases"]]) as step:
+        bound = checklist.load(db, run_id, handoff)
+        if bound:
+            step.details["checklist"] = checklist.mark(bound, suite["cases"], suite["digest"])
         results = []
         for raw in suite["cases"]:
             case = AcceptanceCase.model_validate(raw)
