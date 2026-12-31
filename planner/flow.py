@@ -540,10 +540,52 @@ class Planner:
             except (PermissionError, ValueError, KeyError) as error:
                 profile = {"version": 1, "status": "unavailable", "reason": type(error).__name__}
             execution["native_evidence"] = profile
+        # Sealing is an opt-in consequence of the existing role profile.
+        # Do not retrofit any already approved plan.
+        from . import graphify_view
+        qa = policy.resolve(self.db, self.scope, self.job["repository"], agent="tester")
+        qa_profile = qa["grants"].get("qa_test", {}).get("settings") or {}
+        artifact = None
+        if (qa_profile.get("browser") == graphify_view.PROFILE
+                and (not prior["spec"] or "graphify_reader" in prior["spec"].get("execution", {}))):
+            from . import graphify_catalog, graphify_observer
+
+            scheduled = [check for wave in execution["waves"]
+                         for task in wave["handoffs"] for check in task["checks"]]
+            names = [check["test_case"] for check in scheduled]
+            if sorted(names) != sorted(graphify_catalog.STAGED_CHECKS):
+                raise PermissionError("Graphify requires the complete fixed independent check inventory")
+            for check in scheduled:
+                graphify_observer.contract(check)
+            execution["graphify_reader"] = graphify_view.profile_binding(
+                result["source"], self.scope, self.job["repository"], qa)
+            artifact = graphify_view.seal_graphify_metadata(
+                self.scope, self.job, self.id, state["graph"], state["sources"], execution["review_graph"])
+            if artifact is None:
+                raise PermissionError("The scoped graph could not be sealed")
+            execution["graphify_metadata"] = {"version": 1, "digest": policy.digest(artifact)}
+            # Keep dependency topology but not arbitrary extracted relations.
+            graph = execution["review_graph"]
+            graph["edges"] = [list(edge) for edge in sorted({
+                (src, dst, "graphify:dependency" if relation.startswith("graphify:") else relation)
+                for src, dst, relation in graph["edges"]})]
+            # Only closed evidence enters the public plan (not labels or edge text).
+            selected = {node["id"] for node in result["evidence"]}
+            projected = [{"id": node["id"], "source_file": node["file"]}
+                         for node in artifact["nodes"] if node["id"] in selected and "file" in node]
+            if len(projected) != len(selected):
+                raise PermissionError("Graphify task references are outside the sealed source")
+            result["evidence"] = projected
         checksum = policy.digest(result)
-        updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
-            WHERE id=%s AND (spec_hash IS NULL OR spec_hash=%s)""",
-            (Jsonb(result), checksum, self.id, checksum))
+        if artifact is None:
+            updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
+                WHERE id=%s AND (spec_hash IS NULL OR spec_hash=%s)""",
+                (Jsonb(result), checksum, self.id, checksum))
+        else:
+            updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s,graphify_metadata=%s
+                WHERE id=%s AND (spec_hash IS NULL OR
+                    (spec_hash=%s AND graphify_metadata IS NOT DISTINCT FROM %s))""",
+                (Jsonb(result), checksum, Jsonb(artifact), self.id, checksum, Jsonb(artifact)))
         if not updated.rowcount:
             raise ValueError("This revision already has a different spec")
         return {"result": {"spec": result, "hash": checksum}}

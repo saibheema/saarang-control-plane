@@ -24,7 +24,7 @@ class AcceptanceCase(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     check_id: str
     name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
-    driver: Literal["python", "serializer", "download", "reject"]
+    driver: Literal["python", "serializer", "download", "reject", "graphify_http", "graphify_browser"]
     inputs: dict[str, JsonValue]
     expected: JsonValue
     exact: bool = False
@@ -103,6 +103,18 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
     limit = 256000 if with_host_coverage else 128000
     if len(json.dumps(plan.model_dump(), allow_nan=False).encode()) > limit:
         raise ValueError("Acceptance fixtures exceed the size limit")
+    from . import graphify_observer, graphify_view
+    if browser == graphify_view.PROFILE:
+        named = {check["id"]:check for check in handoff["checks"]}
+        if not graphify_view.ASSETS <= set(handoff["read_paths"]):
+            raise PermissionError("Missing approved Graphify assets")
+        for case in plan.cases:
+            graphify_observer.validate(named[case.check_id], case, browser)
+            if not case.defect.strip() or accepts(case, case.wrong_output):
+                raise ValueError("Graphify fixture accepts its negative control")
+        return
+    if any(case.driver.startswith("graphify_") for case in plan.cases):
+        raise PermissionError("Graphify cannot substitute for another acceptance driver")
     test_paths = {c["test_file"] for c in handoff["checks"]}
     for case in plan.cases:
         inputs = case.inputs
@@ -400,6 +412,10 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
                          if isinstance(node, ast.FunctionDef) and not node.name.startswith("_")]
                   for path in handoff["read_paths"] if path.endswith(".py") and path not in test_paths}
     data = {"handoff": handoff, "public_interfaces": interfaces, "browser_profile": browser}
+    if browser == "graphify_metadata":
+        from . import graphify_observer
+        data["fixed_observer_cases"] = [graphify_observer.contract(check) for check in handoff["checks"]]
+
     if browser == "job_export":
         data["planner_stages"] = planner_stages(source)
         data["export_contract"] = export_contract()
@@ -441,6 +457,9 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
                                    "Use the supplied public contract and independent synthetic examples. "
                                    "Do not return an error field, a question or prose."}
             if role == "tester":
+                if browser == "graphify_metadata":
+                    skill += (" Copy each fixed_observer_cases contract exactly. Only the case name, "
+                              "defect and counterexample are authored; never replace the fixed driver.")
                 plan = model.structured(AcceptancePlan, skill + """
 This is test_plan. Return AcceptancePlan data only, never source or an executable script.
 Design independent, executable data fixtures before implementation. Cover every check ID. Use
@@ -1728,6 +1747,17 @@ def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, st
     if not row or not suite:
         raise PermissionError("Missing independent acceptance evidence")
     details = row["details"]
+    graph = any(case["driver"].startswith("graphify_") for case in suite["cases"])
+    if graph:
+        from . import graphify_observer, graphify_startup, startup_evidence
+        sealed = db.execute("SELECT spec,spec_hash,approved_by FROM planner_runs WHERE id=%s",(run_id,)).fetchone()
+        if not sealed["approved_by"] or policy.digest(sealed["spec"]) != sealed["spec_hash"]:
+            raise PermissionError("Graphify evidence lacks its exact approved plan")
+        pin = sealed["spec"]["execution"]["graphify_reader"]
+        if (pin["observer"] != graphify_observer.pin()
+                or not re.fullmatch(r"[0-9a-f]{64}",details.get("staged_snapshot",""))
+                or row["payload"].get("review_inputs_digest") != policy.digest([pin, details["staged_snapshot"]])):
+            raise PermissionError("Changed Graphify observer or snapshot binding")
     results = details.get("results", [])
     digest = policy.digest([step_id, gate, candidate, suite["digest"], results])
     if (details.get("gate") != gate or details.get("candidate") != candidate
@@ -1745,6 +1775,17 @@ def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, st
                 or result.get("expected") != observation(case["expected"])
                 or (result.get("passed") is not True and status == "passed")):
             raise PermissionError("Missing or mismatched independent fixture result")
+        if graph and result["passed"]:
+            check = next(item for item in handoff["checks"] if item["id"] == case["check_id"])
+            design = AcceptanceCase.model_validate(case)
+            graphify_observer.validate(check, design, "graphify_metadata")
+            if (policy.digest(result.get("host_observation")) != policy.digest(design.expected)
+                    or observation(result["host_observation"]) != result["observed"]):
+                raise PermissionError("Missing verified Graphify observation")
+            if design.inputs["scenario"] == "read_only":
+                identity = [run_id, sealed["spec_hash"], handoff["task"], candidate, details["staged_snapshot"],
+                            gate, step_id, case["name"]]
+                startup_evidence.verify(result.get("startup"), graphify_startup.CONTROL, identity)
     bound = checklist.load(db, run_id, handoff)
     if bound:
         expected = checklist.mark(bound, suite["cases"], suite["digest"])
@@ -1760,6 +1801,16 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evid
     suite = acceptance_snapshot(db, run_id, handoff, profile.get("browser"))
     if not suite:
         raise PermissionError("Missing reviewed independent tests")
+    binding = None
+    if profile.get("browser") == "graphify_metadata":
+        from . import graphify_observer, graphify_view
+        row = db.execute("SELECT spec,spec_hash,approved_by FROM planner_runs WHERE id=%s", (run_id,)).fetchone()
+        spec = row["spec"]
+        parent_hash = row["spec_hash"]
+        binding = graphify_view.profile_binding(spec["source"], "repo", spec["request"]["repository"], grants)
+        if (not row["approved_by"] or row["spec_hash"] != policy.digest(spec)
+                or spec["execution"].get("graphify_reader") != binding):
+            raise PermissionError("Graphify observer differs from the approved plan")
     trace = Trace(db, run_id)
     trace.memory = Memory(db, run_id, "tester", task_id=handoff["task"])
     with trace.step("test_acceptance", task_id=handoff["task"], gate=stage, candidate=candidate,
@@ -1767,6 +1818,9 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evid
         bound = checklist.load(db, run_id, handoff)
         if bound:
             step.details["checklist"] = checklist.mark(bound, suite["cases"], suite["digest"])
+        if binding:
+            step.details["staged_snapshot"] = policy.digest(files)
+            step.details["review_inputs_digest"] = policy.digest([binding, step.details["staged_snapshot"]])
         results = []
         for raw in suite["cases"]:
             case = AcceptanceCase.model_validate(raw)
@@ -1774,8 +1828,20 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evid
                       "fixture_digest": policy.digest(raw),
                       "expected": observation(case.expected)}
             try:
-                actual = observe_acceptance(grants, handoff, files, case)
+                if binding:
+                    check = next(check for check in handoff["checks"] if check["id"] == case.check_id)
+                    actual = graphify_observer.observe(grants, handoff, files, check, case, binding)
+                    result["host_observation"] = actual
+                else:
+                    actual = observe_acceptance(grants, handoff, files, case)
                 result.update(observed=observation(actual), passed=accepts(case, actual))
+                if binding and result["passed"] and case.inputs["scenario"] == "read_only":
+                    from . import graphify_startup
+                    identity = [run_id, parent_hash, handoff["task"], candidate, policy.digest(files),
+                                stage, step.step_id, case.name]
+                    startup = graphify_startup.observe(grants, files, spec, identity)
+                    result["startup"] = startup
+                    result["passed"] = startup["observed"] == graphify_startup.CONTROL["expected"]
                 if not result["passed"]:
                     result.update(issue="incorrect_result", difference=difference(case.expected, actual))
             except BrowserFailure as error:
@@ -1803,6 +1869,37 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evid
         return {"suite_digest": suite["digest"], "candidate": candidate, "gate": stage, "step_id": step.step_id,
                 "results_digest": digest, "results": results,
                 "case_ids": step.details["case_ids"], "passed": not failures, "failures": failures}
+
+
+
+def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
+    """Only current, independently observed child results enter assertion processes."""
+    if (stage not in ("developer", "qa") or not tasks or len(tasks) != len(receipts)
+            or len({task["task"] for task in tasks}) != len(tasks)):
+        raise PermissionError("Missing or ambiguous Graphify acceptance receipts")
+    snapshot_digest = policy.digest(snapshot)
+    values = {}
+    for task, receipt in zip(tasks, receipts, strict=True):
+        suite = acceptance_snapshot(db, run_id, task, "graphify_metadata")
+        if (not suite or not isinstance(receipt, dict) or type(receipt.get("step_id")) is not int
+                or receipt.get("passed") is not True or receipt.get("failures") != []
+                or receipt.get("gate") != stage or receipt.get("suite_digest") != suite["digest"]
+                or receipt.get("case_ids") != [item["name"] for item in suite["cases"]]
+                or stage == "qa" and receipt.get("candidate") != snapshot_digest):
+            raise PermissionError("Missing or mismatched Graphify acceptance receipt")
+        step_id, candidate = receipt["step_id"], receipt["candidate"]
+        items = acceptance_evidence(db, run_id, task, suite, candidate, stage, step_id, "passed")
+        event = db.execute("""SELECT details->>'staged_snapshot' AS snapshot FROM planner_steps
+                              WHERE id=%s AND run_id=%s AND task_id=%s""",
+                           (step_id, run_id, task["task"])).fetchone()
+        if (event["snapshot"] != snapshot_digest
+                or receipt.get("results_digest") != policy.digest([step_id, stage, candidate, suite["digest"], items])
+                or policy.digest(items) != policy.digest(receipt.get("results"))):
+            raise PermissionError("Graphify tests require fresh observations for the exact staged snapshot")
+        for item in items:
+            values.setdefault(item["check_id"], []).append(item["host_observation"])
+    return values
+
 
 
 def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets, final, *, evidence_base=None):
@@ -1843,7 +1940,19 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
 
     def regression(state):
         with trace.step("test_wave", candidate=candidate, tasks=tasks, skills=versions) as step:
-            receipt = developer.run_suite(grants, gate, files, {}, test, ("qa_read", "qa_test"))
+            graphify = profile.get("browser") == "graphify_metadata"
+            independent = None
+            options = {}
+            if graphify:
+                independent = [run_acceptance(db, run_id, grants, task, files, candidate, "qa", evidence_base=evidence_base)
+                               for task in handoffs]
+                if not all(item["passed"] for item in independent):
+                    raise ValueError("Independent Graphify browser/HTTP or startup acceptance failed")
+                options["observations"] = graphify_bridge(db, run_id, handoffs, independent, files, "qa")
+                if not any(item.get("startup") for execution in independent for item in execution["results"]):
+                    raise PermissionError("Graphify QA needs the separate startup and protected Store lane")
+            suite_gate = {**gate, "task_checks_only": True} if graphify else gate
+            receipt = developer.run_suite(grants, suite_gate, files, {}, test, ("qa_read", "qa_test"), **options)
             receipt["candidate"] = candidate
             if "browser_replay" in receipt:
                 step.details["browser_replay"] = receipt["browser_replay"]
@@ -1855,8 +1964,9 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                     checks[item["index"]]["id"] for item in receipt["diagnostic"]["failures"]
                     if item.get("index") is not None and item["index"] < len(checks)]
                 raise ValueError("Independent regression or acceptance checks failed")
-            independent = [run_acceptance(db, run_id, grants, task, files, candidate, "qa", evidence_base=evidence_base)
-                           for task in handoffs]
+            if independent is None:
+                independent = [run_acceptance(db, run_id, grants, task, files, candidate, "qa", evidence_base=evidence_base)
+                               for task in handoffs]
             if binding := native_scope(step.details):
                 verdicts = {}
                 for task, item in zip(handoffs, independent, strict=True):
@@ -1896,6 +2006,9 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                                  for node in ast.parse(files[path]).body if isinstance(node, ast.FunctionDef)]
                           for path in {p for task in handoffs for p in task["write_paths"]}
                           if path.endswith(".py") and path not in {c["test_file"] for c in checks}}
+            if profile.get("browser") == "graphify_metadata":
+                interfaces["saarang_observations"] = [
+                    "cases_for(check_id) returns only exact independent Graphify observations for this snapshot."]
             if "browser" in state["receipt"]:
                 interfaces["saarang_browser.py"] = [
                     "Use 'from saarang_browser import downloads' in independent unittest methods. "
@@ -1951,8 +2064,12 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                                                      parsed.model_dump(), "scenario_execution")
                 native_evidence.diagnostic(step.details, "native_design_handoff", resolve_design)
 
+            options = {}
+            if profile.get("browser") == "graphify_metadata":
+                options["observations"] = graphify_bridge(
+                    db, run_id, handoffs, state["receipt"]["independent_acceptance"], files, "qa")
             result = developer.run_suite(grants, suite, files, modules,
-                                         test, ("qa_read", "qa_test"))
+                                         test, ("qa_read", "qa_test"), **options)
             if result["passed"] is not True:
                 step.details["diagnostic"] = result["diagnostic"]
                 step.finish("failed", "independent_scenario_failure")
@@ -1984,7 +2101,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
     if final:
         graph.add_node("design", design)
         graph.add_node("scenarios", scenarios)
-        if profile.get("browser") or set(EXPORT_CASES.values()) & {c["test_case"] for c in checks}:
+        if profile.get("browser") == "job_export" or set(EXPORT_CASES.values()) & {c["test_case"] for c in checks}:
             graph.add_node("browser", browser)
             graph.add_edge("regression", "browser")
             graph.add_edge("browser", "design")

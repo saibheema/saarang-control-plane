@@ -139,6 +139,9 @@ CREATE TABLE IF NOT EXISTS planner_events (
 );
 
 -- A step is visible while running. Its terminal state is written once on exit.
+-- Closed public graph artifact, never a Planner checkpoint or historical backfill.
+ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS graphify_metadata jsonb;
+
 CREATE TABLE IF NOT EXISTS planner_steps (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     run_id text NOT NULL REFERENCES planner_runs(id),
