@@ -21,6 +21,7 @@ from typing import Annotated, Literal, TypedDict
 
 from saarang import project
 
+from . import native_evidence
 from . import developer, images, impact, policy, reviewer, router, spec, tester, tools, versions
 from .memory import Memory
 from .trace import Trace, check_pause
@@ -1421,6 +1422,16 @@ class Build:
         if receipt.get("results_digest") != digest or policy.digest(receipt.get("results")) != policy.digest(results):
             raise PermissionError("Changed independent acceptance receipt")
 
+    def observe_developer(self, db, handoff, base, edits, receipt, record):
+        if not self.spec["execution"].get("native_evidence"):
+            return
+        def resolve():
+            binding = native_evidence.scope(db, self.run_id, base, {**base, **edits}, self.quality["tester"])
+            suite = tester.acceptance_snapshot(db, self.run_id, handoff, self.browser_profile)
+            return native_evidence.acceptance(db, "developer", binding, handoff, suite,
+                                              receipt["candidate"], receipt["step_id"], "passed", "developer")
+        native_evidence.diagnostic(record, "native_developer_handoff", resolve)
+
     def check_browser_receipt(self, db, handoff, files, edits, receipt):
         if self.browser_profile != "job_export":
             return
@@ -1471,6 +1482,7 @@ class Build:
                 raise PermissionError("Invalid checkpoint review")
             if "review" in receipt:
                 self.verify_review_impact(db, handoff, files, edits, receipt["review"])
+            self.observe_developer(db, handoff, files, edits, receipt["independent_acceptance"], step.details)
             step.details.update(candidate=receipt["candidate"], reviewed="review" in receipt)
             return {"edits": edits, "receipt": receipt}
 
@@ -1665,7 +1677,7 @@ class Build:
                                 "diagnostic": {"source_only_checks": missing, "candidate": receipt["candidate"]}}}
                     self.check(db)
                     independent = tester.run_acceptance(db, self.run_id, self.quality["tester"], handoff,
-                                                        {**files, **state["edits"]}, receipt["candidate"], "developer")
+                                                        {**files, **state["edits"]}, receipt["candidate"], "developer", evidence_base=files)
                     if not independent["passed"]:
                         with trace.step("method_feedback", task_id=task, attempt_number=state["attempt"],
                                         acceptance_step=independent["step_id"]) as step:
@@ -1676,6 +1688,7 @@ class Build:
                                 "acceptance:" + item["check_id"] for item in independent["failures"]}))
                         return {"retry": True, "previous": resume_acceptance(trace, handoff, state["attempt"], suite)}
                     self.check_independent_receipt(db, handoff, receipt["candidate"], independent, "developer")
+                    self.observe_developer(db, handoff, files, state["edits"], independent, receipt)
                     receipt["independent_acceptance"] = independent
                     result = {"edits": state["edits"], "receipt": {**state["receipt"], **receipt}, "retry": False}
                     self.checkpoint(db, handoff, source, result)
@@ -1828,10 +1841,18 @@ class Build:
             files = {**state["files"], **state["edits"]}
             impact_regression = self.run_impact_regression(files)
             receipt = tester.verify(self.db, self.run_id, self.quality["tester"], *self.instructions["tester"],
-                                    handoffs, files, units, self.metrics, number == len(self.waves))
+                                    handoffs, files, units, self.metrics, number == len(self.waves),
+                                    evidence_base=getattr(self, "base", None))
             if receipt["passed"] is not True:
                 raise ValueError("Combined wave blocked. Inspect the tester trace.")
             receipt["impact_regression"] = impact_regression
+            if self.spec["execution"].get("native_evidence"):
+                binding = native_evidence.diagnostic(step.details, "native_impact", lambda:
+                    native_evidence.scope(self.db, self.run_id, self.base, files, self.quality["tester"]))
+                if binding:
+                    native_evidence.stamp(step, "impact", binding, impact_regression)
+                    receipt["native_impact_step"] = step.step_id
+
             receipts = [*state["receipts"], receipt]
             step.details.update(checks=receipt["checks"], candidate=policy.digest(files),
                                 receipts_digest=policy.digest(receipts), impact_regression={
@@ -1882,6 +1903,9 @@ class Build:
                  "baseline_contracts": impact.contract_probes(self.spec, self.base, grants, profile,
                                                               review_snapshot=files),
                  "candidate_contracts": impact.contract_probes(self.spec, self.base, grants, profile, candidate=files)}
+        if self.spec["execution"].get("native_evidence"):
+            native_evidence.diagnostic(proof, "native_baseline_handoff", lambda:
+                                       native_evidence.regression_inventory(self.base, files, checks))
         if checks:
             # Use the original test bodies, not candidate-authored substitutes.
             regression = developer.run_suite(
@@ -1948,6 +1972,21 @@ class Build:
                     not isinstance(browser["downloads"], list) or len(browser["downloads"]) != 3):
                 raise PermissionError("Missing or mismatched browser evidence")
 
+    def observe_saved_wave(self, number, files, receipt):
+        binding = native_evidence.scope(self.db, self.run_id, self.base, files, self.quality["tester"])
+        native_evidence.aggregate(self.db, "impact", binding, receipt["native_impact_step"],
+                                  receipt["impact_regression"], "wave_qa")
+        tasks = [task for wave in self.waves[:number] for task in wave["handoffs"]]
+        for task, executed in zip(tasks, receipt["independent_acceptance"], strict=True):
+            suite = tester.acceptance_snapshot(self.db, self.run_id, task, self.browser_profile)
+            native_evidence.acceptance(self.db, "wave_qa", binding, task, suite, receipt["candidate"],
+                                       executed["step_id"], "passed", "wave_qa")
+        if number == len(self.waves):
+            step_id, output = receipt["native_scenario"]
+            native_evidence.aggregate(self.db, "scenario_execution", binding, step_id,
+                                      [receipt["scenario_digest"], receipt["independent_cases"], output],
+                                      "scenario_execution")
+
     def run(self, *, reuse=None, repair=False):
         if not self.db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
                                (self.run_id,)).fetchone()["locked"]:
@@ -1984,6 +2023,11 @@ class Build:
                 self.verify_tasks(number, files, row["edits"], row["receipts"][:-1])
                 files.update(row["edits"])
                 self.verify_wave(number, files, row["receipts"][-1])
+                if self.spec["execution"].get("native_evidence"):
+                    saved_qa = row["receipts"][-1]
+                    native_evidence.diagnostic(step.details.setdefault("native_reload", {}), str(number),
+                                               lambda: self.observe_saved_wave(number, files, saved_qa))
+
                 if not self.db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND step='integrate'
                         AND status='passed' AND details->>'wave'=%s AND details->>'receipts_digest'=%s""",
                         (self.run_id, str(number), policy.digest(row["receipts"]))).fetchone():

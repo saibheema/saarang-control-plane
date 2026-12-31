@@ -827,3 +827,26 @@ It does not register, select or execute a runtime, override a failed test, or
 authorize release. Hosts still need an independently verified launcher to
 authenticate the supplied executable manifests and run the existing gates.
 There is no migration or backfill for older plans and receipts.
+
+### Native evidence shadow contract
+
+New plans record a v1 manifest derived from the approved Developer and Tester
+profiles, scheduled paths, named cases, and task dependencies. Configuration
+is not runtime evidence: dispatch leaves runtime results untested. Reopening a
+previously sealed plan does not retrofit this contract.
+
+The native workflow stamps a scope, runtime and payload digest when the host
+actually produces evidence. Developer, wave QA, impact, final scenario design
+and execution, and saved-wave reload use the same resolver. It reads the
+original sealed trace event under its producing role and runs the existing
+fixture validators before projecting a result. Aggregate scenario and impact
+receipts cannot count as checklist child attestations. Scope includes the
+exact baseline, patch, integrated snapshot, approved plan and runtime.
+
+An independently reviewed runtime successor is checked only through the
+scoped recovery prerequisite. A receipt for the original runtime cannot be
+used as proof that the amended runtime executed it. The resolver does not
+launch a runtime, enable a new test driver, or change any approval, release,
+retry or security gate. Unsupported or missing shadow proof is reported
+separately from the existing workflow's result. There is no schema migration,
+historical backfill, global switch, or product-specific continuation code.

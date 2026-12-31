@@ -589,8 +589,8 @@ class DeveloperIntegration(WorkflowFixture):
         self.approve(checksum)
         actual = tester.run_acceptance
 
-        def omit_result(*args):
-            receipt = actual(*args)
+        def omit_result(*args, **kwargs):
+            receipt = actual(*args, **kwargs)
             receipt["results"] = []
             return receipt
 
