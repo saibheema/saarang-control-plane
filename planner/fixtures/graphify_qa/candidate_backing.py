@@ -36,7 +36,7 @@ class SyntheticBacking:
 
     def snapshot(self, *_):
         revision = 2 if (self.scenario in ("requested_revision", "intake_change", "reader_failure") or
-                         (self.scenario == "stale_revision" and self.pending.is_set())) else 1
+                         (self.scenario in ("stale_revision", "spatial_stale") and self.pending.is_set())) else 1
         jobs = [
             {"id": job, "task": f"Synthetic Graphify Job {job}", "ticket": f"story:fixture-{job}",
              "revision": rev, "story": True, "executor": "repository", "repository": REPO,
@@ -45,7 +45,7 @@ class SyntheticBacking:
             for job, rev in ((41, revision), (77, 1))
         ]
         runs = {41: NEXT if revision == 2 else RUN, 77: OTHER}
-        if self.scenario == "stale_run" and self.pending.is_set():
+        if self.scenario in ("stale_run","spatial_stale_run") and self.pending.is_set():
             runs[41] = NEW_RUN
         timeline = {job["id"]: [{"run_id": runs[job["id"]], "request_id": job["ticket"], "scope": SCOPE,
               "stage": "context", "agent": "planner", "attempt": 1, "revision": job["revision"],
@@ -68,7 +68,7 @@ class SyntheticBacking:
             self.selections.add((job_id, revision, run_id))
             # Only the second old-run read switches the snapshot. The first
             # graph must have been available for inspection before the race.
-            if self.scenario == "stale_run" and self.reads == 2 and (job_id, revision, run_id) == (41, 1, RUN):
+            if self.scenario in ("stale_run", "spatial_stale", "spatial_stale_run") and self.reads == 2 and (job_id, revision, run_id) == (41, 1, RUN):
                 self.pending.set()
         if self.scenario in ("stale_job", "stale_revision") and (job_id, revision) == (41, 1):
             self.pending.set()

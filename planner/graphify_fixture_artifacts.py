@@ -25,16 +25,22 @@ MISMATCH = {
 
 def fixture_record(scenario, job_id, revision, run):
     """Build private synthetic inputs in the trusted host only."""
-    if scenario == "missing_preserves_session":
+    if scenario in ("missing_preserves_session", "spatial_unavailable"):
         return None
     nodes = [dict(item) for item in BASE_NODES]
     edges = [{"source": "alpha", "target": "beta", "relation": "calls", "confidence": "EXTRACTED"}]
     expected_run = corpus.NEXT if job_id == 41 and revision == 2 else corpus.OTHER if job_id == 77 else corpus.RUN
-    if scenario == "stale_run" and (job_id, revision, run) == (41, 1, corpus.NEW_RUN):
+    if scenario in ("stale_run","spatial_stale_run") and (job_id, revision, run) == (41, 1, corpus.NEW_RUN):
         expected_run = corpus.NEW_RUN
     if expected_run != corpus.RUN:
         nodes = [{"id": "other-job" if job_id == 77 else "new-run" if expected_run == corpus.NEW_RUN else "new-revision", "source_file": "app.py"}]
         edges = []
+    if scenario.startswith("spatial_") and expected_run == corpus.RUN:
+        nodes.extend({"id": name, "source_file": "app.py"} for name in ("gamma", "delta", "epsilon"))
+        edges.extend({"source": left, "target": right, "relation": "calls", "confidence": "EXTRACTED"}
+                     for left,right in (("beta","gamma"),("gamma","delta"),("alpha","epsilon")))
+    if scenario == "spatial_empty":
+        nodes, edges = [], []
     if scenario == "missing_field":
         nodes[0].pop("source_location", None)
     if scenario == "unverifiable_reference" and expected_run == corpus.RUN:
@@ -118,6 +124,6 @@ def projection(scenario, selection, declarations):
 
 def projections(scenario):
     declarations = synthetic_source()
-    selections = ((41, 1, corpus.RUN), (41, 1, corpus.NEW_RUN)) if scenario == "stale_run" else SELECTIONS
+    selections = ((41, 1, corpus.RUN), (41, 1, corpus.NEW_RUN)) if scenario in ("stale_run","spatial_stale_run") else SELECTIONS
     return {"/".join(map(str, selection)): projection(scenario, selection, declarations)
             for selection in selections}

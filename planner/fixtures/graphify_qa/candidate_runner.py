@@ -217,6 +217,23 @@ class RefreshProjections(dict):
         return {"availability": "available", "nodes": [{"id": node, "file": "app.py"}], "edges": []}
 
 
+class SpatialRefreshProjections(dict):
+    def __init__(self, projections):
+        self.key = f"41/1/{KNOWN['run']}"
+        super().__init__({self.key: projections[self.key]})
+        self.responses = iter((projections[self.key], *(
+            {"availability": "available", "nodes": [{"id": item, "file": "app.py"}], "edges": []}
+            for item in ("older-refresh", "current-refresh"))))
+
+    def get(self, key, default=None):
+        if key != self.key:
+            raise ValueError("Wrong spatial refresh identity")
+        try:
+            return next(self.responses)
+        except StopIteration as exc:
+            raise ValueError("Extra spatial refresh read") from exc
+
+
 def requested_revision_control(child_source, current_projection):
     """Hold the approved artifact fixed and vary only the requested revision."""
     if not current_projection or current_projection.get("availability") != "available":
@@ -263,16 +280,21 @@ def requested_revision_control(child_source, current_projection):
 def run(case, projections, *, check_session, current_revision_projection=None):
     child_source = Path("candidate_server.py").read_text()
     refresh = case["scenario"] == "same_identity_refresh"
-    browser_source = Path("refresh-browser.cjs" if refresh else "candidate_browser.cjs").read_text()
+    spatial = case["scenario"].startswith("spatial_")
+    module = "spatial-browser.cjs" if spatial else "refresh-browser.cjs" if refresh else "candidate_browser.cjs"
+    browser_source = Path(module).read_text()
     if refresh:
         projections = RefreshProjections()
+    browser_projections = projections
+    if case["scenario"] == "spatial_same_refresh":
+        projections = SpatialRefreshProjections(projections)
     with serve(case["scenario"], child_source, projections) as server:
         if case["mode"] == "http":
             observed = http(case["scenario"], server, check_session=check_session)
         elif case["mode"] == "browser":
             result = subprocess.run(["node", "-e", browser_source], capture_output=True, text=True,
                                     input=json.dumps({"port": server.port, "scenario": case["scenario"],
-                                                      "token": server.token}), timeout=22)
+                                                      "token": server.token, "projections": browser_projections if spatial else {}}), timeout=38 if spatial else 22)
             if result.returncode:
                 raise RuntimeError("Candidate browser checks failed to run")
             observed = json.loads(result.stdout)
@@ -305,14 +327,16 @@ def finalize(case, observed, backing):
         observed["reads"] = backing.reads
     elif case["scenario"] == "stale_job":
         expected.add((77, 1, "b"*64))
-    elif case["scenario"] == "stale_revision":
+    elif case["scenario"] in ("stale_revision", "spatial_stale"):
         expected.add((41, 2, "d"*64))
-    elif case["scenario"] == "stale_run":
+    elif case["scenario"] in ("stale_run", "spatial_stale_run"):
         expected.add((41, 1, NEW_RUN))
     observed["backing_matches"] = (backing.selections == expected and
                                    (case["scenario"] != "stale_run" or backing.reads == 3))
     if case["scenario"] == "same_identity_refresh":
         observed["backing_matches"] = observed["backing_matches"] and backing.reads == 2
+    if case["scenario"] == "spatial_same_refresh":
+        observed["backing_matches"] = observed["backing_matches"] and backing.reads == 3
     # Forbidden file/network/process actions stop the child rather than
     # asking candidate code to certify its own I/O counters.
     observed["forbidden_io"] = 0

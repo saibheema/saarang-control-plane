@@ -1877,8 +1877,12 @@ def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
     if (stage not in ("developer", "qa") or not tasks or len(tasks) != len(receipts)
             or len({task["task"] for task in tasks}) != len(tasks)):
         raise PermissionError("Missing or ambiguous Graphify acceptance receipts")
+    from .graphify_observer import assertion_aliases
+
     snapshot_digest = policy.digest(snapshot)
-    values = {}
+    aliases = assertion_aliases()
+    checks, assertions = {}, {}
+    check_owners, assertion_owners = {}, {}
     for task, receipt in zip(tasks, receipts, strict=True):
         suite = acceptance_snapshot(db, run_id, task, "graphify_metadata")
         if (not suite or not isinstance(receipt, dict) or type(receipt.get("step_id")) is not int
@@ -1896,9 +1900,18 @@ def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
                 or receipt.get("results_digest") != policy.digest([step_id, stage, candidate, suite["digest"], items])
                 or policy.digest(items) != policy.digest(receipt.get("results"))):
             raise PermissionError("Graphify tests require fresh observations for the exact staged snapshot")
+        named = {check["id"]: check["test_case"] for check in task["checks"]}
         for item in items:
-            values.setdefault(item["check_id"], []).append(item["host_observation"])
-    return values
+            check_id = item["check_id"]
+            name = named[check_id]
+            owner = (task["task"], check_id)
+            alias = aliases[name]
+            if (check_owners.setdefault(check_id, owner) != owner
+                    or assertion_owners.setdefault(alias, owner) != owner):
+                raise PermissionError("Ambiguous Graphify observation within its identity namespace")
+            checks.setdefault(check_id, []).append(item["host_observation"])
+            assertions.setdefault(alias, []).append(item["host_observation"])
+    return {"version": 1, "checks": checks, "assertions": assertions}
 
 
 
@@ -2008,7 +2021,9 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                           if path.endswith(".py") and path not in {c["test_file"] for c in checks}}
             if profile.get("browser") == "graphify_metadata":
                 interfaces["saarang_observations"] = [
-                    "cases_for(check_id) returns only exact independent Graphify observations for this snapshot."]
+                    "Use cases_for(check_id) for the current plan's assigned check ID. "
+                    "Use assertions_for(alias) only for a fixed retained assertion alias. "
+                    "Both return only verified observations for this snapshot."]
             if "browser" in state["receipt"]:
                 interfaces["saarang_browser.py"] = [
                     "Use 'from saarang_browser import downloads' in independent unittest methods. "

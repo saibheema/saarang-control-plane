@@ -437,6 +437,138 @@ function graphRun(job) {
     event.job === job.id && event.revision === job.revision)?.run_id;
 }
 
+function spatialGraph(nodes, edges, selectNode) {
+  function svgElement(tag, attributes) {
+    const shape = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attributes)) shape.setAttribute(name, value);
+    return shape;
+  }
+
+  const svg = svgElement("svg", {"data-graph-3d": "", viewBox: "0 0 640 480",
+    role: "group", "aria-label": "3D dependency graph"});
+  if (typeof svg.createSVGPoint !== "function" || typeof svg.setPointerCapture !== "function") {
+    throw new Error("Graph unavailable");
+  }
+  // Keep the edge endpoints at the node centers and offset the arrowhead to the rim.
+  const radius = 38;
+  const marker = svgElement("marker", {id: "graph-arrow", refX: radius + 14, refY: 7,
+    markerWidth: radius + 14, markerHeight: 14, markerUnits: "userSpaceOnUse", orient: "auto"});
+  marker.append(svgElement("path", {d: "M0 0 L12 7 L0 14 Z", fill: "context-stroke"}));
+  const defs = svgElement("defs", {});
+  defs.append(marker);
+  svg.append(defs);
+
+  const points = new Map();
+  for (const id of nodes.keys()) {
+    const angle = 2 * Math.PI * points.size / nodes.size - Math.PI / 2;
+    const shape = svgElement("g", {"data-graph-node": id, role: "button", tabindex: 0,
+      "aria-pressed": "false"});
+    const circle = svgElement("circle", {r: radius});
+    const label = svgElement("text", {"text-anchor": "middle", "dominant-baseline": "central"});
+    label.textContent = id;
+    shape.append(circle, label);
+    shape.onclick = event => { if (!dragged || event.detail === 0) selectNode(id); };
+    shape.onkeydown = event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectNode(id);
+      }
+    };
+    points.set(id, {shape, circle, label, x: 212 * Math.cos(angle), y: 150 * Math.sin(angle),
+      z: 90 * Math.sin(2 * angle + 0.25)});
+  }
+  const arrows = [];
+  for (const {source, target} of edges) {
+    if (!points.has(source) || !points.has(target)) continue;
+    const shape = svgElement(source === target ? "path" : "line", {
+      "data-graph-source": source, "data-graph-target": target, "marker-end": "url(#graph-arrow)"
+    });
+    arrows.push({source, target, shape});
+    svg.append(shape);
+  }
+  for (const {shape} of points.values()) svg.append(shape);
+
+  let yaw = 0, pitch = 0, zoom = 1;
+  let drag = null, dragged = false;
+  function project() {
+    const cosYaw = Math.cos(yaw), sinYaw = Math.sin(yaw);
+    const cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch);
+    let fit = 1;
+    for (const point of points.values()) {
+      const side = point.x * cosYaw + point.z * sinYaw;
+      const back = point.z * cosYaw - point.x * sinYaw;
+      const depth = point.y * sinPitch + back * cosPitch;
+      const perspective = 1000 / (1000 - depth);
+      point.u = side * perspective;
+      point.v = (point.y * cosPitch - back * sinPitch) * perspective;
+      point.shape.dataset.graphDepth = depth;
+      fit = Math.min(fit, 230 / Math.abs(point.u), 165 / Math.abs(point.v));
+    }
+    for (const point of points.values()) {
+      point.screenX = 320 + point.u * fit * zoom;
+      point.screenY = 240 + point.v * fit * zoom;
+      point.circle.setAttribute("cx", point.screenX);
+      point.circle.setAttribute("cy", point.screenY);
+      point.label.setAttribute("x", point.screenX);
+      point.label.setAttribute("y", point.screenY);
+    }
+    for (const {source, target, shape} of arrows) {
+      const start = points.get(source), end = points.get(target);
+      const x = start.screenX, y = start.screenY;
+      if (source === target) {
+        shape.setAttribute("d", `M${x} ${y} C${x - 90} ${y - 90} ${x + 90} ${y - 90} ${x} ${y}`);
+        continue;
+      }
+      shape.setAttribute("x1", x);
+      shape.setAttribute("y1", y);
+      shape.setAttribute("x2", end.screenX);
+      shape.setAttribute("y2", end.screenY);
+    }
+  }
+
+  svg.onpointerdown = event => {
+    if (event.button !== 0 || drag) return;
+    dragged = false;
+    drag = {id: event.pointerId, x: event.clientX, y: event.clientY, yaw, pitch};
+    const node = event.target.closest("[data-graph-node]");
+    (node || svg).setPointerCapture(event.pointerId);
+  };
+  svg.onpointermove = event => {
+    if (drag?.id !== event.pointerId) return;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (!dragged && Math.hypot(dx, dy) < 4) return;
+    dragged = true;
+    yaw = drag.yaw + dx * 0.012;
+    pitch = drag.pitch + dy * 0.009;
+    project();
+  };
+  svg.onlostpointercapture = event => {
+    if (drag?.id === event.pointerId) drag = null;
+  };
+  const controls = group("row",
+    button("Zoom in", () => { zoom = Math.min(1.18, zoom * 1.18); project(); }),
+    button("Zoom out", () => { zoom = Math.max(0.5, zoom / 1.18); project(); }),
+    button("Reset view", () => {
+      drag = null;
+      dragged = false;
+      yaw = pitch = 0;
+      zoom = 1;
+      project();
+    }));
+  project();
+  return {
+    panel: group("space", controls, svg),
+    highlight(id) {
+      for (const [key, {shape}] of points) shape.setAttribute("aria-pressed", key === id);
+      for (const {source, target, shape} of arrows) {
+        if (source === id) shape.dataset.graphHighlight = "outgoing";
+        else if (target === id) shape.dataset.graphHighlight = "incoming";
+        else shape.removeAttribute("data-graph-highlight");
+      }
+    }
+  };
+}
+
 function dependencyGraph(job, refresh = false) {
   const run = graphRun(job);
   const identity = JSON.stringify([job.id, job.revision, run]);
@@ -448,35 +580,61 @@ function dependencyGraph(job, refresh = false) {
   const inspector = graph?.inspector ?? group("space");
   inspector.dataset.graphInspector = "";
   inspector.replaceChildren();
-  const current = graph = {identity, panel, inspector};
-  const unavailable = () => panel.replaceChildren(element("p", "Graph unavailable"));
+  const spatial = graph?.spatial ?? false;
+  const current = graph = {identity, panel, inspector, spatial};
+  const choices = group("row");
+  const scene = group("space");
+  const links = group("row");
+  const status = element("p", "Loading graph…", "muted");
+  const listView = button("List view", () => switchView(false));
+  const spatialView = button("3D view", () => switchView(true));
+  function switchView(showSpatial) {
+    if (current !== graph) return;
+    current.spatial = showSpatial;
+    listView.setAttribute("aria-pressed", !showSpatial);
+    spatialView.setAttribute("aria-pressed", showSpatial);
+    choices.hidden = showSpatial;
+    scene.hidden = !showSpatial;
+  }
+  switchView(spatial);
+  panel.replaceChildren(group("row", listView, spatialView,
+    button("Refresh graph", () => {
+      if (current === graph) dependencyGraph(job, true);
+    })), status, choices, scene, inspector, links);
+  const unavailable = () => { status.textContent = "Graph unavailable"; };
   if (!Number.isSafeInteger(job.id) || job.id < 1 || !Number.isSafeInteger(job.revision) ||
       job.revision < 1 || typeof run !== "string" || !/^[0-9a-f]{64}$/.test(run)) {
     unavailable();
     return panel;
   }
-  panel.replaceChildren(element("p", "Loading graph…", "muted"), inspector);
   const query = new URLSearchParams({job: job.id, revision: job.revision, run});
   fetch("/planner/graph?" + query, {
     headers: {Authorization: "Bearer " + secret},
     redirect: "error",
     signal: AbortSignal.timeout(15000)
   }).then(response => {
+    // Finish reading successful responses before checking which request owns the view.
     if (response.ok) return response.json();
-    if (current === graph && !authRejected(response)) throw new Error();
+    if (current !== graph || authRejected(response)) return;
+    throw new Error();
   }).then(result => {
     if (current !== graph) return;
     if (result?.availability !== "available" || !Array.isArray(result.nodes) ||
-        !Array.isArray(result.edges) || !result.nodes.length) return unavailable();
+        !Array.isArray(result.edges)) return unavailable();
+    if (!result.nodes.length) {
+      status.textContent = "No dependencies";
+      return;
+    }
     const nodes = new Map();
     for (const node of result.nodes) {
       if (typeof node?.id !== "string" || !node.id || nodes.has(node.id)) return unavailable();
       nodes.set(node.id, node);
     }
-    const choices = group("row");
-    const links = group("row");
+    let renderer;
     function selectNode(id) {
+      if (current !== graph) return;
       const node = nodes.get(id);
+      renderer?.highlight(id);
       for (const choice of choices.children) {
         choice.setAttribute("aria-pressed", choice.textContent === id);
       }
@@ -504,7 +662,13 @@ function dependencyGraph(job, refresh = false) {
       choice.setAttribute("aria-pressed", "false");
       choices.append(choice);
     }
-    panel.replaceChildren(choices, inspector, links);
+    status.hidden = true;
+    try {
+      renderer = spatialGraph(nodes, result.edges, selectNode);
+      scene.append(renderer.panel);
+    } catch (_) {
+      scene.append(element("p", "Graph unavailable"));
+    }
   }).catch(() => {
     if (current === graph) unavailable();
   });

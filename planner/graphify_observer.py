@@ -11,8 +11,9 @@ from . import developer, graphify_catalog as catalog, graphify_fixture_artifacts
 
 ROOT = Path(__file__).with_name("fixtures") / "graphify_qa"
 RUNNERS = ("candidate_runner.py", "candidate_server.py", "candidate_backing.py",
-           "candidate_browser.cjs", "refresh-browser.cjs")
+           "candidate_browser.cjs", "refresh-browser.cjs", "spatial-browser.cjs")
 TASK_TEST = "tests/test_graphify.py"
+ASSERTIONS = ROOT / "assertion_cases.json"
 
 SESSION_SCENARIOS = {"unauthorized_metadata", "run_mismatch", "revision_mismatch", "story_mismatch",
                      "scope_mismatch", "repository_mismatch", "commit_mismatch", "digest_mismatch", "unsafe_metadata"}
@@ -27,9 +28,18 @@ def pin():
     for path in (Path(__file__), Path(catalog.__file__), Path(graphify_fixture_artifacts.__file__),
                  graphify_fixture_artifacts.DECLARATIONS, Path(graphify_view.__file__), Path(__file__).with_name("graphify_startup.py"),
                  Path(__file__).with_name("startup_evidence.py"), Path(__file__).with_name("timeline.py"),
-                 Path(__file__).with_name("trace.py"), ROOT/"startup.py", ROOT/"combined-browser.cjs"):
+                 Path(__file__).with_name("trace.py"), ROOT/"startup.py", ROOT/"combined-browser.cjs", ASSERTIONS):
         files[path.name] = path.read_text(encoding="utf-8")
     return policy.digest(files)
+
+
+def assertion_aliases():
+    """The retained test bodies name fixed observers, not new plan labels."""
+    by_id = json.loads(ASSERTIONS.read_text(encoding="utf-8"))
+    if len(by_id) != len(catalog.STAGED_CHECKS) or set(by_id.values()) != set(catalog.STAGED_CHECKS):
+        raise PermissionError("Invalid scoped Graphify assertion inventory")
+    return {name: alias for alias, name in by_id.items()}
+
 
 
 def expected(case):
