@@ -390,9 +390,10 @@ class Runner:
         data["planner_scope"] = scope
         if scope and any(job["executor"] == "repository" for job in data["jobs"]):
             try:
-                from planner.trace import for_jobs
+                from planner import timeline
 
-                data["planner_timelines"], data["planner_metrics"] = for_jobs(scope, data["jobs"])
+                data["planner_timelines"], data["planner_metrics"], data["planner_current_runs"] = (
+                    timeline.snapshot(scope, data["jobs"]))
             except Exception:
                 # Keep the local queue usable without exposing database connection details.
                 data["planner_error"] = "Planner history unavailable. Check the local database and scope."

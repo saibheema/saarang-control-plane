@@ -54,7 +54,13 @@ def manifest(execution, paths, developer, tester):
                              "producer": "developer", "earliest": "developer",
                              "runtime_status": "not_tested"})
         precedents.update(item["task"] for item in wave["handoffs"])
-    return {"version": 1, "image": image, "profiles": {"developer": dev, "tester": qa}, "checks": rows}
+    observers = []
+    if qa.get("browser") == "job_export":
+        observers.append({"profile": "job_export", "required_checks": sorted(EXPORT_CASES),
+                          "evidence": ["authenticated_download", "scoped_document", "rejection"],
+                          "status": "not_tested"})
+    return {"version": 1, "image": image, "profiles": {"developer": dev, "tester": qa},
+            "checks": rows, "observers": observers}
 
 
 @dataclass(frozen=True)
