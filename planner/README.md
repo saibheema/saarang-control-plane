@@ -804,3 +804,26 @@ For a separate local integration check, install the dependencies in the personal
 ### Synthetic comparison
 
 Run `python -m planner.benchmark` with `SAARANG_PLANNER_DB` pointing to a disposable local PostgreSQL database. It creates a temporary schema, replays deterministic Codex CLI responses for both arms and runs the identical independent acceptance suite in fresh directories. It reports measured local execution time, synthetic token counts and unknown cost. This is a harness check, with no live model quality or price measurement.
+
+### Sealed checklist and runtime evidence
+
+New plans seal one product-independent checklist before calculating the plan
+hash. The checklist binds each acceptance ID to its scheduled task and exact
+handoff. Its ID derives from the run and revision; child IDs derive from the
+parent ID and fixture name. Fixture bytes and the reviewed suite have separate
+digests, so retaining a child ID does not carry forward a pass.
+
+TDD authoring, independent fixture review and acceptance execution record the
+same bounded checklist reference in their existing role-attributed trace
+events. Reload checks the reference after the existing fixture, candidate,
+scope and reviewed-evidence checks. There is no model-supplied verdict or new
+execution permission in the checklist.
+
+The recovery prerequisite is read-only. A new task checkpoint identifies its
+original host runtime. A scoped review proof binds the exact run, plan, task,
+handoff, checkpoint, candidate, and both executable manifest digests, and
+requires original Developer acceptance and the separate reviewer event.
+It does not register, select or execute a runtime, override a failed test, or
+authorize release. Hosts still need an independently verified launcher to
+authenticate the supplied executable manifests and run the existing gates.
+There is no migration or backfill for older plans and receipts.
