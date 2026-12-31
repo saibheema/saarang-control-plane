@@ -273,3 +273,16 @@ CREATE TABLE IF NOT EXISTS delivery_followups (
     PRIMARY KEY (run_id,event_key),
     FOREIGN KEY (run_id,event_key) REFERENCES delivery_feedback(run_id,event_key)
 );
+
+-- Opt-in local operator events. No run is enrolled by the schema installation.
+CREATE TABLE IF NOT EXISTS local_operator_events (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    run_id text NOT NULL REFERENCES planner_runs(id),
+    mode text NOT NULL CHECK (mode IN ('plan','build')),
+    binding text NOT NULL,
+    episode bigint NOT NULL CHECK (episode >= 0),
+    phase text NOT NULL CHECK (phase IN ('running','requested','paused','resume_requested','finished','unavailable')),
+    checkpoint text,
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE(run_id,mode,episode,phase)
+);

@@ -31,12 +31,15 @@ def main():
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--open-browser", action="store_true", help="Open the loopback UI in your default browser")
     parser.add_argument("--cloud", action="store_true")
+    parser.add_argument("--planner-operator", type=Path, help="Host-owned native operator binding (local desktop only)")
     parser.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
     args = parser.parse_args()
     try:
         providers.coding_provider()
     except ValueError as error:
         parser.error(str(error))
+    if args.planner_operator and (args.command != "serve" or not args.desktop or args.cloud):
+        parser.error("--planner-operator requires local desktop serve")
     if args.command == "demo":
         demo()
     elif args.command in recovery:
@@ -108,7 +111,7 @@ def main():
             store.acknowledge_missing(args.request, candidate)
     else:
         from .server import serve
-        serve(args.db, args.desktop, args.cloud, args.open_browser)
+        serve(args.db, args.desktop, args.cloud, args.open_browser, planner_operator=args.planner_operator)
 
 
 if __name__ == "__main__":
