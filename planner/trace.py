@@ -218,11 +218,11 @@ class Trace:
 def runtime_pin(spec):
     """Identify the approved execution scope and installed host implementation."""
     from pathlib import Path
-    from . import checklist, fixture_continuation, policy
+    from . import checklist, evidence, fixture_continuation, native_evidence, policy
 
     return policy.digest(["runtime-v1", spec["execution"], policy.scripts(),
                           *[policy.digest(Path(module.__file__).read_text(encoding="utf-8"))
-                            for module in (checklist, fixture_continuation)]])
+                            for module in (checklist, fixture_continuation, evidence, native_evidence)]])
 
 
 def finished_evidence(db, run_id, step_id, name, task, role):

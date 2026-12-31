@@ -13,7 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from saarang import audit, project
 
-from . import checklist
+from . import checklist, evidence, native_evidence
 from . import developer, policy, tools, versions
 from .assertions import has_assertion
 from .memory import Memory, model_reply
@@ -494,6 +494,9 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                 except ValueError as error:
                     raise InvalidFixture(str(error)) from error
                 data["fixtures"] = plan.model_dump()
+                native_evidence.diagnostic(step.details, "native_fixture_handoff", lambda:
+                    validate_acceptance(evidence.consumer_round_trip(data["fixtures"], AcceptancePlan.model_validate),
+                                        handoff, browser, with_host_coverage=bool(required)))
                 details["suite_digest"] = acceptance_digest(run_id, spec_hash, handoff, data["fixtures"], ordered=ordered)
                 if saved and saved["digest"] == details["suite_digest"]:
                     raise ValueError("Independent test design repeated a rejected suite")
@@ -575,6 +578,7 @@ class Scenarios(BaseModel):
 class State(TypedDict, total=False):
     receipt: dict
     scenarios: dict
+    design_step: int
     retry: bool
     issue: str
 
@@ -1749,7 +1753,7 @@ def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, st
     return results
 
 
-def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
+def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evidence_base=None):
     """Replay the same independently reviewed fixtures at the task and integrated QA gates."""
     policy.require(grants, "qa_read", "tool")
     profile = policy.require(grants, "qa_test", "tool")
@@ -1781,6 +1785,12 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
             results.append(result)
         digest = policy.digest([step.step_id, stage, candidate, suite["digest"], results])
         step.details.update(results=results, results_digest=digest, design_step=suite["design_step"])
+        if evidence_base is not None:
+            binding = native_evidence.diagnostic(step.details, "native_binding", lambda:
+                native_evidence.scope(db, run_id, evidence_base, files, grants))
+            if binding:
+                native_evidence.stamp(step, "developer" if stage == "developer" else "wave_qa", binding, results)
+
         failures = [item for item in results if not item["passed"]]
         if failures:
             step.details["failed_check_ids"] = sorted({f["check_id"] for f in failures})
@@ -1795,7 +1805,7 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage):
                 "case_ids": step.details["case_ids"], "passed": not failures, "failures": failures}
 
 
-def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets, final):
+def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets, final, *, evidence_base=None):
     """Use the immutable candidate and independently authorized test profile."""
     policy.require(grants, "qa_read", "tool")
     profile = policy.require(grants, "qa_test", "tool")
@@ -1825,6 +1835,12 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                 return {"receipt": {"passed": False, "security": report}}
             return {"receipt": {"security": report}}
 
+    def native_scope(record):
+        if evidence_base is not None:
+            return native_evidence.diagnostic(record, "native_scope", lambda:
+                native_evidence.scope(db, run_id, evidence_base, files, grants))
+        return None
+
     def regression(state):
         with trace.step("test_wave", candidate=candidate, tasks=tasks, skills=versions) as step:
             receipt = developer.run_suite(grants, gate, files, {}, test, ("qa_read", "qa_test"))
@@ -1839,8 +1855,16 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                     checks[item["index"]]["id"] for item in receipt["diagnostic"]["failures"]
                     if item.get("index") is not None and item["index"] < len(checks)]
                 raise ValueError("Independent regression or acceptance checks failed")
-            independent = [run_acceptance(db, run_id, grants, task, files, candidate, "qa")
+            independent = [run_acceptance(db, run_id, grants, task, files, candidate, "qa", evidence_base=evidence_base)
                            for task in handoffs]
+            if binding := native_scope(step.details):
+                verdicts = {}
+                for task, item in zip(handoffs, independent, strict=True):
+                    native_evidence.diagnostic(verdicts, task["task"], lambda:
+                        native_evidence.acceptance(db, "wave_qa", binding, task,
+                            acceptance_snapshot(db, run_id, task, profile.get("browser")),
+                            candidate, item["step_id"], "passed" if item["passed"] else "failed", "scenario_design"))
+                step.details["native_qa_handoff"] = verdicts
             if not all(item["passed"] for item in independent):
                 raise ValueError("Independent acceptance failed in QA")
             receipt["independent_acceptance"] = independent
@@ -1899,7 +1923,10 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                 step.finish("failed", "invalid_scenario_design")
                 return {"retry": True, "issue": "Use exact task IDs, distinct bare test_ names and direct assertions."}
             step.details["cases"] = result.cases
-            return {"scenarios": result.model_dump(), "retry": False}
+            designed = result.model_dump()
+            if binding := native_scope(step.details):
+                native_evidence.stamp(step, "scenario_design", binding, designed)
+            return {"scenarios": designed, "design_step": step.step_id, "retry": False}
 
     def scenarios(state):
         path = "test_saarang_independent.py"
@@ -1915,6 +1942,15 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                 raise PermissionError("Browser fixture filename collides with the repository")
             modules["saarang_browser.py"] = "downloads = " + repr(state["receipt"]["browser"]["downloads"])
         with trace.step("test_scenarios", candidate=candidate, cases=cases) as step:
+            binding = native_scope(step.details)
+            if binding:
+                def resolve_design():
+                    parsed = evidence.consumer_round_trip(state["scenarios"], Scenarios.model_validate)
+                    validate_scenarios(parsed, tasks)
+                    return native_evidence.aggregate(db, "scenario_design", binding, state["design_step"],
+                                                     parsed.model_dump(), "scenario_execution")
+                native_evidence.diagnostic(step.details, "native_design_handoff", resolve_design)
+
             result = developer.run_suite(grants, suite, files, modules,
                                          test, ("qa_read", "qa_test"))
             if result["passed"] is not True:
@@ -1922,8 +1958,14 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                 step.finish("failed", "independent_scenario_failure")
                 raise ValueError("Independent scenarios failed")
             step.details["output_digest"] = result["output_digest"]
-            return {"receipt": {**state["receipt"], "independent_cases": cases,
-                               "scenario_digest": policy.digest(state["scenarios"])}}
+            digest = policy.digest(state["scenarios"])
+            reference = {}
+            if binding:
+                native_evidence.stamp(step, "scenario_execution", binding,
+                                      [digest, cases, result["output_digest"]])
+                reference = {"native_scenario": [step.step_id, result["output_digest"]]}
+            return {"receipt": {**state["receipt"], **reference, "independent_cases": cases,
+                               "scenario_digest": digest}}
 
     def measure(state):
         with trace.step("measure", candidate=candidate) as step:

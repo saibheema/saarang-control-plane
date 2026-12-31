@@ -458,6 +458,12 @@ class Planner:
             from . import impact
 
             execution = dispatch.schedule(draft, state["graph"])
+            from . import evidence, native_evidence
+            def verify_wire():
+                decoded = evidence.consumer_round_trip(draft.model_dump(mode="json"), spec.NativeDraft.model_validate)
+                if dispatch.schedule(decoded, state["graph"]) != execution:
+                    raise PermissionError("Serialized draft changed its native schedule")
+            native_evidence.diagnostic(step.details, "native_dispatch_handoff", verify_wire)
             execution["review_graph"] = impact.pin_graph(state["graph"], state["sources"])
             execution["developer_image"] = self.policy["images"]["developer"]
             developer = policy.resolve(self.db, self.scope, self.job["repository"], agent="developer")
@@ -525,6 +531,15 @@ class Planner:
         # Do not retrofit a checklist into an already sealed legacy plan.
         if not prior["spec"] or "checklist" in prior["spec"].get("execution", {}):
             execution["checklist"] = checklist.seal(self.id, self.job["revision"], execution, result["acceptance"])
+        if not prior["spec"] or "native_evidence" in prior["spec"].get("execution", {}):
+            from . import native_evidence
+            try:
+                profile = native_evidence.manifest(
+                    execution, state["sources"], developer,
+                    policy.resolve(self.db, self.scope, self.job["repository"], agent="tester"))
+            except (PermissionError, ValueError, KeyError) as error:
+                profile = {"version": 1, "status": "unavailable", "reason": type(error).__name__}
+            execution["native_evidence"] = profile
         checksum = policy.digest(result)
         updated = self.db.execute("""UPDATE planner_runs SET spec=%s,spec_hash=%s
             WHERE id=%s AND (spec_hash IS NULL OR spec_hash=%s)""",
