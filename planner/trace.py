@@ -208,7 +208,7 @@ class Trace:
                             "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
                             "request_bytes", "reply_digest", "decision", "missing_methods",
                             "received_methods", "requested_methods", "suite_digest", "case_ids", "results_digest",
-                            "checklist", "review_inputs_digest"):
+                            "checklist", "checklist_review", "review_inputs_digest"):
                     if key in record.details:
                         event[key] = record.details[key]
                 if record.turn is not None:
@@ -319,11 +319,18 @@ def event_page(db, scope, job, run_id, after):
     if after and not db.execute("SELECT 1 FROM agent_events WHERE run_id=%s AND id=%s",
                                 (run_id, after)).fetchone():
         raise PermissionError("Cursor outside this run")
-    return db.execute("""
+    rows = db.execute("""
         SELECT id, run_id, step_id, agent, task_id, phase, created_at::text AS timestamp,
-               payload - 'turn' AS progress, payload ? 'turn' AS has_reply
+               %s::integer AS revision, digest AS event_digest, payload
         FROM agent_events WHERE run_id=%s AND id>%s ORDER BY id LIMIT 100
-        """, (run_id, after)).fetchall()
+    """, (job["revision"], run_id, after)).fetchall()
+    for row in rows:
+        payload = row.pop("payload")
+        if policy.digest(payload) != row["event_digest"]:
+            raise PermissionError("Run event evidence changed")
+        row["has_reply"] = "turn" in payload
+        row["progress"] = {key: value for key, value in payload.items() if key != "turn"}
+    return rows
 
 
 def for_jobs(scope, jobs):

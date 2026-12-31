@@ -361,7 +361,11 @@ class PlanMode(WorkflowFixture):
             if schema == "Review" and "draft" in data:
                 reviews.append(data["draft"])
                 if len(reviews) == 1:
-                    return {"status": "repair", "findings": ["Use the approved graph node for this decision."]}
+                    return {"status": "repair", "findings": ["Use the approved graph node for this decision."],
+                            "targets": [{"finding":1,"path":["decisions",0,"source"]}]}
+            if schema == "NativeDraft" and not reviews:
+                answer = original(schema,data)
+                return {**answer,"decisions":[{**answer["decisions"][0],"source":"description"}]}
             if schema == "NativeDraft" and reviews:
                 self.assertEqual(data["previous_draft"], reviews[0])
                 self.assertIn("approved graph node", data["validation_error"])

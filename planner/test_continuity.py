@@ -84,7 +84,9 @@ class ApprovalContinuity(WorkflowFixture):
             return reply
 
         self.response = rejected
-        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
+        # The integrity finding is terminal without an authenticated line-scoped correction.
+        # Continuity still requires the same failed build and explicit fresh owner decision.
+        with self.assertRaisesRegex(ValueError, "No authenticated line-scoped review correction"):
             self.cli("build", "repo", self.job, self.old["hash"], "--db", self.journal)
         self.response = respond
         self.db = isolated_database(self, self.journal.parent / "second")

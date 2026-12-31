@@ -61,9 +61,15 @@ class Draft(Record):
     questions: list[Text]
 
 
+class DraftTarget(Record):
+    finding: int = Field(ge=1)
+    path: list[str | int] = Field(min_length=3, max_length=3)
+
+
 class Review(Record):
     status: Literal["pass", "clarify", "block", "repair"]
     findings: list[Text]
+    targets: list[DraftTarget] = Field(default_factory=list, max_length=30)
 
 
 class RepairResolution(Record):

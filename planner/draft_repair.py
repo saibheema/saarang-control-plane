@@ -117,6 +117,49 @@ def target_field(draft, path, after):
     return rows[0], field
 
 
+def inline_targets(draft, review):
+    """Scope native inline correction to AC text or a decision citation."""
+    targets = []
+    seen = set()
+    for finding in review.targets:
+        path = tuple(finding.path)
+        if path in seen or not 1 <= finding.finding <= len(review.findings):
+            raise ValueError("Duplicate or unbound plan repair field")
+        seen.add(path)
+        inline_field(draft, path)
+        targets.append(finding.model_dump())
+    if {t["finding"] for t in targets} != set(range(1, len(review.findings) + 1)):
+        raise ValueError("Every plan finding needs a scoped field")
+    return targets
+
+
+def inline_field(draft, path):
+    section, key, field = path
+    if section == "acceptance" and field in ("given", "when", "expect"):
+        items = [row for row in draft[section] if row["id"] == key]
+    elif section == "decisions" and type(key) is int and 0 <= key < len(draft[section]) and field == "source":
+        items = [draft[section][key]]
+    else:
+        raise ValueError("Field outside inline plan correction")
+    if len(items) != 1:
+        raise ValueError("Missing or ambiguous inline plan field")
+    return items[0], field
+
+
+def inline_delta(prior, proposed, targets):
+    import copy
+
+    expected = copy.deepcopy(prior)
+    for target in targets:
+        before, key = inline_field(expected, target["path"])
+        after, _ = inline_field(proposed, target["path"])
+        if before[key] == after[key]:
+            raise ValueError("Flagged plan field is unchanged")
+        before[key] = after[key]
+    if expected != proposed:
+        raise ValueError("Unflagged draft fields changed")
+
+
 def corrected_draft(original, packet, findings, *, locked=(), retained_hosts=()):
     import copy
 
@@ -202,6 +245,24 @@ class Repair:
         target = self.packet.target
         require(profiles(db, scope, job["repository"]) == target.profiles,
                 "Repair profiles changed before handoff or seal")
+
+    def review_audit(self, review):
+        """Show exact field-level decisions without exporting model prose or edit bytes."""
+        resolutions = {item.finding: item.status for item in review.resolutions}
+        items = []
+        for change in self.differences:
+            number = change["finding"]
+            path = change["path"]
+            key = policy.digest(self.findings[number - 1])
+            items.append({"finding": key, "field": path, "before": change["before"], "after": change["result"],
+                          "owner": "planner", "disposition": resolutions.get(key, "pending"),
+                          "reason": "independent_finding", "requested": "Verify the corrected field against its approved scope."})
+        return {"version": 1, "lane": "plan", "before": self.packet.predecessor.draft,
+                "after": self.packet.corrected, "prior_run": self.packet.predecessor.run,
+                "prior_revision": self.packet.target.revision - 1, "items": items,
+                "retained_fields": (self.inherited or {}).get("locked", []),
+                "retained_reviewed": {row["finding"]: resolutions.get(row["finding"], "pending")
+                                      for row in (self.inherited or {}).get("reviewed_resolutions", [])}}
 
     def context(self):
         packet = self.packet
@@ -327,7 +388,7 @@ def load(db, path, scope, job, request):
             inherited = {**lineage, "reviewed_resolutions": [
                 *lineage["reviewed_resolutions"], *[item.model_dump() for item in verdict.resolutions]]}
         else:
-            require(turn.get("schema") == "Review" and reply == {"status": "repair", "findings": findings},
+            require(turn.get("schema") == "Review" and spec.Review.model_validate(reply).findings == findings,
                     "Independent findings changed")
         require(identity == predecessor.run, "Repair cannot change the predecessor request")
         require(old_read["commit"] == state["graph"]["commit"], "Predecessor source pin changed")

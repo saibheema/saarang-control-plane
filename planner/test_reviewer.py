@@ -219,7 +219,7 @@ class ReviewIntegration(WorkflowFixture):
             return answer
 
         self.response = reply
-        with self.assertRaisesRegex(ValueError, "repeated_candidate"):
+        with self.assertRaisesRegex(ValueError, "No authenticated line-scoped review correction"):
             self.build(checksum)
         stages = [s for s in self.trace()["steps"] if s["step"] in ("sandbox", "review_static")
                   and s["status"] != "stopped"]

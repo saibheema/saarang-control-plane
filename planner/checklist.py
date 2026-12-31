@@ -54,3 +54,27 @@ def mark(bound, cases, suite):
     if covered != set(bound["parents"]):
         raise PermissionError("Incomplete checklist cases")
     return {"id": bound["id"], "plan": bound["plan"], "suite": suite, "children": children}
+
+
+def review_entry(lane, handoff, bound, before, after, *, flagged=None, retained=(), reopened=(), accepted=()):
+    """Disclosure-safe item ledger: approved expectations, not raw reviewer/model prose."""
+    flagged = flagged or {}
+    parent_ids = bound["parents"] if bound else {}
+    rows = []
+    for check in handoff["checks"]:
+        key = check["id"]
+        row = {"check": key, "parent": parent_ids.get(key), "owner": {
+            "test_design": "tester", "code": "developer"}[lane]}
+        if key in flagged:
+            row.update(disposition="flagged", reason=flagged[key], requested=check["expect"])
+        elif key in reopened:
+            row.update(disposition="reopened", reason="shared_or_unproven_dependency")
+        elif key in retained:
+            row.update(disposition="unchanged", reason="exact_prior_artifact")
+        elif key in accepted:
+            row.update(disposition="reviewed", reason="independent_verdict")
+        else:
+            row.update(disposition="pending", reason="no_item_signoff")
+        rows.append(row)
+    return {"version": 1, "lane": lane, "task": handoff["task"],
+            "plan": bound["plan"] if bound else None, "before": before, "after": after, "items": rows}
