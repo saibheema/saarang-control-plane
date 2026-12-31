@@ -914,3 +914,37 @@ even when a new plan has different check IDs. The assertion worker uses
 new plan checks. In the latter, an old unambiguous alias continues to work when
 no plan check has that ID. Neither namespace can qualify an old receipt or
 replace the fresh per-task, role- and snapshot-bound observations.
+
+### Inactive local native operator binding
+
+An operator can explicitly launch a loopback desktop session for **one** native
+run using `saarang serve --desktop --db JOURNAL --planner-operator BINDING`.
+Without this host-only startup argument the typed `POST /planner/control`
+action denies access. Do not bind it in factory, cloud, or remote deployments.
+The binding file contains no credentials: its exact keys are `scope`,
+`repository`, `job` (numeric SQLite ID), `revision`, `run` (native ID), and
+either the exact existing Planner `request` object for a fresh run or `plan`
+(the exact approved spec hash before its first build). Select the run ID from
+trusted native launch inputs; a mismatch is denied. The host process must
+already have the existing loopback native writer configured. Neither read
+connection is used for control. The existing Planner schema installer adds the
+empty operator ledger; the desktop does not install or migrate it.
+
+The route uses the existing local bearer plus exact same Origin and accepts
+only `action`, the exact bound `identity` (the five identity fields above),
+and, for `pause`/`resume`, the current integer `episode`. No launch inputs or
+commands are accepted by HTTP. An operator binding is not a user signature or
+permission to approve or publish. The usual SQLite actions are unchanged.
+
+A fresh bound session runs the selected native entry point. Pause sets the native
+flag and reports `requested` while the worker is progressing to its boundary.
+`paused` means the worker stopped and acknowledged saved checkpoint bytes.
+If no supported checkpoint exists, report `unavailable`, even with the flag set;
+the route does not resume without proof. Resume records `resume_requested`.
+The worker revalidates the exact binding, policy and checkpoint under the
+native run lock before claiming the next episode and clearing the flag.
+A completed/failed invocation is not a product test or approval. Reopening a
+paused binding allows its same acknowledgement to be used; reopening a consumed
+claim does not run it twice. If a process dies after claiming but before a
+confirmed stop or finish, report unavailable and use separately reviewed
+recovery rather than redispatching uncertain work.

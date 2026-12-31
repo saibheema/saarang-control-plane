@@ -125,8 +125,8 @@ def watch(db, args):
         time.sleep(args.interval)
 
 
-def run(db, args):
-    request = policy.Request.model_validate_json(args.request.read_text())
+def run(db, args, *, request=None, expected_run=None, on_ready=None):
+    request = request if request is not None else policy.Request.model_validate_json(args.request.read_text())
     job = intake(args.db, args.job)
     if args.command == "route":
         grants = policy.resolve(db, args.scope, job["repository"])
@@ -137,6 +137,8 @@ def run(db, args):
         return {**policy.route(request, grants), "images": grants["images"]}
     evidence = spec.Sources.model_validate_json(args.evidence.read_text()) if args.evidence else None
     planner = Planner(db, job, args.scope, request, None, evidence, recall_plan=getattr(args, "recall_plan", None))
+    if expected_run is not None and planner.id != expected_run:
+        raise PermissionError("Planner launch inputs changed")
     if not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
                       (planner.id,)).fetchone()["locked"]:
         raise ValueError("This planner is already running")
@@ -144,6 +146,8 @@ def run(db, args):
     if db.execute("SELECT 1 FROM planner_runs WHERE id=%s", (planner.id,)).fetchone():
         trace.check_pause(db, planner.id)
     blocked = planner.start()
+    if on_ready is not None:
+        on_ready()
     if blocked:
         return blocked
     # LangGraph writes checkpoints concurrently with node queries.

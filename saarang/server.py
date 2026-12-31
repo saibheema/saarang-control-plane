@@ -85,6 +85,7 @@ class Runner:
         self.stop_in_progress = False
         self.wake = threading.Event()
         self.closed = threading.Event()
+        self.native_operator = None
         self.idle = threading.Event()
         self.idle.set()
         self.lock = threading.Lock()
@@ -266,6 +267,8 @@ class Runner:
         task.join(max(0, deadline-time.monotonic()) + 0.1)
         if task.is_alive():
             raise RuntimeError("Stop unconfirmed. Restart in cloud mode to reconcile pending work.")
+        if self.native_operator:
+            self.native_operator.close(deadline)
         if error:
             raise error[0]
 
@@ -587,6 +590,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Duplicate request fields") from error
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
+            if self.path == "/planner/control":
+                operator = self.server.runner.native_operator
+                if not operator or self.headers.get("Origin") != self.server.origin:
+                    return self.reply({"error": "Local operator binding required"}, 403)
+                try:
+                    return self.reply(operator.action(payload))
+                except PermissionError:
+                    return self.reply({"error": "Native operator action unavailable"}, 403)
+                except ValueError:
+                    return self.reply({"error": "Invalid or stale native operator action"}, 409)
+                except operator.storage_error:
+                    return self.reply({"error": "Native operator storage unavailable"}, 503)
             if self.path == "/story/patch" and self.server.runner.factory:
                 patch = self.server.runner.store.story_patch(payload["id"], payload["approval"])
                 return self.reply({"patch": patch})
@@ -695,7 +710,7 @@ class LoopbackServer(ThreadingHTTPServer):
         self.server_name, self.server_port = self.server_address
 
 
-def create_server(path, cloud_enabled=False, desktop=False):
+def create_server(path, cloud_enabled=False, desktop=False, *, planner_operator=None):
     server = LoopbackServer(("127.0.0.1", 0), Handler)
     server.controls = threading.Lock()
     server.host = f"127.0.0.1:{server.server_port}"
@@ -703,20 +718,29 @@ def create_server(path, cloud_enabled=False, desktop=False):
     server.token = secrets.token_urlsafe(32)
     try:
         server.runner = Runner(path, cloud_enabled, desktop)
+        if planner_operator is not None:
+            from planner.local_operator import load_binding
+
+            try:
+                server.runner.native_operator = load_binding(planner_operator, server.runner)
+                server.runner.native_operator.start()
+            except Exception:
+                server.runner.close()
+                raise ValueError("Cannot load the local native operator binding") from None
     except Exception:
         server.server_close()
         raise
     return server
 
 
-def serve(path, desktop=False, cloud_enabled=False, open_browser=False):
+def serve(path, desktop=False, cloud_enabled=False, open_browser=False, *, planner_operator=None):
     ending = threading.Event()
 
     def terminate(*_):
         ending.set()
 
     signal.signal(signal.SIGTERM, terminate)
-    with create_server(path, cloud_enabled, desktop) as server:
+    with create_server(path, cloud_enabled, desktop, planner_operator=planner_operator) as server:
         try:
             if desktop:
                 def watch_parent():
