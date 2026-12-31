@@ -740,7 +740,8 @@ def serve(path, desktop=False, cloud_enabled=False, open_browser=False, *, plann
         ending.set()
 
     signal.signal(signal.SIGTERM, terminate)
-    with create_server(path, cloud_enabled, desktop, planner_operator=planner_operator) as server:
+    options = {"planner_operator": planner_operator} if planner_operator is not None else {}
+    with create_server(path, cloud_enabled, desktop, **options) as server:
         try:
             if desktop:
                 def watch_parent():
