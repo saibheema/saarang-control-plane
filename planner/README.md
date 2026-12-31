@@ -850,3 +850,20 @@ launch a runtime, enable a new test driver, or change any approval, release,
 retry or security gate. Unsupported or missing shadow proof is reported
 separately from the existing workflow's result. There is no schema migration,
 historical backfill, global switch, or product-specific continuation code.
+
+### Scoped local Timeline reader
+
+The desktop can use an **existing** authorized read connection for Planner
+Timeline separately from other readers. Set `SAARANG_PLANNER_TIMELINE_DB`
+only when a Timeline identity is already authorized; it is a server-side
+setting, not a job field, UI setting, grant command or fallback for graph
+metadata. The normal configured Planner connection remains unchanged.
+The Timeline read is read-only and preserves repository scope and the current
+ticket/revision. The authenticated snapshot may include a three-field current
+run reference derived from that exact Timeline; it is not an approval, a
+graph receipt or a release decision.
+
+The readiness manifest labels the existing Export download observer explicitly.
+Its expected observations and NOT TESTED status are metadata, not permission
+to use an observer. A profile absent from the installed runtime, such as a
+historically scoped observer that has not been ported, remains unsupported.
