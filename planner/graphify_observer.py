@@ -84,7 +84,7 @@ candidate_runner.run(data["case"], data["projections"], check_session=data["chec
                      current_revision_projection=data["current_revision_projection"])
 """)
     if result.returncode or len(result.stdout)>4096:
-        raise ValueError("Graphify observer did not complete")
+        raise ValueError(f"Graphify observer did not complete: {selected.scenario}")
     actual=json.loads(result.stdout)
     if not isinstance(actual,dict) or actual.keys()!=want.keys():
         raise ValueError("Unexpected observer result shape")

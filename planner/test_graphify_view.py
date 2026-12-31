@@ -1,7 +1,6 @@
 """Closed projection unit checks and opt-in native loopback/browser fixtures."""
 
 import ast
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -78,8 +77,9 @@ class NativeGraphify(unittest.TestCase):
             actual=observer.observe(self.grants,task,self.files,check,case,self.binding)
             self.assertEqual(actual,case.expected,check["test_case"])
             return check["id"],[actual]
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            observations=dict(pool.map(probe,checks))
+        # Each case owns a fresh browser sandbox. Run serially so host
+        # resource contention cannot masquerade as a product timeout.
+        observations = dict(probe(check) for check in checks)
         tests=Path(observer.TASK_TEST).read_text(encoding="utf-8")
         selected=set(mapping.values())
         units=[{"test_file":observer.TASK_TEST,"test_case":node.name}
