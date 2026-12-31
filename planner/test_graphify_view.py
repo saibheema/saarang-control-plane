@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import unittest
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import uuid4
@@ -49,6 +51,23 @@ class ProjectionTests(unittest.TestCase):
         self.assertFalse(fixture["expected"]["available"])
         with self.assertRaises(PermissionError):
             observer.contract({**check,"test_file":"tests/foreign.py"})
+
+
+    def test_observation_worker_preserves_explicit_and_legacy_lookups(self):
+        def module(payload):
+            with patch.dict(sys.modules):
+                exec(developer.OBSERVATION_BRIDGE, {"data":{"host_observations":payload}, "json":json, "sys":sys})
+                return sys.modules["saarang_observations"]
+
+        cases = {"A01":[{"plan":True}], "N02":[{"plan":False}]}
+        aliases = {"A01":[{"retained":True}], "C26":[{"retained":False}]}
+        bridge = module({"version":1, "checks":cases, "assertions":aliases})
+        self.assertEqual(bridge.cases_for("A01"), cases["A01"])
+        self.assertEqual(bridge.assertions_for("A01"), aliases["A01"])
+        self.assertEqual(bridge.cases_for("C26"), aliases["C26"])
+        with self.assertRaises(ValueError):
+            bridge.assertions_for("N02")
+        self.assertEqual(module(cases).cases_for("A01"), cases["A01"])
 
 
 @unittest.skipUnless(os.getenv("SAARANG_TEST_NATIVE_GRAPHIFY") == "1",
@@ -134,10 +153,12 @@ class NativeGraphify(unittest.TestCase):
         db.execute("INSERT INTO agent_grants VALUES ('repo','tester','qa_test',true)")
         grants = policy.resolve(db,"repo",self.repo,agent="tester")
         mapping = json.loads((observer.ROOT/"assertion_cases.json").read_text(encoding="utf-8"))
-        # A fresh plan may renumber the acceptance IDs. Resolve retained
-        # assertion aliases through the pinned observer names, not row order.
-        checks = [{"id":f"N{index:02}","test_file":observer.TASK_TEST,"test_case":name}
-                  for index,name in enumerate(mapping.values(),1)]
+        # Reorder real plan IDs within both waves: these collide with
+        # retained aliases for different observers, not with each other.
+        ordered_ids = list(mapping)
+        reordered = {"A01":"A05", "A05":"A01", "C26":"C27", "C27":"C26"}
+        checks = [{"id":reordered.get(alias,alias), "test_file":observer.TASK_TEST, "test_case":mapping[alias]}
+                  for alias in ordered_ids]
         files = {**self.files,observer.TASK_TEST:Path(observer.TASK_TEST).read_text(encoding="utf-8")}
         candidate = policy.digest(files)
         run,tasks = self.approved_fixture(db,grants,[checks[:25],checks[25:]])
@@ -159,7 +180,11 @@ class NativeGraphify(unittest.TestCase):
                 self.assertEqual(event["payload"]["results_digest"],receipt["results_digest"])
             self.assertTrue(any(row.get("startup") for receipt in transport for row in receipt["results"]))
             observations = tester.graphify_bridge(reopened,run,tasks,transport,files,"qa")
-            self.assertTrue(set(mapping) <= observations.keys())
+            self.assertEqual(set(observations["checks"]), set(mapping))
+            self.assertEqual(set(observations["assertions"]), set(mapping))
+            for alias, check in zip(ordered_ids, checks, strict=True):
+                self.assertEqual(observations["assertions"][alias], observations["checks"][check["id"]])
+            self.assertNotEqual(observations["checks"]["A01"], observations["assertions"]["A01"])
             first = transport[0]
             for name,value,staged,gate in (
                 ("missing wave", transport[:1], files, "qa"),

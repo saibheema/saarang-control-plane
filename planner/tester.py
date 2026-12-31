@@ -1881,7 +1881,8 @@ def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
 
     snapshot_digest = policy.digest(snapshot)
     aliases = assertion_aliases()
-    values, owners = {}, {}
+    checks, assertions = {}, {}
+    check_owners, assertion_owners = {}, {}
     for task, receipt in zip(tasks, receipts, strict=True):
         suite = acceptance_snapshot(db, run_id, task, "graphify_metadata")
         if (not suite or not isinstance(receipt, dict) or type(receipt.get("step_id")) is not int
@@ -1903,11 +1904,14 @@ def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
         for item in items:
             check_id = item["check_id"]
             name = named[check_id]
-            for key in {check_id, aliases[name]}:
-                if owners.setdefault(key, (task["task"], check_id)) != (task["task"], check_id):
-                    raise PermissionError("Graphify observation alias overlaps another scoped check")
-                values.setdefault(key, []).append(item["host_observation"])
-    return values
+            owner = (task["task"], check_id)
+            alias = aliases[name]
+            if (check_owners.setdefault(check_id, owner) != owner
+                    or assertion_owners.setdefault(alias, owner) != owner):
+                raise PermissionError("Ambiguous Graphify observation within its identity namespace")
+            checks.setdefault(check_id, []).append(item["host_observation"])
+            assertions.setdefault(alias, []).append(item["host_observation"])
+    return {"version": 1, "checks": checks, "assertions": assertions}
 
 
 
@@ -2017,7 +2021,9 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
                           if path.endswith(".py") and path not in {c["test_file"] for c in checks}}
             if profile.get("browser") == "graphify_metadata":
                 interfaces["saarang_observations"] = [
-                    "cases_for(check_id) returns only exact independent Graphify observations for this snapshot."]
+                    "Use cases_for(check_id) for the current plan's assigned check ID. "
+                    "Use assertions_for(alias) only for a fixed retained assertion alias. "
+                    "Both return only verified observations for this snapshot."]
             if "browser" in state["receipt"]:
                 interfaces["saarang_browser.py"] = [
                     "Use 'from saarang_browser import downloads' in independent unittest methods. "

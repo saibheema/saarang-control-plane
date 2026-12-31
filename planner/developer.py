@@ -481,11 +481,27 @@ OBSERVATION_BRIDGE = """
 if "host_observations" in data:
     import types
     bridge = types.ModuleType("saarang_observations")
-    def cases_for(check_id):
-        if check_id not in data["host_observations"]:
+    observations = data["host_observations"]
+    if observations.get("version") == 1:
+        checks, assertions = observations["checks"], observations["assertions"]
+    else:
+        checks, assertions = observations, {}
+
+    def read(namespace, key):
+        if key not in namespace:
             raise ValueError("No verified observation for this check")
-        return json.loads(json.dumps(data["host_observations"][check_id]))
+        return json.loads(json.dumps(namespace[key]))
+
+    def cases_for(check_id):
+        # Existing unambiguous alias callers still work, but a declared
+        # current plan ID always resolves to that plan's own observation.
+        return read(checks if check_id in checks else assertions, check_id)
+
+    def assertions_for(alias):
+        return read(assertions, alias)
+
     bridge.cases_for = cases_for
+    bridge.assertions_for = assertions_for
     sys.modules[bridge.__name__] = bridge
 """
 

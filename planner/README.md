@@ -909,5 +909,8 @@ replace the current graph. No graph-reader or Timeline permissions change.
 
 The native Graphify profile seals the original and spatial observer
 inventories. Archived assertion names resolve through this pinned inventory
-even when a new plan has different check IDs. Aliases neither qualify an old
-receipt nor replace the fresh per-task, role- and snapshot-bound observations.
+even when a new plan has different check IDs. The assertion worker uses
+`assertions_for(alias)` for retained assertions and `cases_for(check_id)` for
+new plan checks. In the latter, an old unambiguous alias continues to work when
+no plan check has that ID. Neither namespace can qualify an old receipt or
+replace the fresh per-task, role- and snapshot-bound observations.

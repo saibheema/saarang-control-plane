@@ -3,7 +3,7 @@
 import unittest
 
 try:
-    from saarang_observations import cases_for
+    from saarang_observations import assertions_for as cases_for
 except ModuleNotFoundError as error:
     if error.name != "saarang_observations":
         raise
