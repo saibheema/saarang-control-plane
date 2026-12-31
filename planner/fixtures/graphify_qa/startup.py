@@ -187,6 +187,8 @@ def seed(path, pin, paths, password, server_source, *, focused_review=False):
           VALUES (%s,%s,%s,%s,%s,'{}',%s,%s,'synthetic-startup-fixture',%s)""",
                    (run, SCOPE, job["id"], job["revision"], spec["policy_hash"],
                     Jsonb(spec), policy.digest(spec), Jsonb(artifact)))
+        older = approve_fixture(db, path, {**spec, "policy_hash": policy.digest("previous synthetic policy")},
+                                job_id, graph, sources)
         pending_id = Store(path).file_story(str(uuid4()), REPO, "Unapproved startup control",
                                             "Do not return metadata before approval.")
         pending_job = intake(path, pending_id)
@@ -223,30 +225,41 @@ def seed(path, pin, paths, password, server_source, *, focused_review=False):
                 # Write only synthetic artifacts using the previous sealer closure's row format.
                 return approve_fixture(setup, path, spec, revised, focused["second_graph"], sources)
         focused["revise_second"] = revise_second
-    return (job_id, job["revision"], run), (pending_id, pending_job["revision"], pending_run), node, dsn, focused
+    return (job_id, job["revision"], run), (pending_id, pending_job["revision"], pending_run), node, dsn, focused, older
 
 
 
-def prepare_timeline(path, job, run, paths, password):
+def prepare_timeline(path, paths, password, runs):
     """Use the existing Timeline fixture identity only in its disposable schema."""
     provision = make_conninfo(host="127.0.0.1", dbname="postgres", user="postgres", password=password)
     with psycopg.connect(provision, autocommit=True) as db:
         db.execute("CREATE SCHEMA timeline_fixture")
     dsn = make_conninfo(provision, options="-c search_path=timeline_fixture")
-    current = intake(path, job)
     with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as db:
         bootstrap(db, SimpleNamespace(repository=REPO, scopes=("org", "division", "project", SCOPE),
                                       paths=paths, research=False))
-        grants = policy.resolve(db, SCOPE, REPO)
-        db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route)
-                      VALUES (%s,%s,%s,%s,%s,%s)""",
-                   (run, SCOPE, current["id"], current["revision"], policy.digest(grants), Jsonb({})))
+    for identity in runs:
+        add_timeline(dsn, path, identity)
+    return dsn
+
+
+def add_timeline(dsn, path, identity):
+    job, revision, run = identity
+    current = intake(path, job)
+    assert current["revision"] == revision
+    with psycopg.connect(dsn, autocommit=True, row_factory=dict_row) as db:
+        source = db.execute("""SELECT policy_hash,approved_by FROM public.planner_runs
+                               WHERE id=%s AND request_id=%s AND revision=%s""",
+                            (run,current["id"],revision)).fetchone()
+        db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,approved_by)
+                      VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                   (run,SCOPE,current["id"],revision,source["policy_hash"],Jsonb({}),source["approved_by"]))
         with trace.Trace(db, run).step("context"):
             pass
-    return dsn, current["id"]
 
 
-def observe_combined(address, job, revision, run, node, ticket, pending, graph_dsn):
+
+def observe_combined(address, job, revision, run, node, ticket, pending, older, graph_dsn):
     with psycopg.connect(graph_dsn) as reader:
         can_read_history = reader.execute(
             "SELECT has_table_privilege(current_user, 'planner_steps', 'SELECT')").fetchone()[0]
@@ -254,7 +267,7 @@ def observe_combined(address, job, revision, run, node, ticket, pending, graph_d
         ["node", "planner/fixtures/graphify_qa/combined-browser.cjs"],
         input=json.dumps({"port":address.port, "token":address.fragment,
                           "job":job, "revision":revision, "run":run, "node":node, "file":FILE,
-                          "ticket":ticket, "pendingJob":pending[0], "pendingRun":pending[2]}),
+                          "ticket":ticket, "pendingJob":pending[0], "pendingRun":pending[2], "olderRun":older[2]}),
         text=True, capture_output=True, timeout=30)
     if browser.returncode:
         raise ValueError("The real Timeline-to-graph browser journey did not complete")
@@ -266,12 +279,16 @@ def main(data):
     path = Path("startup.sqlite").resolve()
     actual_files = data["application"]
     password = data["password"]
-    (job, revision, run), pending, node, dsn, focused = seed(
+    (job, revision, run), pending, node, dsn, focused, older = seed(
         path, data["pin"], data["paths"], data.pop("password"), actual_files[FILE],
         focused_review=data["focused_review"])
-    timeline = None
+    runs = [older, (job, revision, run), pending]
+    if focused:
+        runs.extend(focused[name] for name in ("primary", "second", "foreign", "tampered"))
+        runs.extend(focused["wrong_identity"].values())
+    timeline = prepare_timeline(path, data["paths"], password, runs)
+    ticket = intake(path, job)["id"]
     if not focused:
-        timeline, ticket = prepare_timeline(path, job, run, data["paths"], password)
         # Negative test in the isolated fixture only: the schema owner
         # must not be usable as a substitute graph reader, even read-only.
         with psycopg.connect(host="127.0.0.1", dbname="postgres", user="postgres",
@@ -296,6 +313,14 @@ def main(data):
             return startup_evidence.get(address.port, target, key)
 
         if focused:
+            revise_second = focused["revise_second"]
+
+            def revise_with_timeline():
+                current = revise_second()
+                add_timeline(timeline, path, current)
+                return current
+
+            focused["revise_second"] = revise_with_timeline
             print(json.dumps(observe_focused(fetch, focused)))
             return
 
@@ -307,6 +332,16 @@ def main(data):
                     "unapproved": fetch(pending[2], pending[1], selected_job=pending[0]) == unavailable,
                     "denied": fetch(key="wrong-token") == (403, {"error": "Access denied"}),
                     "session_usable": fetch() == (200, expected)}
-        observed.update(observe_combined(address, job, revision, run, node, ticket, pending, dsn))
+        observed.update(observe_combined(address, job, revision, run, node, ticket, pending, older, dsn))
         observed["owner_substitution_denied"] = denied_owner == {"availability": "unavailable"}
+        # Both fixture runs have approvals. The database permits a second
+        # run via a different policy pin. Make it the latest Timeline run,
+        # but leave the first graph's authority and stored artifact intact.
+        with psycopg.connect(timeline, autocommit=True, row_factory=dict_row) as writer:
+            with trace.Trace(writer, older[2]).step("context"):
+                pass
+        with psycopg.connect(dsn, row_factory=dict_row) as reader:
+            otherwise_available = graphify_view.read(reader,SCOPE,intake(path,job),run)
+        observed["noncurrent_otherwise_authorized_run_unavailable"] = (
+            otherwise_available == expected and fetch() == unavailable)
         print(json.dumps(observed))

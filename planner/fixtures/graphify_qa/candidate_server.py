@@ -69,11 +69,16 @@ class RunnerGuardClient(BackingClient):
         planner.__main__.intake = self.intake
         planner.trace.read_connection = lambda: nullcontext(RunnerGuardConnection(self))
         planner.graphify_view.read = self.reader
+        planner.timeline.current_run = self.current_run
 
     def intake(self, path, job_id):
         if path != self.store.path:
             raise ValueError("Unexpected intake path")
         return self.request(0, {"op": "intake", "job": job_id})
+
+    def current_run(self, scope, job):
+        identity = {key: job[key] for key in ("id", "revision", "repository")}
+        return self.request(0, {"op": "current_run", "scope": scope, "job": identity})
 
     def reader(self, db, scope, job, run_id):
         if not isinstance(db, RunnerGuardConnection) or db.client is not self:
@@ -127,6 +132,10 @@ reader_spec = importlib.util.spec_from_file_location("planner.graphify_view", "/
 planner.graphify_view = importlib.util.module_from_spec(reader_spec)
 sys.modules[reader_spec.name] = planner.graphify_view
 reader_spec.loader.exec_module(planner.graphify_view)
+timeline_spec = importlib.util.spec_from_file_location("planner.timeline", "/work/timeline.py")
+planner.timeline = importlib.util.module_from_spec(timeline_spec)
+sys.modules[timeline_spec.name] = planner.timeline
+timeline_spec.loader.exec_module(planner.timeline)
 
 module_path = Path("/work/saarang/server.py")
 staged_code = compile(module_path.read_text(), str(module_path), "exec")

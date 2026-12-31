@@ -1779,7 +1779,7 @@ def acceptance_evidence(db, run_id, handoff, suite, candidate, gate, step_id, st
             check = next(item for item in handoff["checks"] if item["id"] == case["check_id"])
             design = AcceptanceCase.model_validate(case)
             graphify_observer.validate(check, design, "graphify_metadata")
-            if (result.get("host_observation") != design.expected
+            if (policy.digest(result.get("host_observation")) != policy.digest(design.expected)
                     or observation(result["host_observation"]) != result["observed"]):
                 raise PermissionError("Missing verified Graphify observation")
             if design.inputs["scenario"] == "read_only":
@@ -1874,16 +1874,27 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evid
 
 def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
     """Only current, independently observed child results enter assertion processes."""
-    if len(tasks) != len(receipts):
-        raise PermissionError("Missing Graphify acceptance receipt")
+    if (stage not in ("developer", "qa") or not tasks or len(tasks) != len(receipts)
+            or len({task["task"] for task in tasks}) != len(tasks)):
+        raise PermissionError("Missing or ambiguous Graphify acceptance receipts")
+    snapshot_digest = policy.digest(snapshot)
     values = {}
     for task, receipt in zip(tasks, receipts, strict=True):
         suite = acceptance_snapshot(db, run_id, task, "graphify_metadata")
-        items = acceptance_evidence(db, run_id, task, suite, receipt["candidate"], stage, receipt["step_id"], "passed")
-        event = db.execute("SELECT details->>'staged_snapshot' AS snapshot FROM planner_steps WHERE id=%s",
-                           (receipt["step_id"],)).fetchone()
-        if (not receipt["passed"] or event["snapshot"] != policy.digest(snapshot)
-                or policy.digest(items) != policy.digest(receipt["results"])):
+        if (not suite or not isinstance(receipt, dict) or type(receipt.get("step_id")) is not int
+                or receipt.get("passed") is not True or receipt.get("failures") != []
+                or receipt.get("gate") != stage or receipt.get("suite_digest") != suite["digest"]
+                or receipt.get("case_ids") != [item["name"] for item in suite["cases"]]
+                or stage == "qa" and receipt.get("candidate") != snapshot_digest):
+            raise PermissionError("Missing or mismatched Graphify acceptance receipt")
+        step_id, candidate = receipt["step_id"], receipt["candidate"]
+        items = acceptance_evidence(db, run_id, task, suite, candidate, stage, step_id, "passed")
+        event = db.execute("""SELECT details->>'staged_snapshot' AS snapshot FROM planner_steps
+                              WHERE id=%s AND run_id=%s AND task_id=%s""",
+                           (step_id, run_id, task["task"])).fetchone()
+        if (event["snapshot"] != snapshot_digest
+                or receipt.get("results_digest") != policy.digest([step_id, stage, candidate, suite["digest"], items])
+                or policy.digest(items) != policy.digest(receipt.get("results"))):
             raise PermissionError("Graphify tests require fresh observations for the exact staged snapshot")
         for item in items:
             values.setdefault(item["check_id"], []).append(item["host_observation"])

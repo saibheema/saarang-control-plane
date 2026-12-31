@@ -44,13 +44,14 @@ const origin = "http://127.0.0.1:" + input.port;
     process.stdout.write(JSON.stringify({
       genuine_planner_timeline_visible:historyRow,
       current_identity_scoped:current?.run===input.run && current?.revision===input.revision &&
-        current?.ticket===input.ticket && !snapshot.planner_current_runs?.[input.pendingJob],
+        current?.ticket===input.ticket && snapshot.planner_current_runs?.[input.pendingJob]?.run===input.pendingRun,
       browser_used_timeline_identity:query.get("job")===String(input.job) &&
         query.get("revision")===String(input.revision) && query.get("run")===input.run,
       installed_reader_exact_projection:graph.status()===200 && JSON.stringify(actual)===
         JSON.stringify({availability:"available",nodes:[{id:input.node,file:input.file}],edges:[]}),
       inspector_visible:inspected,
       wrong_revision_exact_unavailable:exactUnavailable(await request({revision:input.revision+1})),
+      superseded_same_revision_run_unavailable:exactUnavailable(await request({run:input.olderRun})),
       foreign_job_run_unavailable:exactUnavailable(await request({job:input.pendingJob})),
       unapproved_run_unavailable:exactUnavailable(await request({job:input.pendingJob,run:input.pendingRun})),
       wrong_token_rejected:denied[0]===403 && denied[1].error==="Access denied",

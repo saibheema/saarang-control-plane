@@ -18,7 +18,8 @@ CONTROL = {"profile":graphify_view.PROFILE, "driver":"local_application_startup"
             "installed_reader_exact_projection","inspector_visible","wrong_revision_exact_unavailable",
             "foreign_job_run_unavailable","unapproved_run_unavailable","wrong_token_rejected",
             "no_external_or_write_browser_requests","graph_reader_still_cannot_select_planner_steps",
-            "owner_substitution_denied","protected_store_regression"), True)}
+            "owner_substitution_denied","protected_store_regression","superseded_same_revision_run_unavailable",
+            "noncurrent_otherwise_authorized_run_unavailable"), True)}
 FOCUSED = {"profile":graphify_view.PROFILE, "driver":"local_graphify_reader_review",
            "expected":dict.fromkeys(("attested_projection","unsupported_optional_fields_omitted",
                "foreign_symbol_attestation_omitted","tampered_digest_rejected","wrong_artifact_identity_rejected",

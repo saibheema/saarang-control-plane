@@ -881,7 +881,10 @@ The Graphify reader uses the existing restricted Planner read connection.
 It requires a read-only transaction and rejects a connection with access to
 Planner history. An already-authorized Timeline connection may supply the
 current run identity via the separate Timeline setting; it is never a graph
-reader fallback. No role or capability grant is installed by this feature.
+reader fallback. Graph requests must match the same current-run selector
+as Timeline before and after reading the artifact. Another approved run
+for the same revision is not sufficient, and unresolved Timeline identity
+fails closed. No role or capability grant is installed by this feature.
 
 The explicitly configured local Graphify QA profile uses its fixed HTTP and
 Chromium observer, not the Export observer. The host pins the observer and

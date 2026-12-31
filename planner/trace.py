@@ -246,13 +246,18 @@ def finished_evidence(db, run_id, step_id, name, task, role):
     return row
 
 
-def history(db, scope, job, *, run_id=None, task_id=None):
-    """Return one run for the exact intake revision, optionally restricted to one task."""
-    row = db.execute("""
+def current_timeline_run(db, scope, job, *, run_id=None):
+    """The single selector shared by Timeline and its current-run references."""
+    return db.execute("""
         SELECT r.id FROM planner_runs r JOIN planner_steps s ON s.run_id=r.id
         WHERE r.scope=%s AND r.request_id=%s AND r.revision=%s AND (%s::text IS NULL OR r.id=%s)
         GROUP BY r.id ORDER BY max(s.id) DESC LIMIT 1
         """, (scope, job["id"], job["revision"], run_id, run_id)).fetchone()
+
+
+def history(db, scope, job, *, run_id=None, task_id=None):
+    """Return one run for the exact intake revision, optionally restricted to one task."""
+    row = current_timeline_run(db, scope, job, run_id=run_id)
     if not row:
         return {"run_id": None, "steps": [], "timeline": []}
     steps = db.execute("""

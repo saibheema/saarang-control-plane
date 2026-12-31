@@ -36,6 +36,10 @@ def supply(backing, projections, channel, index, runner_guards):
                 elif runner_guards and index == 0 and packet == {"op": "intake", "job": 41}:
                     backing.intake_reads += 1
                     result = backing.intake_mapping()
+                elif runner_guards and index == 0 and packet == {
+                        "op": "current_run", "scope": backing.planner_scope,
+                        "job": {key: backing.intake_mapping()[key] for key in ("id", "revision", "repository")}}:
+                    result = NEXT
                 elif runner_guards and index == 2 and packet == {"op": "connection"}:
                     backing.connections += 1
                     result = backing.connections

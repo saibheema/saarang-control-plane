@@ -16,6 +16,26 @@ def connection(url):
                           options=options + " -c default_transaction_read_only=on -c statement_timeout=2000")
 
 
+
+def authorized_scope(db, scope):
+    row = db.execute("SELECT repository FROM scopes WHERE id=%s", (scope,)).fetchone()
+    if row and row["repository"]:
+        grants = policy.resolve(db, scope, row["repository"])
+        policy.require(grants, "trace", "script")
+        return row["repository"]
+    return None
+
+
+def current_run(scope, job):
+    """Resolve the same current identity as Timeline, without reading event details."""
+    url = os.getenv("SAARANG_PLANNER_TIMELINE_DB")
+    with (connection(url) if url else trace.read_connection()) as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if authorized_scope(db, scope) != job["repository"]:
+            return None
+        row = trace.current_timeline_run(db, scope, job)
+        return row["id"] if row and re.fullmatch(r"[0-9a-f]{64}", row["id"]) else None
+
 def snapshot(scope, jobs):
     """Return history plus the exact current-run identity, never raw step data.
 
@@ -29,13 +49,11 @@ def snapshot(scope, jobs):
         histories, metrics = {}, {}
         with connection(url) as db:
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            row = db.execute("SELECT repository FROM scopes WHERE id=%s", (scope,)).fetchone()
-            if row is None or not row["repository"]:
+            repository = authorized_scope(db, scope)
+            if not repository:
                 return histories, metrics, {}
-            grants = policy.resolve(db, scope, row["repository"])
-            policy.require(grants, "trace", "script")
             for job in jobs:
-                if job["executor"] != "repository" or job["repository"] != row["repository"]:
+                if job["executor"] != "repository" or job["repository"] != repository:
                     continue
                 result = trace.history(db, scope, {"id": job["ticket"], "revision": job["revision"]})
                 histories[job["id"]] = result["timeline"]

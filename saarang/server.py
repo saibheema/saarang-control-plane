@@ -383,16 +383,18 @@ class Runner:
         if self.factory or not self.planner_scope:
             return unavailable
         try:
-            from planner import graphify_view, trace
+            from planner import graphify_view, timeline, trace
             from planner.__main__ import intake
 
             job = intake(self.store.path, job_id)
-            if job["revision"] != revision:
+            if job["revision"] != revision or timeline.current_run(self.planner_scope, job) != run_id:
                 return unavailable
             with trace.read_connection() as db:
                 db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                 projection = graphify_view.read(db, self.planner_scope, job, run_id)
-            if intake(self.store.path, job_id) == job:
+            if (projection.get("availability") == "available"
+                    and timeline.current_run(self.planner_scope, job) == run_id
+                    and intake(self.store.path, job_id) == job):
                 return projection
         except Exception:
             # Planner and storage errors can contain private details.

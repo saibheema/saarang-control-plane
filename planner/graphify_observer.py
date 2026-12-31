@@ -26,7 +26,8 @@ def pin():
     files = harness()
     for path in (Path(__file__), Path(catalog.__file__), Path(graphify_fixture_artifacts.__file__),
                  graphify_fixture_artifacts.DECLARATIONS, Path(graphify_view.__file__), Path(__file__).with_name("graphify_startup.py"),
-                 Path(__file__).with_name("startup_evidence.py"), ROOT/"startup.py", ROOT/"combined-browser.cjs"):
+                 Path(__file__).with_name("startup_evidence.py"), Path(__file__).with_name("timeline.py"),
+                 Path(__file__).with_name("trace.py"), ROOT/"startup.py", ROOT/"combined-browser.cjs"):
         files[path.name] = path.read_text(encoding="utf-8")
     return policy.digest(files)
 
@@ -74,7 +75,8 @@ def observe(grants, handoff, files, check, case, binding):
                if selected.scenario=="revision_mismatch" else None)
     result=developer.sandbox(binding["image"]["image"],{
         "files":{**{name:files[name] for name in graphify_view.ASSETS},**harness(),
-                 "graphify_view.py":Path(graphify_view.__file__).read_text(encoding="utf-8")},
+                 "graphify_view.py":Path(graphify_view.__file__).read_text(encoding="utf-8"),
+                 "timeline.py":Path(__file__).with_name("timeline.py").read_text(encoding="utf-8")},
         "case":selected.model_dump(),"check_session":"session_usable" in want,
         "current_revision_projection":current,
         "projections":graphify_fixture_artifacts.projections(selected.scenario)},
