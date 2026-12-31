@@ -172,9 +172,14 @@ def seed(path, pin, paths, password, server_source, *, focused_review=False):
                                         "Return the approved projection, not its private backing label.")
         job = intake(path, job_id)
         run = uuid4().hex + uuid4().hex
-        node = "startup-" + uuid4().hex
-        graph = {"commit": pin["commit"], "nodes": [{"id": node, "source_file": FILE,
-                                                      "label": "private-synthetic-canary"}], "edges": []}
+        graph = {"commit": pin["commit"], "nodes": [
+                    {"id": name, "source_file": FILE, "label": "private-synthetic-canary"}
+                    for name in ("alpha", "beta", "gamma", "delta", "epsilon")],
+                 "edges": [{"source": left, "target": right}
+                           for left, right in (("alpha","beta"),("beta","gamma"),("gamma","delta"),("alpha","epsilon"))]}
+        expected = {"availability":"available",
+                    "nodes":[{"id":item["id"],"file":FILE} for item in graph["nodes"]],
+                    "edges":graph["edges"]}
         sources = {FILE: server_source}
         review = impact.pin_graph(graph, sources)
         artifact = graphify_view.seal_graphify_metadata(SCOPE, job, run, graph, sources, review)
@@ -225,7 +230,7 @@ def seed(path, pin, paths, password, server_source, *, focused_review=False):
                 # Write only synthetic artifacts using the previous sealer closure's row format.
                 return approve_fixture(setup, path, spec, revised, focused["second_graph"], sources)
         focused["revise_second"] = revise_second
-    return (job_id, job["revision"], run), (pending_id, pending_job["revision"], pending_run), node, dsn, focused, older
+    return (job_id, job["revision"], run), (pending_id, pending_job["revision"], pending_run), expected, dsn, focused, older
 
 
 
@@ -259,14 +264,14 @@ def add_timeline(dsn, path, identity):
 
 
 
-def observe_combined(address, job, revision, run, node, ticket, pending, older, graph_dsn):
+def observe_combined(address, job, revision, run, expected, ticket, pending, older, graph_dsn):
     with psycopg.connect(graph_dsn) as reader:
         can_read_history = reader.execute(
             "SELECT has_table_privilege(current_user, 'planner_steps', 'SELECT')").fetchone()[0]
     browser = subprocess.run(
         ["node", "planner/fixtures/graphify_qa/combined-browser.cjs"],
         input=json.dumps({"port":address.port, "token":address.fragment,
-                          "job":job, "revision":revision, "run":run, "node":node, "file":FILE,
+                          "job":job, "revision":revision, "run":run, "node":"alpha", "file":FILE, "expected":expected,
                           "ticket":ticket, "pendingJob":pending[0], "pendingRun":pending[2], "olderRun":older[2]}),
         text=True, capture_output=True, timeout=30)
     if browser.returncode:
@@ -279,7 +284,7 @@ def main(data):
     path = Path("startup.sqlite").resolve()
     actual_files = data["application"]
     password = data["password"]
-    (job, revision, run), pending, node, dsn, focused, older = seed(
+    (job, revision, run), pending, expected, dsn, focused, older = seed(
         path, data["pin"], data["paths"], data.pop("password"), actual_files[FILE],
         focused_review=data["focused_review"])
     runs = [older, (job, revision, run), pending]
@@ -324,7 +329,6 @@ def main(data):
             print(json.dumps(observe_focused(fetch, focused)))
             return
 
-        expected = {"availability": "available", "nodes": [{"id": node, "file": FILE}], "edges": []}
         unavailable = (200, {"availability": "unavailable"})
         observed = {"available": fetch() == (200, expected),
                     "missing": fetch(r="f" * 64) == unavailable,
@@ -332,7 +336,7 @@ def main(data):
                     "unapproved": fetch(pending[2], pending[1], selected_job=pending[0]) == unavailable,
                     "denied": fetch(key="wrong-token") == (403, {"error": "Access denied"}),
                     "session_usable": fetch() == (200, expected)}
-        observed.update(observe_combined(address, job, revision, run, node, ticket, pending, older, dsn))
+        observed.update(observe_combined(address, job, revision, run, expected, ticket, pending, older, dsn))
         observed["owner_substitution_denied"] = denied_owner == {"availability": "unavailable"}
         # Both fixture runs have approvals. The database permits a second
         # run via a different policy pin. Make it the latest Timeline run,

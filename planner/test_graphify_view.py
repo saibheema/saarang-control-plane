@@ -76,45 +76,54 @@ class NativeGraphify(unittest.TestCase):
             observed=startup.observe(self.grants,self.files,self.spec,identity,focused=focused)
             self.assertEqual(observed["observed"],control["expected"])
 
-    def approved_fixture(self, db, grants, checks):
+    def approved_fixture(self, db, grants, groups):
         """Seed only synthetic approval and reviewed design in a disposable schema."""
         run = uuid4().hex + uuid4().hex
         job = {"id": "story:" + uuid4().hex, "revision": 1, "repository": self.repo}
-        task = {"task": "graphify-fixture", "developer": "tester", "read_paths": grants["paths"],
-                "checks": checks, "base_commit": self.commit, "task_checks_only": True}
-        execution = {"waves": [{"handoffs": [task]}],
-                     "graphify_reader": view.profile_binding("local", "repo", self.repo, grants)}
-        execution["checklist"] = checklist.seal(run, job["revision"], execution, checks)
+        tasks = [
+            {"task":f"T{number}", "developer":"tester", "read_paths":grants["paths"],
+             "checks":checks, "base_commit":self.commit, "task_checks_only":True}
+            for number, checks in enumerate(groups, 1)
+        ]
+        checks = [check for task in tasks for check in task["checks"]]
+        execution = {"waves":[{"handoffs":[task]} for task in tasks],
+                     "graphify_reader":view.profile_binding("local","repo",self.repo,grants)}
+        execution["checklist"] = checklist.seal(run,job["revision"],execution,checks)
         spec = {"source":"local","request":job,"commit":self.commit,"execution":execution,"acceptance":checks}
         plan = policy.digest(spec)
         db.execute("""INSERT INTO planner_runs
                    (id,scope,request_id,revision,policy_hash,route,spec,spec_hash,approved_by)
                    VALUES (%s,'repo',%s,%s,%s,'{}',%s,%s,'synthetic fixture authority')""",
                    (run, job["id"], job["revision"], policy.digest(grants), Jsonb(spec), plan))
+        tr = trace.Trace(db,run)
+        with tr.step("approve"):
+            pass
+        for task in tasks:
+            self.review_fixture_cases(db,run,task,plan)
+        return run,tasks
 
+    def review_fixture_cases(self, db, run, task, plan):
         cases = [AcceptanceCase.model_validate({**observer.contract(check), "name":"native_" + check["id"].lower(),
                   "defect":"The installed fixture behavior is incorrect.","wrong_output":None}).model_dump()
-                 for check in checks]
+                 for check in task["checks"]]
         author = {"cases":cases}
         suite = tester.acceptance_digest(run, plan, task, author, ordered=False)
         mark = checklist.mark(checklist.load(db,run,task),cases,suite)
-        tr = trace.Trace(db, run)
-        with tr.step("approve"):
-            pass
+        tr = trace.Trace(db,run)
         with tr.step("handoff", task_id=task["task"]) as step:
             step.finish("scheduled","fixture_task_assigned")
         for stage, schema, reply in (
             ("test_plan","AcceptancePlan",author),
-            ("test_plan_review","AcceptanceReview",{"status":"pass","checks":[c["id"] for c in checks],"findings":[]}),
+            ("test_plan_review","AcceptanceReview",
+             {"status":"pass","checks":[c["id"] for c in task["checks"]],"findings":[]}),
         ):
             with tr.step(stage,task_id=task["task"],spec_hash=plan,handoff_digest=policy.digest(task),
                          suite_digest=suite,reply_digest=policy.digest(reply),checklist=mark,
                          rejected_controls=[case["name"] for case in cases]) as step:
                 step.turn = {"schema":schema,"reply":reply}
-        return run,task
 
     @unittest.skipUnless(os.getenv("SAARANG_PLANNER_DB"), "Requires an authorized disposable PostgreSQL fixture")
-    def test_all_original_cases_from_persisted_native_acceptance_then_assertions(self):
+    def test_original_and_spatial_waves_from_persisted_native_acceptance(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         db = isolated_database(self,root)
         bootstrap(db,SimpleNamespace(repository=self.repo,scopes=("org","division","project","repo"),
@@ -125,39 +134,46 @@ class NativeGraphify(unittest.TestCase):
         db.execute("INSERT INTO agent_grants VALUES ('repo','tester','qa_test',true)")
         grants = policy.resolve(db,"repo",self.repo,agent="tester")
         mapping = json.loads((observer.ROOT/"assertion_cases.json").read_text(encoding="utf-8"))
-        checks = [{"id":key,"test_file":observer.TASK_TEST,"test_case":name} for key,name in mapping.items()]
+        # A fresh plan may renumber the acceptance IDs. Resolve retained
+        # assertion aliases through the pinned observer names, not row order.
+        checks = [{"id":f"N{index:02}","test_file":observer.TASK_TEST,"test_case":name}
+                  for index,name in enumerate(mapping.values(),1)]
         files = {**self.files,observer.TASK_TEST:Path(observer.TASK_TEST).read_text(encoding="utf-8")}
         candidate = policy.digest(files)
-        run,task = self.approved_fixture(db,grants,checks)
-        # Execute only the native producer, not fixture-supplied results or a live model.
-        receipt = tester.run_acceptance(db,run,grants,task,files,candidate,"qa")
-        self.assertTrue(receipt["passed"],receipt["failures"])
-        transport = json.loads(json.dumps(receipt))
-        foreign_run,foreign_task = self.approved_fixture(db,grants,checks[:1])
+        run,tasks = self.approved_fixture(db,grants,[checks[:25],checks[25:]])
+        receipts = [tester.run_acceptance(db,run,grants,task,files,candidate,"qa") for task in tasks]
+        for receipt in receipts:
+            self.assertTrue(receipt["passed"],receipt["failures"])
+        transport = json.loads(json.dumps(receipts))
+        foreign_run,(foreign_task,) = self.approved_fixture(db,grants,[checks[:1]])
         foreign_receipt = tester.run_acceptance(db,foreign_run,grants,foreign_task,files,candidate,"qa")
-        self.assertTrue(foreign_receipt["passed"], foreign_receipt["failures"])
+        self.assertTrue(foreign_receipt["passed"],foreign_receipt["failures"])
 
         with psycopg.connect(os.environ["SAARANG_PLANNER_DB"],row_factory=dict_row) as reopened:
             reopened.execute("SET TRANSACTION READ ONLY")
-            suite = tester.acceptance_snapshot(reopened,run,task,view.PROFILE)
-            audited = tester.acceptance_evidence(reopened,run,task,suite,candidate,"qa",transport["step_id"],"passed")
-            self.assertEqual(audited, transport["results"])
-            event = trace.finished_evidence(reopened,run,transport["step_id"],"test_acceptance",task["task"],"tester")
-            self.assertEqual(event["payload"]["results_digest"],transport["results_digest"])
-            self.assertTrue(any(row.get("startup") for row in audited))
-            observations = tester.graphify_bridge(reopened,run,[task],[transport],files,"qa")
-            for name, value, staged, gate in (
-                ("missing receipt", [], files, "qa"),
-                ("missing event", [{**transport,"step_id":-1}], files, "qa"),
-                ("foreign persisted event", [{**transport,"step_id":foreign_receipt["step_id"]}], files, "qa"),
-                ("stale staged bytes", [transport], {**files,"saarang/ui/app.js":files["saarang/ui/app.js"]+"\n"}, "qa"),
-                ("wrong gate", [transport], files, "developer"),
-                ("edited receipt digest", [{**transport,"results_digest":"a"*64}], files, "qa"),
-                ("edited observation", [{**transport,"results":[]}], files, "qa"),
+            for task,receipt in zip(tasks,transport,strict=True):
+                suite = tester.acceptance_snapshot(reopened,run,task,view.PROFILE)
+                audited = tester.acceptance_evidence(reopened,run,task,suite,candidate,"qa",receipt["step_id"],"passed")
+                self.assertEqual(audited,receipt["results"])
+                event = trace.finished_evidence(reopened,run,receipt["step_id"],"test_acceptance",task["task"],"tester")
+                self.assertEqual(event["payload"]["results_digest"],receipt["results_digest"])
+            self.assertTrue(any(row.get("startup") for receipt in transport for row in receipt["results"]))
+            observations = tester.graphify_bridge(reopened,run,tasks,transport,files,"qa")
+            self.assertTrue(set(mapping) <= observations.keys())
+            first = transport[0]
+            for name,value,staged,gate in (
+                ("missing wave", transport[:1], files, "qa"),
+                ("missing event", [{**first,"step_id":-1},transport[1]], files, "qa"),
+                ("foreign persisted event", [{**first,"step_id":foreign_receipt["step_id"]},transport[1]], files, "qa"),
+                ("stale staged bytes", transport, {**files,"saarang/ui/app.js":files["saarang/ui/app.js"]+"\n"}, "qa"),
+                ("wrong gate", transport, files, "developer"),
+                ("edited receipt digest", [{**first,"results_digest":"a"*64},transport[1]], files, "qa"),
+                ("edited observation", [{**first,"results":[]},transport[1]], files, "qa"),
             ):
                 with self.subTest(name=name), self.assertRaises(PermissionError):
-                    tester.graphify_bridge(reopened,run,[task],value,staged,gate)
+                    tester.graphify_bridge(reopened,run,tasks,value,staged,gate)
 
+        task = {**tasks[0],"checks":checks}
         tests=files[observer.TASK_TEST]
         selected=set(mapping.values())
         units=[{"test_file":observer.TASK_TEST,"test_case":node.name}

@@ -900,3 +900,14 @@ planner.test_graphify_view -v`. It starts only the approved temporary
 synthetic reader in a disposable loopback-only database and removes it.
 The default suite reports this isolated browser/startup coverage as skipped
 when the fixture is not requested.
+
+The **3D view** is an alternate presentation of the same authorized graph:
+drag to orbit, use the zoom and reset controls, and select a node by pointer
+or keyboard. The list and inspector remain available. Changing the job,
+revision, run, or refresh generation does not allow a late response to
+replace the current graph. No graph-reader or Timeline permissions change.
+
+The native Graphify profile seals the original and spatial observer
+inventories. Archived assertion names resolve through this pinned inventory
+even when a new plan has different check IDs. Aliases neither qualify an old
+receipt nor replace the fresh per-task, role- and snapshot-bound observations.

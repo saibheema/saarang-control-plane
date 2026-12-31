@@ -49,9 +49,21 @@ STALE_RUN_CHECK = "test_dependency_graph_stale_run_response"
 STALE_RUN = "stale_run"
 SAME_IDENTITY_REFRESH = "same_identity_refresh"
 SAME_IDENTITY_REFRESH_CHECK = "test_dependency_graph_same_identity_refresh_response"
-STAGED_ONLY_BROWSER = {STALE_RUN, SAME_IDENTITY_REFRESH}
+SPATIAL_CHECKS = {
+    "test_dependency_graph_3d_renders_spatial_nodes_and_directed_edges": ("browser", "spatial_geometry"),
+    "test_dependency_graph_3d_orbits_zooms_and_resets": ("browser", "spatial_camera"),
+    "test_dependency_graph_3d_selects_and_highlights_directed_edges": ("browser", "spatial_selection"),
+    "test_dependency_graph_3d_preserves_accessible_list_and_unavailable_states": ("browser", "spatial_unavailable"),
+    "test_dependency_graph_3d_fences_delayed_graph_updates": ("browser", "spatial_stale"),
+    "test_dependency_graph_3d_preserves_timeline_export_controls": ("browser", "spatial_controls"),
+    "test_dependency_graph_3d_handles_empty_graph": ("browser", "spatial_empty"),
+    "test_dependency_graph_3d_fences_stale_run": ("browser", "spatial_stale_run"),
+    "test_dependency_graph_3d_fences_same_identity_refresh": ("browser", "spatial_same_refresh"),
+}
+SPATIAL_SCENARIOS = {scenario for _, scenario in SPATIAL_CHECKS.values()}
+STAGED_ONLY_BROWSER = {STALE_RUN, SAME_IDENTITY_REFRESH} | SPATIAL_SCENARIOS
 STAGED_CHECKS = {**NAMED_CHECKS, **SUPPLEMENTAL_HTTP, STALE_RUN_CHECK: ("browser", STALE_RUN),
-                 SAME_IDENTITY_REFRESH_CHECK: ("browser", SAME_IDENTITY_REFRESH)}
+                 SAME_IDENTITY_REFRESH_CHECK: ("browser", SAME_IDENTITY_REFRESH), **SPATIAL_CHECKS}
 ATTESTATION_SCENARIOS = {scenario for _, scenario in SUPPLEMENTAL_HTTP.values()}
 
 

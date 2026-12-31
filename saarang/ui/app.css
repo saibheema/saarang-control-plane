@@ -105,3 +105,29 @@ pre { overflow: auto; padding: 14px; border-radius: 8px; background: var(--bg); 
 .execution-job { display: grid; gap: 6px; text-align: left; }
 .execution-job strong { overflow-wrap: anywhere; }
 .warn { color: var(--warn); }
+
+[data-graph] [hidden] { display: none; }
+[data-graph] .row button { overflow-wrap: anywhere; }
+[data-graph-3d] {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  background: var(--bg);
+  border-radius: 10px;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+[data-graph-3d]:active { cursor: grabbing; }
+[data-graph-source] { fill: none; stroke: var(--muted); stroke-width: 2.5; pointer-events: none; }
+[data-graph-highlight="incoming"] { stroke: var(--good); stroke-width: 4; }
+[data-graph-highlight="outgoing"] { stroke: var(--warn); stroke-width: 4; }
+[data-graph-node] { cursor: pointer; }
+[data-graph-node] circle { fill: var(--panel); stroke: var(--accent); stroke-width: 3; }
+[data-graph-node][aria-pressed="true"] circle { fill: var(--soft); stroke: var(--text); stroke-width: 4; }
+[data-graph-node] text {
+  fill: var(--text);
+  font-size: 18px;
+  font-weight: 600;
+  pointer-events: none;
+}

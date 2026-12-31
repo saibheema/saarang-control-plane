@@ -1877,8 +1877,11 @@ def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
     if (stage not in ("developer", "qa") or not tasks or len(tasks) != len(receipts)
             or len({task["task"] for task in tasks}) != len(tasks)):
         raise PermissionError("Missing or ambiguous Graphify acceptance receipts")
+    from .graphify_observer import assertion_aliases
+
     snapshot_digest = policy.digest(snapshot)
-    values = {}
+    aliases = assertion_aliases()
+    values, owners = {}, {}
     for task, receipt in zip(tasks, receipts, strict=True):
         suite = acceptance_snapshot(db, run_id, task, "graphify_metadata")
         if (not suite or not isinstance(receipt, dict) or type(receipt.get("step_id")) is not int
@@ -1896,8 +1899,14 @@ def graphify_bridge(db, run_id, tasks, receipts, snapshot, stage):
                 or receipt.get("results_digest") != policy.digest([step_id, stage, candidate, suite["digest"], items])
                 or policy.digest(items) != policy.digest(receipt.get("results"))):
             raise PermissionError("Graphify tests require fresh observations for the exact staged snapshot")
+        named = {check["id"]: check["test_case"] for check in task["checks"]}
         for item in items:
-            values.setdefault(item["check_id"], []).append(item["host_observation"])
+            check_id = item["check_id"]
+            name = named[check_id]
+            for key in {check_id, aliases[name]}:
+                if owners.setdefault(key, (task["task"], check_id)) != (task["task"], check_id):
+                    raise PermissionError("Graphify observation alias overlaps another scoped check")
+                values.setdefault(key, []).append(item["host_observation"])
     return values
 
 

@@ -287,3 +287,108 @@ class GraphifyBrowser(unittest.TestCase):
                     self.assertIs(observed["no_foreign_requests"], True)
                     self.assertEqual(observed["forbidden_io"], 0)
                     self.assertIs(observed["backing_matches"], True)
+
+    def test_dependency_graph_3d_renders_spatial_nodes_and_directed_edges(self):
+        observations = list(cases_for("C26"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_orbits_zooms_and_resets(self):
+        observations = list(cases_for("C27"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_selects_and_highlights_directed_edges(self):
+        observations = list(cases_for("C28"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_preserves_accessible_list_and_unavailable_states(self):
+        observations = list(cases_for("C29"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_graph_selection_and_unavailable_export_preserve_backing_data(self):
+        for check_id in ("C28", "C29"):
+            with self.subTest(check_id=check_id):
+                observations = list(cases_for(check_id))
+                self.assertTrue(observations)
+                for observed in observations:
+                    self.assertIs(observed["interaction"], True)
+                    self.assertIs(observed["no_writes"], True)
+                    self.assertIs(observed["backing_matches"], True)
+                    self.assertEqual(observed["forbidden_io"], 0)
+                    self.assertIs(observed["no_foreign_requests"], True)
+
+    def test_dependency_graph_3d_fences_delayed_graph_updates(self):
+        observations = list(cases_for("C30"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_preserves_timeline_export_controls(self):
+        observations = list(cases_for("C31"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_handles_empty_graph(self):
+        observations = list(cases_for("C32"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_fences_stale_run(self):
+        observations = list(cases_for("C33"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_dependency_graph_3d_fences_same_identity_refresh(self):
+        observations = list(cases_for("C34"))
+        self.assertTrue(observations)
+        for observed in observations:
+            self.assertEqual(observed, {
+                "metadata": True, "interaction": True, "no_writes": True,
+                "forbidden_io": 0, "backing_matches": True, "no_foreign_requests": True,
+            })
+
+    def test_spatial_exports_stay_read_only_for_available_and_rejected_graphs(self):
+        for check_id in ("C31", "C32"):
+            with self.subTest(check_id=check_id):
+                observations = list(cases_for(check_id))
+                self.assertTrue(observations)
+                for observed in observations:
+                    self.assertIs(observed["interaction"], True)
+                    self.assertIs(observed["no_writes"], True)
+                    self.assertIs(observed["backing_matches"], True)
+                    self.assertEqual(observed["forbidden_io"], 0)
+                    self.assertIs(observed["no_foreign_requests"], True)

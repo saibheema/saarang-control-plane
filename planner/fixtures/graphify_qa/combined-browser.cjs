@@ -1,3 +1,4 @@
+const {cameraObservation, painted} = require("./spatial-browser.cjs");
 const { chromium } = require("playwright");
 const input = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
 const origin = "http://127.0.0.1:" + input.port;
@@ -5,7 +6,7 @@ const origin = "http://127.0.0.1:" + input.port;
   const browser = await chromium.launch({args:["--no-sandbox","--no-zygote","--single-process",
     "--disable-dev-shm-usage","--disable-gpu","--renderer-process-limit=1"]});
   try {
-    const page = await browser.newPage({serviceWorkers:"block",acceptDownloads:true});
+    const page = await browser.newPage({viewport:{width:1280,height:800},serviceWorkers:"block",acceptDownloads:true});
     let blocked = 0;
     await page.route("**/*", route => {
       const r = route.request(), url = new URL(r.url());
@@ -31,6 +32,23 @@ const origin = "http://127.0.0.1:" + input.port;
     const actual = await graph.json();
     await button(input.node).click();
     const inspected = (await page.locator("[data-graph-inspector]").innerText()).includes(input.file);
+    await button("3D view").click();
+    const spatial = page.locator("svg[data-graph-3d]");
+    await spatial.waitFor();
+    const camera = await cameraObservation(page, spatial, name => button(name).click());
+    const selected = spatial.locator('[data-graph-node="beta"]');
+    await selected.press("Enter");
+    const inspector = page.locator("[data-graph-inspector]");
+    const incoming = spatial.locator('[data-graph-source="alpha"][data-graph-target="beta"]');
+    const outgoing = spatial.locator('[data-graph-source="beta"][data-graph-target="gamma"]');
+    const selection = await inspector.getByRole("heading",{name:"beta",exact:true}).isVisible()
+      && (await inspector.innerText()).includes(input.file)
+      && await incoming.getAttribute("data-graph-highlight") === "incoming"
+      && await outgoing.getAttribute("data-graph-highlight") === "outgoing"
+      && await painted(page, spatial, incoming) && await painted(page, spatial, outgoing);
+    await button("List view").click();
+    const listFallback = await button("beta").isVisible() && !await spatial.isVisible();
+
 
     const headers = {Authorization:"Bearer "+input.token};
     const request = async (params, auth=headers) => {
@@ -48,7 +66,10 @@ const origin = "http://127.0.0.1:" + input.port;
       browser_used_timeline_identity:query.get("job")===String(input.job) &&
         query.get("revision")===String(input.revision) && query.get("run")===input.run,
       installed_reader_exact_projection:graph.status()===200 && JSON.stringify(actual)===
-        JSON.stringify({availability:"available",nodes:[{id:input.node,file:input.file}],edges:[]}),
+        JSON.stringify(input.expected),
+      installed_reader_spatial_camera:camera.interaction && camera.metadata,
+      installed_reader_spatial_inspector_and_edges:selection,
+      installed_reader_spatial_list_fallback:listFallback,
       inspector_visible:inspected,
       wrong_revision_exact_unavailable:exactUnavailable(await request({revision:input.revision+1})),
       superseded_same_revision_run_unavailable:exactUnavailable(await request({run:input.olderRun})),

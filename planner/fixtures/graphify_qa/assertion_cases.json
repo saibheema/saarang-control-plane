@@ -23,5 +23,14 @@
   "A22": "test_dependency_graph_missing_symbol_attestation",
   "A23": "test_dependency_graph_symbol_attestation_mismatch",
   "A24": "test_dependency_graph_stale_run_response",
-  "A25": "test_dependency_graph_same_identity_refresh_response"
+  "A25": "test_dependency_graph_same_identity_refresh_response",
+  "C26": "test_dependency_graph_3d_renders_spatial_nodes_and_directed_edges",
+  "C27": "test_dependency_graph_3d_orbits_zooms_and_resets",
+  "C28": "test_dependency_graph_3d_selects_and_highlights_directed_edges",
+  "C29": "test_dependency_graph_3d_preserves_accessible_list_and_unavailable_states",
+  "C30": "test_dependency_graph_3d_fences_delayed_graph_updates",
+  "C31": "test_dependency_graph_3d_preserves_timeline_export_controls",
+  "C32": "test_dependency_graph_3d_handles_empty_graph",
+  "C33": "test_dependency_graph_3d_fences_stale_run",
+  "C34": "test_dependency_graph_3d_fences_same_identity_refresh"
 }
