@@ -30,6 +30,12 @@ jobs:
           TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres
       - run: docker build control-plane
       - run: python -m pip install -r planner/requirements.txt
+      - name: Verify Store and serializer acceptance in Docker
+        run: |
+          docker build -f infra/developer/Dockerfile --target saarang-dev -t saarang-developer:ci .
+          export SAARANG_TEST_DEVELOPER_IMAGE="$(docker image inspect --format '{{.Id}}' saarang-developer:ci)"
+          test -n "$SAARANG_TEST_DEVELOPER_IMAGE"
+          python -m unittest -v planner.test_tester.TesterTests.test_store_and_serializer_observations_in_docker
       - run: npm install --no-save --no-package-lock playwright@1.61.0
       - run: npx playwright install --with-deps chromium
       - run: python -m unittest discover -s planner -t . -v

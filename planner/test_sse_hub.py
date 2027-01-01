@@ -4,6 +4,7 @@ import threading
 import time
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 
 import psycopg
 
@@ -12,6 +13,31 @@ from . import trace
 
 @unittest.skipUnless(os.environ.get("SAARANG_PLANNER_DB"), "Requires SAARANG_PLANNER_DB")
 class EventHubTests(unittest.TestCase):
+    def test_reconnect_while_previous_listener_is_stopping(self):
+        hub = trace.EventHub(channel=f"saarang_test_{uuid4().hex[:12]}")
+        closed = threading.Event()
+        stopping = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        run = hub._run
+
+        def pause_before_exit(url, stop):
+            run(url, stop)
+            stopping.set()
+            release.wait(10)
+
+        # Keep the original thread alive after it has stopped listening.
+        with patch.object(hub, "_run", pause_before_exit):
+            with hub.subscribe("run", closed) as wait:
+                self.assertTrue(wait(3))
+        self.assertTrue(stopping.wait(3))
+        with hub.subscribe("run", closed) as wait:
+            release.set()
+            self.assertTrue(wait(3))
+            with psycopg.connect(os.environ["SAARANG_PLANNER_DB"], autocommit=True) as conn:
+                conn.execute("SELECT pg_notify(%s, %s)", (hub.channel, "run"))
+            self.assertTrue(wait(3))
+
     def test_shared_listener_fans_out_notify_to_matching_run_only(self):
         hub = trace.EventHub(channel=f"saarang_test_{uuid4().hex[:12]}")
         stop = threading.Event()

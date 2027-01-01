@@ -328,7 +328,8 @@ class EventHub:
         self._stop = threading.Event()
 
     def _ensure_listener(self, url):
-        if self._listener is not None and self._listener.is_alive() and self._listener_url == url:
+        if (self._listener is not None and self._listener.is_alive()
+                and not self._stop.is_set() and self._listener_url == url):
             return
         self._stop.set()
         self._stop = threading.Event()
