@@ -539,7 +539,9 @@ Include meaningful edge cases and negative controls. No code or developer tests.
 and expected is the exact JSON return value. For HTML/JS/CSS UI tasks without a browser profile, use
 driver="ui_asset" with inputs {"path": "<approved asset path>", "checks": ["substring", ...], "forbid": ["innerHTML", ...], "syntax_check": true|false}
 where expected matches {"present": {s: true}, "forbidden_absent": {s: true}, "syntax_ok": true} (syntax_ok only when syntax_check is true).
-CRITICAL: For driver="python" and driver="ui_asset", ALWAYS set absent=[], absent_or_null=[], and forbidden_text=[]. For the job_export profile use a complete synthetic snapshot
+CRITICAL: For driver="python" and driver="ui_asset", ALWAYS set absent=[], absent_or_null=[], and forbidden_text=[].
+For free-form non-empty text fields whose exact wording is not fixed by the contract (such as explanatory comments),
+use the sentinel string "__nonempty_str__" in expected instead of inventing verbatim prose. For the job_export profile use a complete synthetic snapshot
 as inputs. Use download for a real button click, reject for an alert and no download with expected
 {alerts:1,downloads:0}, or serializer for the production serializer independently of Playwright.
 For download and serializer expected is a nonempty subset of JSON fields with full ordered lists.
@@ -644,7 +646,8 @@ For a blocked suite, accepted may name independently validated unflagged checks 
 Never use legacy prose findings for a multi-check suite.
 Review the proposed fixtures before implementation. Compare every check with its approved
 given, when and expect. Check exact values, isolation, failure cases, public interfaces and
-the export_contract when supplied. Document expectations match object subsets and full ordered
+the export_contract when supplied. Note: "__nonempty_str__" in expected is a valid host matcher
+that asserts any non-empty trimmed string (use it for non-contracted explanatory prose like comments). Document expectations match object subsets and full ordered
 lists. Inspect driver_observations for checks made by the host on every execution. Verify that
 the selected driver covers each such assertion. exact requires the entire document. A reject
 observation counts alerts and downloads and enforces forbidden_text against the message
@@ -888,6 +891,8 @@ sys.exit(result.returncode)
 
 def matches_fields(actual, expected):
     """Check selected object fields, ordered collection length and exact scalar types."""
+    if expected == "__nonempty_str__":
+        return isinstance(actual, str) and bool(actual.strip())
     if isinstance(expected, dict):
         return isinstance(actual, dict) and all(
             key in actual and matches_fields(actual[key], value) for key, value in expected.items())
