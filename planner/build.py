@@ -22,9 +22,9 @@ from typing import Annotated, Literal, TypedDict
 from saarang import project
 
 from . import native_evidence
-from . import developer, images, impact, policy, reviewer, router, spec, tester, tools, versions
+from . import checklist, developer, images, impact, policy, reviewer, router, spec, tester, tools, versions
 from .memory import Memory
-from .trace import Trace, check_pause
+from .trace import Trace, check_pause, finished_evidence
 
 
 class TextEdit(BaseModel):
@@ -1021,24 +1021,85 @@ def correct_candidate(handoff, source, prior, response, failures):
                                           if updated[path] != source[path]})
 
 
-def resume_review(trace, handoff, attempt):
-    """Recover the rejected review for this exact proposal, without restoring rejected edits."""
+def resume_review(trace, handoff, attempt, source):
+    """Reopen native review evidence and the exact rejected candidate as data only."""
     row = trace.db.execute("""
-        SELECT r.id, r.details, p.details->>'candidate' AS candidate
+        SELECT r.id, r.reason, r.details, p.attempt, p.details->>'candidate' AS candidate
         FROM planner_steps p JOIN planner_steps r ON r.run_id=p.run_id AND r.task_id=p.task_id
-        WHERE p.run_id=%s AND p.task_id=%s AND p.step='implement' AND p.attempt=%s
-          AND r.id>p.id AND r.step='review' AND r.status='blocked' AND r.reason='changes_required'
+        WHERE p.run_id=%s AND p.task_id=%s AND p.step='implement' AND p.attempt<=%s
+          AND p.status='passed' AND r.id>p.id AND r.step='review' AND r.status='blocked'
+          AND r.details->>'candidate'=p.details->>'candidate'
+          AND NOT EXISTS (SELECT 1 FROM planner_steps later WHERE later.run_id=p.run_id AND later.task_id=p.task_id
+                          AND later.step='implement' AND later.id>p.id AND later.status='passed')
         ORDER BY r.id DESC LIMIT 1
-        """, (trace.run_id, handoff["task"], attempt)).fetchone()
+    """, (trace.run_id, handoff["task"], attempt)).fetchone()
     if not row:
         return None
+    if row["reason"] == "repeated_review_finding":
+        raise PermissionError("Repeated independent review finding; no further redraft")
+    native = finished_evidence(trace.db, trace.run_id, row["id"], "review", handoff["task"], "reviewer")
     details = row["details"]
-    if not row["candidate"] or details.get("candidate") != row["candidate"]:
-        raise PermissionError("Review attached to a different candidate")
-    verdict = reviewer.Verdict.model_validate({"findings": details["findings"]})
-    if not verdict.findings or any(f.path not in handoff["write_paths"] for f in verdict.findings):
-        raise PermissionError("Invalid review feedback")
-    return review_feedback(handoff, {"candidate": row["candidate"], "findings": verdict.model_dump()["findings"]})
+    findings = native["payload"].get("turn", {}).get("reply", {}).get("findings")
+    filename = details.get("review_repair_file")
+    binding = [trace.run_id, handoff, policy.digest(source), row["attempt"], row["candidate"], findings, filename]
+    if (row["reason"] != "changes_required" or not isinstance(filename, str)
+            or not re.fullmatch(r"[a-zA-Z0-9_-]+\.json", filename)
+            or details.get("review_inputs_digest") != policy.digest(binding)
+            or native["payload"].get("review_inputs_digest") != policy.digest(binding)
+            or findings != details.get("findings")):
+        raise PermissionError("Missing exact rejected review correction evidence")
+    scoped = review_feedback(handoff, {"candidate": row["candidate"], "findings": findings})
+    return {**scoped, "review_locations": [(item["path"], item["line"]) for item in findings],
+            "review_step": row["id"], "correction_file": filename, "attempt": row["attempt"]}
+
+
+def review_delta(handoff, source, prior, response, feedback):
+    changes = apply_edits(handoff, prior, response)
+    allowed = {}
+    for path, line in feedback["review_locations"]:
+        allowed.setdefault(path, set()).add(line - 1)
+    if not changes or not changes.keys() <= allowed.keys():
+        raise PermissionError("Review correction edits outside the flagged source")
+    for path, updated in changes.items():
+        opcodes = SequenceMatcher(None, prior[path].splitlines(keepends=True),
+                                  updated.splitlines(keepends=True), autojunk=False).get_opcodes()
+        touched = set()
+        for action, start, end, *_ in opcodes:
+            if action == "equal":
+                continue
+            permitted = allowed[path]
+            if ((start == end and not {start, start - 1} & permitted)
+                    or (start != end and not set(range(start,end)) <= permitted)):
+                raise PermissionError("Review correction changed an unflagged source line")
+            touched.update(permitted & ({start, start - 1} if start == end else set(range(start,end))))
+        if touched != allowed[path]:
+            raise PermissionError("Review correction did not address every cited source line")
+    if changes.keys() != allowed.keys():
+        raise PermissionError("Review correction omitted an affected path")
+    failures = [f for f in feedback["findings"] if "check_id" in f]
+    return correct_candidate(handoff, source, prior, response, failures)
+
+
+def preserve_review_rejection(trace, step, handoff, source, state, findings):
+    candidate = policy.digest(state["edits"])
+    attempt = state["attempt"]
+    if len(handoff["checks"]) != 1 and any(not item.get("check_id") for item in findings):
+        step.details["checklist_review"].update(disposition="unmapped", reason="exact_review_item_required")
+        step.finish("blocked", "unscoped_review_finding")
+        return
+    previous = trace.db.execute("""SELECT details FROM planner_steps WHERE run_id=%s AND task_id=%s
+                                    AND step='review' AND status='blocked' AND reason='changes_required'
+                                    ORDER BY id DESC LIMIT 1""", (trace.run_id, handoff["task"])).fetchone()
+
+    def signature(items):
+        return {(f["path"], f.get("check_id"), f.get("issue"), f["defect"].casefold().strip()) for f in items}
+
+    if previous and signature(findings) & signature(previous["details"].get("findings", [])):
+        step.finish("blocked", "repeated_review_finding")
+        return
+    filename = save_diagnostic(trace, handoff["task"], attempt, state["edits"], findings)
+    step.details.update(review_repair_file=filename, review_inputs_digest=policy.digest(
+        [trace.run_id, handoff, policy.digest(source), attempt, candidate, findings, filename]))
 
 
 class UnitManifestError(ValueError):
@@ -1463,7 +1524,13 @@ class Build:
             if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
                 AND step IN ('review','review_static') AND status='blocked' AND details->>'candidate'=%s""",
                 (self.run_id, task, receipt["candidate"])).fetchone():
-                raise PermissionError("Reviewer rejected this checkpoint")
+                attempt = db.execute("""SELECT count(*) AS used FROM planner_steps
+                                         WHERE run_id=%s AND task_id=%s AND step='implement'""",
+                                     (self.run_id, task)).fetchone()["used"]
+                if not resume_review(trace, handoff, attempt, source):
+                    raise PermissionError("Reviewer rejected this checkpoint")
+                step.finish("stopped", "checkpoint_rejected")
+                return None
             if (not set(edits) <= set(handoff["write_paths"]) or receipt["passed"] is not True
                     or receipt.get("source_digest") != policy.digest(source)
                     or receipt["candidate"] != policy.digest(edits)
@@ -1576,11 +1643,14 @@ class Build:
                                 preflight="Use the supplied failed candidate as the edit base. Return only changed "
                                           "fragments. Keep all passing methods and helpers intact. Only correct a "
                                           "failed check's own test when its expectation contradicts the contract.")
-                            step.details["correction_step"] = previous["step_id"]
+                            step.details["correction_step"] = previous.get("review_step", previous.get("step_id"))
                             delta = model.structured(Candidate, skill + "\nThis is a targeted correction. "
                                                      "Follow output_contract for retained tests and edit only "
                                                      "the failing behavior in source.", context, effort=route["effort"])
-                            response = correct_candidate(handoff, source, prior, delta, previous["failures"])
+                            if "review_step" in previous:
+                                response = review_delta(handoff, source, prior, delta, previous)
+                            else:
+                                response = correct_candidate(handoff, source, prior, delta, previous["failures"])
                         elif self.browser_profile == "job_export" and export_sections(handoff, source):
                             if self.reuse:
                                 response = reuse_export(model, skill, context, route["effort"], trace,
@@ -1598,6 +1668,10 @@ class Build:
                     except (project.InvalidModelOutput, ValidationError) as error:
                         return reject("invalid_model_response", model_rejections(error))
                     except EditError as error:
+                        if (state["previous"] and "review_step" in state["previous"]
+                                and error.rejection.code == "unchanged_edit"):
+                            step.finish("failed", "repeated_candidate")
+                            raise ValueError("repeated_candidate: reviewer correction made no change") from error
                         if error.rejection.code in ("ui_preflight", "method_preflight"):
                             prior_sections = context["prior_sections"]
                             step.details["preflight_failure"] = prior_sections["observation"]
@@ -1613,6 +1687,14 @@ class Build:
                         raise
                     try:
                         edits = apply_edits(handoff, source, response)
+                        if previous and "review_step" in previous:
+                            bound = checklist.load(db, self.run_id, handoff)
+                            # There is no per-AC source dependency closure for shared executable code.
+                            # Keep the previous artifact's untouched bytes, but reopen all dependent checks.
+                            step.details["checklist_review"] = checklist.review_entry(
+                                "code", handoff, bound, previous["candidate"], policy.digest(edits),
+                                reopened=[c["id"] for c in handoff["checks"]])
+                            step.details["checklist_review"]["source_review_step"] = previous["review_step"]
                         record = edit_record(handoff, source, response, edits)
                         step.details.update(candidate=record["candidate"], source_digest=record["source_digest"],
                                             input_digest=policy.digest([self.checksum, handoff, source]),
@@ -1636,6 +1718,7 @@ class Build:
 
             def verify(state):
                 self.check(db)
+                scoped = bool((state.get("previous") or {}).get("review_step"))
                 sandbox = {**handoff, "read_paths": sorted(set(source) | {self.test}),
                            "task_checks_only": self.browser_profile != "job_export", "unit_tests": state["units"]}
                 independent = None
@@ -1652,7 +1735,7 @@ class Build:
                     receipt = developer.verify_candidate(self.grants, sandbox, {**source, self.test: files[self.test]},
                                                          state["edits"], trace=trace, **options)
                 except subprocess.TimeoutExpired:
-                    if self.browser_profile != "job_export":
+                    if self.browser_profile != "job_export" or scoped:
                         raise
                     feedback = developer.resume_feedback(trace, task, state["attempt"], handoff)
                     if not feedback:
@@ -1668,6 +1751,8 @@ class Build:
                             except tester.BrowserFailure as error:
                                 step.details["failure"] = error.code
                                 step.finish("failed", "browser_" + error.code)
+                                if scoped:
+                                    raise ValueError("Scoped review correction failed browser verification") from error
                                 return {"retry": True, "previous": {
                                     "issue": "Independent Chromium verification failed before review. "
                                              "Correct the behavior and exercise the actual downloads.",
@@ -1682,6 +1767,8 @@ class Build:
                             with trace.step("test_behavior", task_id=task, candidate=receipt["candidate"],
                                             failed_check_ids=missing) as step:
                                 step.finish("failed", "source_only_tests")
+                            if scoped:
+                                raise ValueError("Scoped review correction failed browser verification")
                             return {"retry": True, "previous": {
                                 "issue": "The named tests assert on source text. Exercise the actual behavior.",
                                 "diagnostic": {"source_only_checks": missing, "candidate": receipt["candidate"]}}}
@@ -1697,6 +1784,8 @@ class Build:
                             step.finish("failed", "independent_acceptance_failed")
                             limit_issues(trace, handoff, step, sorted({
                                 "acceptance:" + item["check_id"] for item in independent["failures"]}))
+                        if scoped:
+                            raise ValueError("Scoped review correction failed independent acceptance")
                         return {"retry": True, "previous": resume_acceptance(trace, handoff, state["attempt"], suite)}
                     self.check_independent_receipt(db, handoff, receipt["candidate"], independent, "developer")
                     self.observe_developer(db, handoff, files, state["edits"], independent, receipt)
@@ -1706,6 +1795,8 @@ class Build:
                     return result
                 if receipt.get("status") == "stopped":
                     raise ValueError("Candidate stopped: " + receipt["reason"])
+                if scoped:
+                    raise ValueError("Scoped review correction failed the protected test suite")
                 evidence = developer.retry_diagnostic(trace, task, receipt["candidate"],
                                                       len(handoff["checks"]) + len(state["units"]))
                 if self.browser_profile == "job_export" and browser_failure(evidence["diagnostic"]):
@@ -1752,15 +1843,19 @@ class Build:
                 verdict = reviewer.review(db, self.run_id, self.quality["reviewer"],
                                           *self.instructions["reviewer"], handoff, source,
                                           state["edits"], state["receipt"],
-                                          impact_review=self.review_packet(files, state["edits"]))
+                                          impact_review=self.review_packet(files, state["edits"]),
+                                          preserve_rejection=lambda step, findings: preserve_review_rejection(
+                                              trace, step, handoff, source, state, findings))
                 if not verdict["passed"]:
                     # A tested candidate is provisional. A rejected one must never be restored.
                     db.execute("DELETE FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
                                (self.run_id, task))
                     if state.get("attempt", attempts) >= handoff["max_attempts"]:
                         raise ValueError("Reviewer requested changes. Task exhausted its candidate attempts.")
-                    return {"retry": True, "attempt": state.get("attempt", attempts),
-                            "previous": review_feedback(handoff, verdict, state["edits"])}
+                    previous = resume_review(trace, handoff, state.get("attempt", attempts), source)
+                    if not previous:
+                        raise ValueError("No authenticated line-scoped review correction")
+                    return {"retry": True, "attempt": state.get("attempt", attempts), "previous": previous}
                 result = {"edits": state["edits"], "receipt": {**state["receipt"], "review": verdict}}
                 self.checkpoint(db, handoff, source, result)
                 return result
@@ -1779,9 +1874,15 @@ class Build:
             graph.add_conditional_edges("review", lambda s: "route" if s["retry"] else END, ["route", END])
             previous = None
             if attempts and not saved:
-                previous = (resume_review(trace, handoff, attempts)
-                            or resume_acceptance(trace, handoff, attempts, suite)
-                            or developer.resume_feedback(trace, task, attempts, handoff))
+                previous = resume_review(trace, handoff, attempts, source)
+                if previous is None:
+                    latest = db.execute("""SELECT details FROM planner_steps WHERE run_id=%s AND task_id=%s
+                                           AND step='implement' AND status='passed' ORDER BY id DESC LIMIT 1""",
+                                        (self.run_id, task)).fetchone()
+                    if latest and latest["details"].get("checklist_review", {}).get("source_review_step"):
+                        raise ValueError("Scoped review correction has no verified restart checkpoint")
+                    previous = (resume_acceptance(trace, handoff, attempts, suite)
+                                or developer.resume_feedback(trace, task, attempts, handoff))
             result = graph.compile().invoke({**saved, "attempt": attempts, "retry": False} if saved else
                                             {"attempt": attempts, "previous": previous},
                                             {"recursion_limit": 4 * handoff["max_attempts"] + 2})
@@ -2072,6 +2173,11 @@ class Build:
                 checks = host_walkthrough.observe(self.db, self.run_id, self.spec, candidate, files)
                 self.check(self.db)
                 result["host_acceptance"] = checks
+                step.details["checklist_review"] = {"version": 1, "lane": "host_acceptance",
+                    "plan": self.checksum, "items": [{"check": item["check"], "candidate": candidate,
+                        "owner": "Human Review", "status": item["status"],
+                        "reason": item.get("reason", "independent_host_observation"),
+                        "evidence": item.get("step")} for item in checks]}
                 if any(check["status"] != "PASS" for check in checks):
                     result["status"] = "human_review"
                     failed = any(check["status"] == "FAIL" for check in checks)

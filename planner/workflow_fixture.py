@@ -218,7 +218,10 @@ class WorkflowFixture(unittest.TestCase):
         if schema == "Candidate" and "edits" in answer:
             source = request["data"]["source"]
             changes = {}
+            scoped = (request["data"].get("failed_candidate") or {}).get("review_step")
             for path, text in answer["edits"].items():
+                if scoped and source.get(path) == text:
+                    continue
                 if path not in source:
                     changes[path] = [{"before": "outside scope", "after": text}]
                     continue
@@ -231,6 +234,9 @@ class WorkflowFixture(unittest.TestCase):
                         before = original
                     after = before + text[len(original):]
                 changes[path] = [{"before": before, "after": after}]
+            if scoped and not changes and answer["edits"]:
+                path, text = next(iter(answer["edits"].items()))
+                changes[path] = [{"before": text, "after": text}]
             answer = {key: value for key, value in answer.items() if key != "unit_tests"}
             answer["edits"] = changes
         events = [{"item": {"type": "agent_message", "text": json.dumps(answer)}},

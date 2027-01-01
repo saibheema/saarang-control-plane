@@ -40,11 +40,84 @@ class AcceptancePlan(BaseModel):
     cases: list[AcceptanceCase] = Field(min_length=1, max_length=80)
 
 
+class FixtureFinding(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    check_id: str
+    case: str | None = None
+    issue: Literal["incorrect_expectation", "missing_variant", "wrong_driver", "unexecutable", "other"]
+    reason: str = Field(min_length=10, max_length=500)
+
+
 class AcceptanceReview(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     status: Literal["pass", "block"]
     checks: list[str]
-    findings: list[str] = Field(max_length=10)
+    findings: list[FixtureFinding | str] = Field(max_length=10)
+    accepted: list[str] = Field(default_factory=list, max_length=100)
+
+
+def fixture_flags(review, cases, handoff):
+    assigned = {check["id"] for check in handoff["checks"]}
+    authored = {case["name"]: case["check_id"] for case in cases}
+    targets, seen = {}, set()
+    for finding in review.findings:
+        # Older single-check runs are unambiguous. Do not guess from prose on multi-check tasks.
+        if isinstance(finding, str):
+            if len(assigned) != 1:
+                raise ValueError("Fixture findings require the exact approved check ID")
+            key, name, issue = next(iter(assigned)), None, "reviewed_fixture_defect"
+        else:
+            key, name, issue = finding.check_id, finding.case, finding.issue
+        if key not in assigned or (name is not None and authored.get(name) != key):
+            raise ValueError("Fixture finding is outside the authored check or case")
+        if (key,name) in seen or (key in targets and (name is None or None in targets[key]["cases"])):
+            raise ValueError("Duplicate or overlapping fixture findings")
+        seen.add((key,name))
+        targets.setdefault(key, {"cases": [], "issue": issue})["cases"].append(name)
+    if (len(set(review.accepted)) != len(review.accepted)
+            or not set(review.accepted) <= assigned - targets.keys()):
+        raise ValueError("Fixture sign-off conflicts with flagged scope")
+    return targets
+
+
+def fixture_correction(previous, revised, targets, *, ordered=False):
+    def encode(case):
+        return json.dumps(case, separators=(",", ":"), allow_nan=False) if ordered else policy.digest(case)
+
+    def editable(case):
+        selection = targets.get(case["check_id"])
+        return selection and (None in selection["cases"] or case["name"] in selection["cases"])
+
+    old = {case["name"]: case for case in previous}
+    new = {case["name"]: case for case in revised}
+    if (len(old) != len(previous) or len(new) != len(revised) or not old.keys() <= new.keys()
+            or [c["name"] for c in revised if c["name"] in old] != list(old)):
+        raise ValueError("Fixture correction must preserve exact existing identities and order")
+    changed = set()
+    for name, case in new.items():
+        original = old.get(name)
+        # A new variant is allowed only against an explicit whole-check finding.
+        if original is None:
+            if case["check_id"] not in targets or None not in targets[case["check_id"]]["cases"]:
+                raise ValueError("Fixture correction added an unflagged case")
+            changed.add(case["check_id"])
+        elif encode(original) != encode(case):
+            if original["check_id"] != case["check_id"] or not editable(original):
+                raise ValueError("Fixture correction changed an unflagged case")
+            changed.add(case["check_id"])
+    if changed != set(targets) or any(
+            name is not None and encode(old[name]) == encode(new[name])
+            for item in targets.values() for name in item["cases"]):
+        raise ValueError("Fixture correction did not change each flagged item")
+
+
+def fixture_audit(bound, cases, suite):
+    if not bound:
+        return []
+    return [{"check": row["check_id"], "name": row["name"],
+             "parent": bound["parents"][row["check_id"]],
+             "child": policy.digest([bound["parents"][row["check_id"]], row["name"]]),
+             "case_digest": policy.digest(row), "suite": suite} for row in cases]
 
 
 def accepts(case, actual):
@@ -290,6 +363,18 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
         if (rows[2]["details"].get("revises") != rows[1]["id"] or current["digest"] == first["digest"]
                 or current.get("rejected")):
             raise PermissionError("Independent test design correction failed")
+        if first["targets"] is not None:
+            expected = fixture_repair_pin(run_id, rows[2]["spec_hash"], handoff, first)
+            if (rows[2]["details"].get("review_inputs_digest") != expected
+                    or rows[2]["payload"].get("review_inputs_digest") != expected):
+                raise PermissionError("Missing bound fixture correction")
+            try:
+                fixture_correction(first["cases"], current["authored_cases"], first["targets"],
+                                   ordered=browser == "job_export")
+            except ValueError as error:
+                raise PermissionError("Changed scoped fixture correction") from error
+        current["correction_review"] = {"rejection": first["rejected"], "prior_suite": first["digest"],
+                                        "targets": first["targets"], "retained_reviewed": first["accepted"]}
     elif len(rows) > 2:
         raise PermissionError("Cannot replace an approved independent test design")
     else:
@@ -308,6 +393,11 @@ def acceptance_snapshot(db, run_id, handoff, browser, *, allow_pending=False):
                         or authored["payload"].get("checklist") != expected):
                     raise PermissionError("Independent suite checklist attestation changed")
     return current
+
+
+def fixture_repair_pin(run_id, spec_hash, handoff, previous):
+    return policy.digest([run_id, spec_hash, handoff, previous["rejected"], previous["digest"],
+                          previous["targets"], previous["accepted"]])
 
 
 def acceptance_digest(run_id, spec_hash, handoff, fixtures, *, ordered):
@@ -349,16 +439,17 @@ def reviewed_design(rows, run_id, handoff, browser):
         raise PermissionError("Independent test review does not match the approved suite")
     if len(rows) == 1:
         return {"digest": digest, "cases": plan.model_dump()["cases"], "pending": True,
-                "revises": design["details"].get("revises")}
+                "revises": design["details"].get("revises"), "authored_cases": reply["cases"]}
     review = rows[1]
     verdict = AcceptanceReview.model_validate(review["payload"]["turn"]["reply"])
     checks = [c["id"] for c in handoff["checks"]]
     if review["status"] == "blocked" and verdict.status == "block" and verdict.findings:
-        return {"digest": digest, "rejected": review["id"], "findings": verdict.findings,
-                "cases": reply["cases"]}
+        return {"digest": digest, "rejected": review["id"], "findings": verdict.model_dump()["findings"],
+                "cases": reply["cases"], "targets": (fixture_flags(verdict, reply["cases"], handoff)
+                        if review["payload"].get("checklist_review") else None), "accepted": verdict.accepted}
     if review["status"] != "passed" or verdict.status != "pass" or verdict.findings or verdict.checks != checks:
         raise PermissionError("Independent test review does not match the approved suite")
-    return {"digest": digest, "cases": plan.model_dump()["cases"], "design_step": design["id"]}
+    return {"digest": digest, "cases": plan.model_dump()["cases"], "design_step": design["id"], "authored_cases": reply["cases"]}
 
 
 class InvalidFixture(ValueError):
@@ -424,8 +515,11 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
         data["required_coverage"] = coverage_inventory(required)
     trace = Trace(db, run_id)
     if saved and saved.get("rejected"):
+        if saved["targets"] is None:
+            raise PermissionError("Independent test design needs a new review with explicit correction scope")
         details["revises"] = saved["rejected"]
-        data["correction"] = {"findings": saved["findings"], "previous_cases": saved["cases"]}
+        data["correction"] = {"findings": saved["findings"], "previous_cases": saved["cases"],
+                              "targets": saved["targets"], "prior_suite": saved["digest"]}
     elif saved:
         data["fixtures"] = {"cases": saved["cases"]}
         details["suite_digest"] = saved["digest"]
@@ -433,6 +527,8 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
             details["checklist"] = checklist.mark(bound, saved["cases"], saved["digest"])
         if saved.get("revises"):
             details["revises"] = saved["revises"]
+        if saved.get("correction_review"):
+            data["correction_review"] = saved["correction_review"]
     for role, stage in (("tester", "test_plan"), ("reviewer", "test_plan_review")):
         if saved and saved.get("pending") and role == "tester":
             continue
@@ -457,6 +553,9 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
                                    "Use the supplied public contract and independent synthetic examples. "
                                    "Do not return an error field, a question or prose."}
             if role == "tester":
+                if saved and saved.get("rejected"):
+                    skill += (" Keep all unflagged cases byte-equivalent and preserve names and order. "
+                              "Only change the explicitly flagged cases or add a variant under a whole-check flag.")
                 if browser == "graphify_metadata":
                     skill += (" Copy each fixed_observer_cases contract exactly. Only the case name, "
                               "defect and counterexample are authored; never replace the fixed driver.")
@@ -496,11 +595,25 @@ For EVERY case, describe one plausible implementation defect in defect. Supply w
 the concrete synthetic JSON result that defect would produce on these exact inputs. Keep
 unrelated values correct. It must fail the same comparison as the actual result would.
 For browser or serializer cases use an object. Include kind on every displayed journal event.
-On correction, resolve each review finding and retain valid fixtures. Return the complete revised set.
+On correction, retain each unflagged fixture exactly while resolving the scoped findings.
+Return the complete revised set in the same order, appending only explicitly authorized variants.
 """, context, effort="high")
                 ordered = browser == "job_export"
                 if ordered:
                     step.turn["ordered_reply"] = plan.model_dump_json()
+                if saved and saved.get("rejected"):
+                    step.details["review_inputs_digest"] = fixture_repair_pin(run_id, spec_hash, handoff, saved)
+                    try:
+                        fixture_correction(saved["cases"], plan.model_dump()["cases"], saved["targets"], ordered=ordered)
+                    except ValueError as error:
+                        step.finish("failed", "invalid_scoped_fixture_correction")
+                        raise ValueError("Independent test design correction rejected: " + str(error)) from error
+                    step.details["checklist_review"] = checklist.review_entry(
+                        "test_design", handoff, bound, saved["digest"], None,
+                        reopened=saved["targets"],
+                        retained={c["id"] for c in handoff["checks"]} - saved["targets"].keys())
+                    step.details["checklist_review"]["retained_reviewed"] = saved["accepted"]
+                    step.details["checklist_review"]["source_review_step"] = saved["rejected"]
                 try:
                     validate_acceptance(plan, handoff, browser)
                     if browser == "job_export":
@@ -521,6 +634,10 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                     raise ValueError("Independent test design repeated a rejected suite")
                 names = [case.name for case in plan.cases]
                 step.details.update(suite_digest=details["suite_digest"], case_ids=names, rejected_controls=names)
+                if "checklist_review" in step.details:
+                    audit = step.details["checklist_review"]
+                    audit["after"] = details["suite_digest"]
+                    audit["children"] = fixture_audit(bound, data["fixtures"]["cases"], details["suite_digest"])
                 if bound:
                     details["checklist"] = checklist.mark(bound, data["fixtures"]["cases"], details["suite_digest"])
                     step.details["checklist"] = details["checklist"]
@@ -540,9 +657,15 @@ On correction, resolve each review finding and retain valid fixtures. Return the
                     ]
                     context["fixtures"] = {"cases": [case for case in data["fixtures"]["cases"]
                                                       if case["name"] not in names]}
+                if "correction_review" in context or "correction" in context:
+                    skill += (" Assess the exact correction against the previous findings. "
+                              "Do not treat unchanged, individually reviewed fixtures as rewritten. "
+                              "Report genuinely new failures rather than manufacturing a pass.")
                 review = model.structured(AcceptanceReview, skill + """
-This is test_plan_review. There is no candidate yet. Give actionable findings by fixture and
-check ID, with a concrete counterexample and expected result, without file or line references.
+This is test_plan_review. There is no candidate yet. Give structured findings with the exact
+check_id, case name (null only for a whole-check gap), issue and concrete reason.
+For a blocked suite, accepted may name independently validated unflagged checks only.
+Never use legacy prose findings for a multi-check suite.
 Review the proposed fixtures before implementation. Compare every check with its approved
 given, when and expect. Check exact values, isolation, failure cases, public interfaces and
 the export_contract when supplied. Document expectations match object subsets and full ordered
@@ -563,10 +686,34 @@ wrong_output on the same inputs and differs on the required behavior. Reject unr
 or arbitrary differences. Return checks in handoff order. Pass only with an empty findings list.
 """, context, effort="high")
                 if review.status == "block" and review.findings:
+                    plan_cases = [case for case in data["fixtures"]["cases"]
+                                  if case["name"] not in {case.name for case in
+                                      ([*export_controls(handoff, data["planner_stages"], complete=True), *required]
+                                       if browser == "job_export" else [])}]
+                    try:
+                        targets = fixture_flags(review, plan_cases, handoff)
+                    except ValueError as error:
+                        step.details["checklist_review"] = {
+                            "version": 1, "lane": "test_design", "task": task, "owner": "tester",
+                            "before": details["suite_digest"], "disposition": "unmapped",
+                            "reason": "exact_fixture_target_required",
+                        }
+                        step.finish("failed", "unscoped_test_quality")
+                        raise ValueError("Independent test design review lacks unique authorized targets") from error
+                    flags = {key: item["issue"] for key,item in targets.items()}
+                    audit = checklist.review_entry("test_design", handoff, bound, details["suite_digest"],
+                                                   None, flagged=flags, accepted=review.accepted)
+                    audit["target_cases"] = {key: item["cases"] for key,item in targets.items()}
+                    audit["children"] = fixture_audit(bound, data["fixtures"]["cases"], details["suite_digest"])
+                    step.details["checklist_review"] = audit
                     step.details["finding_count"] = len(review.findings)
                     step.finish("blocked", "test_quality")
                 elif review.status == "pass" and not review.findings and review.checks == [c["id"] for c in handoff["checks"]]:
                     step.details["decision"] = "pass"
+                    step.details["checklist_review"] = checklist.review_entry(
+                        "test_design", handoff, bound, details["suite_digest"], details["suite_digest"], accepted=review.checks)
+                    step.details["checklist_review"]["children"] = fixture_audit(
+                        bound, data["fixtures"]["cases"], details["suite_digest"])
                 else:
                     raise InvalidFixture("Return ordered assigned IDs and no findings for pass, or actionable findings for block")
             check()
@@ -1851,6 +1998,21 @@ def run_acceptance(db, run_id, grants, handoff, files, candidate, stage, *, evid
             results.append(result)
         digest = policy.digest([step.step_id, stage, candidate, suite["digest"], results])
         step.details.update(results=results, results_digest=digest, design_step=suite["design_step"])
+        if bound:
+            by_name = {item["case"]: item for item in results}
+            rows = fixture_audit(bound, suite["cases"], suite["digest"])
+            for row in rows:
+                item = by_name[row["name"]]
+                if item["passed"]:
+                    status, why = "PASS", "observed_exact_expected"
+                elif "error" in item["observed"]:
+                    status, why = "NOT TESTED", "execution_unavailable"
+                else:
+                    status, why = "FAIL", "independent_assertion_failed"
+                row.update(status=status, reason=why, evidence=digest)
+            step.details["checklist_review"] = {"version": 1, "lane": "acceptance", "gate": stage,
+                                                "task": handoff["task"], "plan": bound["plan"],
+                                                "children": rows}
         if evidence_base is not None:
             binding = native_evidence.diagnostic(step.details, "native_binding", lambda:
                 native_evidence.scope(db, run_id, evidence_base, files, grants))

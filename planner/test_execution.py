@@ -384,9 +384,12 @@ class Execution(WorkflowFixture):
         if schema == "Verdict":
             self.review_count += 1
             self.assertEqual(len(data["receipt"]["browser"]["downloads"]), 3)
-            return {"findings": [{"path": UI, "line": 323, "defect": "Remove the provisional marker.",
-                                  "issue": "regression", "check_id": "A01"}]
-                    if self.reject_first and self.review_count == 1 else []}
+            if self.reject_first and self.review_count == 1:
+                lines = data["edits"][UI].splitlines()
+                line, = [i for i, text in enumerate(lines, 1) if text.strip() == "// Provisional fixture"]
+                return {"findings": [{"path": UI, "line": line, "defect": "Remove the provisional marker.",
+                                      "issue": "regression", "check_id": "A01"}]}
+            return {"findings": []}
         if schema == "Scenarios":
             self.assertIn("saarang_browser.py", data["interfaces"])
             return {"source": """import unittest

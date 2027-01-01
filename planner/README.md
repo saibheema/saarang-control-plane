@@ -1007,3 +1007,34 @@ fixture episode and checkpoint evidence. A wrong rendered observation is FAIL;
 unavailable tooling or evidence is NOT TESTED. Neither clears Human Review or
 Delivery. There is no receipt import or new executor/grant, and ordinary
 approval and release checks still apply.
+
+### Scoped independent-review corrections
+
+An inline Plan Review repair needs an exact acceptance text field or decision
+citation for every finding. Only those fields may change; an unscoped finding
+ends the inline lane and can use the existing host-owned structured repair
+workflow. That workflow still requires fresh scope/source/policy checks,
+independent review and separate named-owner exact-plan approval.
+
+Test design findings identify the assigned check and either an authored case
+or a whole-check gap. The host retains original case names, order and exact
+unflagged fixtures, including observable Export member order. A replacement
+suite is checked again against the original sealed finding and suite. Any
+individually accepted, unchanged fixtures retain their lineage; implementation
+still requires a complete independent suite review. Immutable host controls
+remain separate, not writable fixture cases.
+
+Code Review correction reopens a private snapshot bound to the exact independently
+rejected candidate and accepts only an anchored delta at its cited locations.
+A repeated, unscoped or unauthenticated rejection is not a license to redraft.
+The old rejected snapshot cannot become a restorable checkpoint. Unchanged
+bytes alone do not establish a new candidate PASS. Shared or unproven task
+dependencies reopen conservatively, and the existing candidate, impact,
+security and full QA gates run again.
+
+The already authorized per-run event stream carries item/checklist projections
+with approved references, append-only evidence fingerprints, recorded roles and
+timestamps, and separate review dispositions versus execution outcomes. Model
+turns and raw rejected edits stay private. A dependency NA is not a test PASS;
+missing execution remains NOT TESTED and never supplies sign-off. Required host
+acceptance still holds delivery independently.

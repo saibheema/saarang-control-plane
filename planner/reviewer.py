@@ -6,7 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from saarang import project
 
-from . import impact, policy, tools
+from . import checklist, impact, policy, tools
 from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
@@ -142,7 +142,8 @@ def inspect_tests(source, edits, handoff):
     return findings
 
 
-def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt, *, impact_review):
+def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt, *, impact_review,
+           preserve_rejection=None):
     task = handoff["task"]
     trace = Trace(db, run_id)
     trace.memory = Memory(db, run_id, "reviewer", task_id=task)
@@ -240,6 +241,9 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
                              "line": f.line if f.path in limits and f.line <= limits[f.path] else None}
                             for f in verdict.findings]}}
             assigned = {c["id"] for c in handoff["checks"]}
+            if len({policy.digest(item) for item in findings}) != len(findings):
+                step.finish("blocked", "duplicate_review_finding")
+                raise PermissionError("Duplicate independent review finding")
             if any((f.check_id is not None and f.check_id not in assigned) or
                    (receipt.get("browser") and (not f.check_id or f.issue == "other"))
                    for f in verdict.findings):
@@ -252,7 +256,22 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
             if retry and state["correction"].get("previous_findings") and not findings:
                 raise ValueError("Corrected review dropped all previously reported defects")
             step.details["findings"] = findings
+            bound = checklist.load(db, run_id, handoff) if preserve_rejection else None
             if findings:
+                if preserve_rejection:
+                    flags = {f["check_id"]: f["issue"] for f in feedback(handoff, findings, edits)
+                             if f.get("check_id")}
+                    if not flags and len(assigned) == 1:
+                        flags[next(iter(assigned))] = findings[0]["issue"]
+                    audit = checklist.review_entry("code", handoff, bound, digest, None, flagged=flags)
+                    audit["locations"] = [{"path": f["path"], "line": f["line"], "issue": f["issue"]}
+                                          for f in findings]
+                    audit["dependency_paths"] = inventory["paths"]
+                    audit["dependency_rule"] = "reopen_shared_task_without_proven_independent_closure"
+                    step.details["checklist_review"] = audit
+                    preserve_rejection(step, findings)
+                    if step.reason in ("repeated_review_finding", "unscoped_review_finding"):
+                        return {"findings": findings, "retry": False, "model": model.name}
                 step.finish("blocked", "changes_required")
                 return {"findings": findings, "retry": False, "model": model.name}
             evidence = [item.model_dump() for item in verdict.impact_evidence]
@@ -265,6 +284,17 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
             proof = {"inventory_digest": inventory_digest, "evidence_digest": policy.digest(evidence),
                      "step_id": step.step_id}
             step.details["impact_review"] = proof
+            if preserve_rejection:
+                audit = checklist.review_entry("code", handoff, bound, digest, digest, accepted=assigned)
+                audit["dependency_paths"] = inventory["paths"]
+                audit["evidence"] = proof["evidence_digest"]
+                audit["dependency_not_applicable"] = [
+                    {"path": row["path"], "variant": item["id"], "status": "NA",
+                     "reason": "independently_validated_dependency_not_applicable",
+                     "evidence": proof["evidence_digest"]}
+                    for row in evidence for item in row["variants"] if item["outcome"] == "not_applicable"
+                ][:128]
+                step.details["checklist_review"] = audit
             return {"findings": [], "retry": False, "model": model.name, "impact_receipt": proof}
 
     graph = StateGraph(State)

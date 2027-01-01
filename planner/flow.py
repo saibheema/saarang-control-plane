@@ -35,6 +35,8 @@ class State(TypedDict, total=False):
     draft_error: str
     repaired: bool
     review_repaired: bool
+    review_targets: list[dict]
+    scoped_draft: bool
     repair_lineage: dict
     repair_resolutions: list[dict]
 
@@ -207,7 +209,9 @@ class Planner:
         if handoff:
             skill += "\n" + self.instructions("review")
             skill += (" Return repair for issues the planner can resolve from the supplied evidence, "
-                      "including incorrect citations. Give precise correction instructions. Use clarify "
+                      "including incorrect citations. Give precise correction instructions. For an inline repair "
+                      "attach each one-based finding to targets with path [acceptance, exact check ID, given|when|expect] "
+                      "or [decisions, zero-based row, source]. Do not guess ambiguous targets. Use clarify "
                       "only when an owner decision is missing. The corrected draft must pass this review.")
         data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
         if self.repair:
@@ -239,9 +243,14 @@ class Planner:
         review = self.model_call(name, method, skill, data)
         if handoff and self.repair:
             from .draft_repair import next_rejection
+            from .trace import active_step
 
             lineage = self.repair.lineage()
             reason = next_rejection(review, lineage)
+            audit = self.repair.review_audit(review)
+            audit["decision"] = reason or review.status
+            if (step := active_step.get()) is not None:
+                step.details["checklist_review"] = audit
             if reason:
                 return {"review": "block", "repair_lineage": lineage,
                         "result": {"status": "blocked", "reason": reason, "findings": review.findings}}
@@ -253,7 +262,24 @@ class Planner:
             if not handoff or state.get("review_repaired"):
                 return {"review": "block", "result": {"status": "blocked", "reason": "review_repair_limit",
                                                      "findings": review.findings}}
-            return {"review": "repair", "review_repaired": True, "questions": [],
+            from .draft_repair import inline_targets
+            from .trace import active_step
+
+            step = active_step.get()
+            try:
+                targets = inline_targets(state["draft"], review)
+            except ValueError:
+                step.details["checklist_review"] = {"version": 1, "lane": "plan",
+                    "before": policy.digest(state["draft"]), "disposition":"unmapped",
+                    "findings": [policy.digest(f) for f in review.findings],
+                    "reason": "exact_field_binding_required", "owner": "planner"}
+                return {"review": "block", "result": {"status": "blocked", "reason": "review_repair_limit",
+                                                     "findings": review.findings}}
+            step.details["checklist_review"] = {"version": 1, "lane": "plan",
+                "before": policy.digest(state["draft"]), "disposition": "flagged",
+                "targets": targets, "owner": "planner", "reason": "independent_plan_review_finding",
+                "requested": "Correct only the exact fields identified by the independent Reviewer."}
+            return {"review": "repair", "review_repaired": True, "questions": [], "review_targets": targets,
                     "draft_error": "\n".join(review.findings)}
         outcome = {"review": review.status, "questions": review.findings}
         if handoff and self.repair and review.status == "pass":
@@ -423,8 +449,25 @@ class Planner:
                               "exactly as registered.")
         if state.get("draft_error"):
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
+        targets = state.get("review_targets")
+        if targets:
+            context["exact_repair_targets"] = targets
+            skills.append("Change only the exact flagged fields in previous_draft. Keep all other structured values unchanged.")
         draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)
-        return {"draft": draft.model_dump(), "questions": draft.questions, "draft_error": ""}
+        proposed = draft.model_dump()
+        if targets:
+            from .draft_repair import inline_delta
+            from .trace import active_step
+
+            try:
+                inline_delta(state["draft"], proposed, targets)
+            except ValueError as error:
+                return {"result": {"status": "blocked", "reason": "unscoped_draft_correction", "issue": str(error)}}
+            active_step.get().details["checklist_review"] = {"version": 1, "lane": "plan", "owner": "planner",
+                "before": policy.digest(state["draft"]), "after": policy.digest(proposed), "targets": targets,
+                "disposition": "exact_delta_pending_review"}
+        return {"draft": proposed, "questions": draft.questions, "draft_error": "",
+                "review_targets": [], "scoped_draft": bool(targets)}
 
     def clarify(self, state):
         self.check()
@@ -467,7 +510,7 @@ class Planner:
         try:
             order = self.validate_structure(state, draft)
         except ValueError as error:
-            if self.repair or state.get("repaired"):
+            if self.repair or state.get("scoped_draft") or state.get("repaired"):
                 return {"result": {"status": "blocked", "reason": "invalid_draft", "issue": str(error)}}
             return {"draft_error": str(error), "repaired": True}
         return {"task_order": order}
@@ -748,8 +791,9 @@ class Planner:
         if self.request.layer:
             flow.add_conditional_edges("assess", lambda s: "clarify" if s["questions"] else "draft",
                                        ["clarify", "draft"])
-        flow.add_conditional_edges("draft", lambda s: "clarify" if s["questions"] else "check_draft",
-                                   ["clarify", "check_draft"])
+        flow.add_conditional_edges("draft", lambda s: END if s.get("result") else
+                                   "clarify" if s["questions"] else "check_draft",
+                                   [END, "clarify", "check_draft"])
         flow.add_conditional_edges("check_draft", lambda s: END if s.get("result") else
                                    "draft" if s.get("draft_error") else "handoff_review",
                                    [END, "draft", "handoff_review"])
