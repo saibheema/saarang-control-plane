@@ -129,7 +129,8 @@ def inspect_tests(source, edits, handoff):
             if node.name in methods:
                 findings.append({"path": path, "line": node.lineno, "defect": "Duplicate test " + node.name})
             methods[node.name] = node
-        required = {check.get("test_case") for check in handoff["checks"] if check["test_file"] == path}
+        required = {check["test_case"].rsplit(".", 1)[-1] for check in handoff["checks"]
+                    if check["test_file"] == path and check.get("test_case")}
         for name in sorted(required - methods.keys() - {None}):
             findings.append({"path": path, "line": 1, "defect": "Missing required test " + name})
         for node in ast.walk(old):

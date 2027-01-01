@@ -378,7 +378,7 @@ def preserve_baseline(handoff, source, edits):
 def discover_units(handoff, source, edits):
     """Derive every new unittest method, with no model-supplied manifest or inferred pass."""
     checks = handoff["checks"]
-    assigned = {(c["test_file"], c["test_case"]): i for i, c in enumerate(checks)}
+    assigned = {(c["test_file"], c["test_case"].rsplit(".", 1)[-1]): i for i, c in enumerate(checks)}
     paths = sorted({path for path, _ in assigned})
     units = []
     for path in paths:

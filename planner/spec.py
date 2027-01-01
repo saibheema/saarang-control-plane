@@ -28,7 +28,7 @@ class Acceptance(Record):
     when: Detail
     expect: Detail
     test_file: Text
-    test_case: Text
+    test_case: str = Field(pattern=r"^([A-Za-z_][A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]{1,120}$")
 
 
 class Metric(Record):
