@@ -257,14 +257,21 @@ def read_planner_runs(scope, jobs):
         run_rows = db.execute("""
             SELECT id, request_id, revision, status, paused, approved_by, spec,
                    created_at::text AS created_at, updated_at::text AS updated_at
-            FROM planner_runs WHERE scope=%s ORDER BY updated_at DESC LIMIT 100
+            FROM planner_runs WHERE scope=%s ORDER BY updated_at DESC LIMIT 200
         """, (scope,)).fetchall()
-        for row in run_rows:
-            steps = db.execute("""
-                SELECT id, step, task_id, attempt, status, reason, details,
+        # Single batched query for all steps across runs (eliminates N+1 per-run queries).
+        run_ids = [row["id"] for row in run_rows]
+        steps_by_run = {}
+        if run_ids:
+            all_steps = db.execute("""
+                SELECT id, run_id, step, task_id, attempt, status, reason, details,
                        started_at::text AS started_at, finished_at::text AS finished_at
-                FROM planner_steps WHERE run_id=%s ORDER BY id
-            """, (row["id"],)).fetchall()
+                FROM planner_steps WHERE run_id = ANY(%s) ORDER BY run_id, id
+            """, (run_ids,)).fetchall()
+            for step in all_steps:
+                steps_by_run.setdefault(step["run_id"], []).append(step)
+        for row in run_rows:
+            steps = steps_by_run.get(row["id"], [])
             stages = _planner_stage_rows(steps)
             checklist = _planner_checklist(row.get("spec"), steps)
             providers_seen = sorted({
@@ -365,3 +372,37 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
         if st in summary:
             summary[st] += 1
     return {"summary": summary, "runs": runs}
+
+
+def filter_and_paginate(projected, *, status=None, repo=None, provider=None, query=None, limit=50, offset=0):
+    """Apply server-side filters and offset/limit pagination over a Runs Dashboard projection."""
+    runs = list(projected.get("runs") or [])
+    if status and status != "all":
+        runs = [r for r in runs if r.get("status") == status]
+    if repo:
+        target_repo = repo.strip().lower()
+        runs = [r for r in runs if (r.get("repository") or "").lower() == target_repo]
+    if provider:
+        target_prov = provider.strip().lower()
+        runs = [r for r in runs if target_prov in (r.get("providers") or [])]
+    if query:
+        needle = query.strip().lower()
+        runs = [
+            r for r in runs if any(
+                needle in str(val or "").lower()
+                for val in (r.get("run_id"), r.get("ticket"), r.get("task"), r.get("repository"),
+                            r.get("status"), *(r.get("models") or []), *(r.get("providers") or []))
+            )
+        ]
+    total_filtered = len(runs)
+    safe_limit = max(1, min(int(limit or 50), 200))
+    safe_offset = max(0, int(offset or 0))
+    page = runs[safe_offset:safe_offset + safe_limit]
+    return {
+        "summary": projected.get("summary") or {"total": 0, "running": 0, "waiting": 0, "passed": 0, "failed": 0, "paused": 0},
+        "total_filtered": total_filtered,
+        "limit": safe_limit,
+        "offset": safe_offset,
+        "has_more": (safe_offset + len(page)) < total_filtered,
+        "runs": page,
+    }

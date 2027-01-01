@@ -346,6 +346,7 @@ def _parse_model_json(text, usage):
 
 def model(prompt, active, lock_fd, *, model_name=None, effort=None, provider_name=None, role=None):
     """One bounded, read-only model call with no checkout or inherited tracker key."""
+    from . import governance, telemetry
     from .providers import coding_provider, role_selection
 
     role = role or active_model_role.get()
@@ -356,9 +357,16 @@ def model(prompt, active, lock_fd, *, model_name=None, effort=None, provider_nam
         # Keep Codex CLI's default local model unless a non-codex provider or explicit role model is active.
         if provider_name != "codex" or os.getenv(f"SAARANG_{role.upper()}_MODEL"):
             model_name = selected["model"]
-    return coding_provider(provider_name, role=role).generate(
+    provider = coding_provider(provider_name, role=role)
+    output, usage = provider.generate(
         prompt, active, lock_fd, model_name=model_name, effort=effort
     )
+    if isinstance(usage, dict):
+        in_tok = usage.get("input_tokens") or 0
+        out_tok = usage.get("output_tokens") or 0
+        cost = governance.estimate_cost_usd(model_name, in_tok, out_tok)
+        telemetry.metrics.observe_model(provider.name, model_name or "default", in_tok, out_tok, cost)
+    return output, usage
 
 
 def copilot_model(prompt, active, lock_fd, *, model_name=None, effort=None):
