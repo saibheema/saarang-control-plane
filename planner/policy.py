@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from . import images, skills, spec, tools, versions
+from . import images, migrations, skills, spec, tools, versions
 
 
 class Request(BaseModel):
@@ -169,7 +169,7 @@ def migrate_catalog(db):
 
 def setup(db):
     with db.transaction():
-        db.execute(Path(__file__).with_name("schema.sql").read_text())
+        migrations.apply(db)
         migrate_catalog(db)
         for name in sorted(skills.CORE | skills.CATALOG):
             versions.publish(db, name, "skill", source=skills.source(name, skills.path_for(name)), initial=1)

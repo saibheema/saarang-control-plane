@@ -21,7 +21,7 @@ from psycopg.rows import dict_row
 from saarang import project
 from saarang.store import Store
 
-from . import __main__, developer, tools, policy
+from . import __main__, developer, tools
 from .github_fixture import GitHub
 
 REPO = "owner/project"

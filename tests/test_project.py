@@ -9,6 +9,7 @@ import threading
 import tempfile
 import unittest
 import uuid
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -766,7 +767,7 @@ class RepositoryWorkflow(unittest.TestCase):
         name = "saarang-" + "a"*32
         target = {**self.target, "owner": "b"*32}
         self.store.track_worker(name, True, target)
-        with sqlite3.connect(self.store.path) as other:
+        with closing(sqlite3.connect(self.store.path)) as other, other:
             other.execute("BEGIN IMMEDIATE")
             budget = project.recovery_deadline.set(time.monotonic() + 0.05)
             try:

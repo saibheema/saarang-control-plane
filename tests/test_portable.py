@@ -444,7 +444,7 @@ class ExportProducerCompatibility(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="saarang-export-contract-")
         self.addCleanup(directory.cleanup)
         store = Store(Path(directory.name) / "journal.sqlite")
-        job_id = store.file(fixture.TASK, ticket="ABC-1")
+        store.file(fixture.TASK, ticket="ABC-1")
         snapshot = store.snapshot()
         return store, snapshot["jobs"][0]
 

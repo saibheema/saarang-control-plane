@@ -2,7 +2,7 @@
 import re
 import time
 from uuid import UUID
-from datetime import datetime, timezone
+from datetime import datetime
 from urllib.parse import quote
 
 from psycopg.types.json import Jsonb

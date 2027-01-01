@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 from threading import Lock
 from contextlib import nullcontext
-from urllib.parse import urlsplit
 import os
 import socket
 import sys
@@ -121,7 +120,7 @@ config = json.load(sys.stdin)
 # The candidate module is compiled from the one approved fixed path; an
 # importlib loader is never given a post-start path-read exception.
 sys.path.append("/srv")
-from saarang import server as pinned_server
+from saarang import server as pinned_server  # noqa: F401
 import planner.trace
 import planner.impact
 import planner.__main__

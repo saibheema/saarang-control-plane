@@ -203,6 +203,7 @@ class Planner:
         complete = {"saarang/ui/app.js", "saarang/ui/index.html", "tests/test_portable.py",
                     "saarang/audit.py", "saarang/fixture.py"}
         producers = {"saarang/store.py": {"snapshot", "approval", "record_check", "verification_summary"},
+                     "saarang/store_common.py": {"approval"},
                      "saarang/project.py": {"plan", "build", "verify", "suite_digest"},
                      "planner/trace.py": {"history", "for_jobs"}, "saarang/server.py": {"snapshot"}}
         selected = {path: sources[path] for path in complete if path in sources}

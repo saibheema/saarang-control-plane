@@ -14,7 +14,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 
-from . import developer, policy, spec, tester, tools, trace
+from . import policy, spec, tester, tools, trace
 from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 

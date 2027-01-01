@@ -6,7 +6,7 @@
 
 Saarang is a software factory for features, tickets and bug fixes. The local browser UI uses a SQLite journal. The optional GKE deployment serves the factory UI and manages the queue. The [build plan](BUILD-PLAN.md) describes the target architecture and the release gates.
 
-The [local planner and agent workflow](planner/README.md) uses LangGraph, PostgreSQL and Docker for planning, isolated development, review, testing and optional GitHub delivery. Its [planner guide](planner/Saarang%20Planner%20Guide.docx) covers the planning graph, SQL and initial evaluation. See the workflow README for current role and delivery settings.
+The [local planner and agent workflow](planner/README.md) uses LangGraph, PostgreSQL and Docker for planning, isolated development, review, testing and optional GitHub delivery. See the workflow README for the planning graph, SQL schema, current role and delivery settings.
 
 ## Offline demo
 

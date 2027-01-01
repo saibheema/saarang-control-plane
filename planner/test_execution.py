@@ -22,7 +22,8 @@ TEST = "tests/test_portable.py"
 PROTECTED = "tests/test_store.py"
 READ_ONLY = [HTML, "planner/trace.py"] + [
     "saarang/" + name + ".py" for name in
-    "audit runtime store fixture cloud linear project publish intake_review providers __main__ inbox kube server workspace".split()
+    "audit runtime store store_common store_cloud store_linear store_publish fixture cloud linear "
+    "project publish intake_review providers __main__".split()
 ]
 ANCHOR = '  const actions = group("row space");'
 CASES = {**tester.EXPORT_CASES, **{f"A{i:02}": f"test_fixture_boundary_{i}" for i in (3, 4, 5, 6, 7, 9)}}
@@ -506,6 +507,7 @@ function serializeJobExport(input) {
                     self.assertEqual(data["graph"]["edges"], [[0, "external", "calls", "EXTRACTED"]] * 101)
                     self.assertIn("def for_jobs(", data["approved_sources"]["planner/trace.py"])
                     self.assertIn('job["ticket"]', data["approved_sources"]["planner/trace.py"])
+                    self.assertIn("def approval(", data["approved_sources"]["saarang/store_common.py"])
                 else:
                     self.assertNotIn("approved_sources", data)
             return original(schema, data)

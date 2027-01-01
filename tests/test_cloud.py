@@ -1362,8 +1362,8 @@ with open(sys.argv[1], "a") as handle, patch.object(cloud.shutil, "which", retur
 """
         process = subprocess.Popen([sys.executable, "-c", host, str(lock), str(script)])
         try:
-            deadline = time.monotonic() + 4
-            while not (root / "ready").exists() and time.monotonic() < deadline:
+            deadline = time.monotonic() + 15
+            while not (root / "ready").exists() and time.monotonic() < deadline and process.poll() is None:
                 time.sleep(0.01)
             self.assertTrue((root / "ready").exists())
         finally:

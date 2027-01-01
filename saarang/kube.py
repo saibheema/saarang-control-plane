@@ -37,9 +37,11 @@ def api(path, method="GET", body=None):
                                     timeout=docker_timeout(5)) as response:
             data = response.read(1024 * 1024 + 1)
     except urllib.error.HTTPError as error:
-        if error.code == 404 and method in ("GET", "DELETE"):
+        code = error.code
+        error.close()
+        if code == 404 and method in ("GET", "DELETE"):
             return None
-        if method == "POST" and error.code in (400, 401, 403, 404, 413, 422):
+        if method == "POST" and code in (400, 401, 403, 404, 413, 422):
             raise Rejected("Kubernetes rejected the worker Job") from error
         raise WorkerError("Kubernetes worker request failed") from error
     if len(data) > 1024 * 1024:
