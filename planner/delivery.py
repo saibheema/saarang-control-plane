@@ -86,7 +86,7 @@ class Delivery:
         self.job = self.spec["request"]
         from . import requirements
 
-        requirements.verify_plan(db, self.plan["scope"], self.job, self.spec)
+        requirements.verify_plan(db, self.plan["scope"], self.job, self.spec, run_id=self.run_id)
         self.repo = self.job["repository"]
         self.base = "repos/" + self.repo
         self.branch = "saarang/" + run_id

@@ -1345,7 +1345,7 @@ class Build:
         self.spec = row["spec"]
         from . import requirements
 
-        requirements.verify_plan(db, scope, job, self.spec)
+        requirements.verify_plan(db, scope, job, self.spec, run_id=self.run_id)
         self.execution = self.spec["execution"]
         self.waves = self.execution["waves"]
         self.trace = Trace(db, self.run_id)

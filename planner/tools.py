@@ -243,6 +243,20 @@ class Model:
                                "consistent and complete for this stage. For clarify or block, give concise "
                                "actionable findings without reproducing secret values.", data)
 
+    def proposal_review(self, skill, data):
+        from .spec import ProposalReview
+
+        return self.structured(ProposalReview, skill + """
+Echo proposal_review.draft_digest as reviewed_draft. On the initial pass use unchanged.
+For repair use fixture_only only for concrete fixture-precondition defects on declared
+proposal fields. On the revised pass use fixture_only only if each flagged correction is
+resolved without changing the user requirement, authority, behavior under test, test
+outcomes or mandatory host evidence. A fixture precondition is not evidence of execution.
+Any uncertainty about product behavior, permissions, frozen owner text or test outcome
+requires clarify with disposition owner_scope, not a fixture repair.
+Pass requires no findings and no targets.
+""", data)
+
     def repair_review(self, skill, data):
         return self.structured(RepairReview, skill + """
 Give one resolution for every exact finding digest in draft_repair.dispositions and

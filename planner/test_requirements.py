@@ -104,3 +104,151 @@ class PersistedRequirements(WorkflowFixture):
         result = self.plan()
         self.assertEqual(result["issue"], "Persisted acceptance obligations changed")
         self.assertNotIn("dispatch", {row["step"] for row in self.db.execute("SELECT step FROM planner_steps")})
+
+    def proposal_inputs(self):
+        self.document["version"] = 2
+        self.document["proposal_fields"] = [{"check_id": "A1", "field": "given", "kind": "fixture_precondition"}]
+        return self.enroll()
+
+    def proposal_provider(self, *, flag_field="given", edited_field="given"):
+        reply = self.response
+
+        def corrected(schema, data):
+            if schema == "ProposalReview":
+                digest = data["proposal_review"]["draft_digest"]
+                if not data["proposal_review"]["corrected"]:
+                    return {"status": "repair", "disposition": "fixture_only", "reviewed_draft": digest,
+                            "findings": ["Specify the exact disposable cart setup."],
+                            "targets": [{"finding": 1, "path": ["acceptance", "A1", flag_field]}]}
+                return {"status": "pass", "disposition": "fixture_only", "reviewed_draft": digest, "findings": []}
+            if schema == "NativeDraft" and data.get("exact_repair_targets"):
+                draft = copy.deepcopy(data["previous_draft"])
+                draft["acceptance"][0][edited_field] = "Create a disposable empty cart fixture without any stored item."
+                return draft
+            return reply(schema, data)
+
+        self.response = corrected
+
+    def test_fixture_proposal_native_reopen_approval_and_execution(self):
+        from . import policy, trace
+        from .__main__ import intake
+
+        ref = self.proposal_inputs()
+        self.proposal_provider()
+        reply = self.response
+
+        def pause_after_revision(schema, data):
+            value = reply(schema, data)
+            if schema == "NativeDraft" and data.get("exact_repair_targets"):
+                active = self.db.execute("SELECT id FROM planner_runs").fetchone()["id"]
+                trace.control(self.db, active, True)
+            return value
+
+        self.response = pause_after_revision
+        with self.assertRaises(trace.Paused):
+            self.plan("--requirements", ref["id"], ref["digest"])
+        run = self.trace()["run_id"]
+        calls_before_resume = list(self.calls)
+        self.cli("resume", run)
+        result = self.plan()
+        self.assertEqual(self.calls[len(calls_before_resume):], [self.calls[-1]])
+        self.assertEqual(self.calls[-1][0], "ProposalReview")
+        plan = result["spec"]
+        self.assertEqual(self.trace()["run_id"], run)
+        proof = plan["fixture_proposal"]
+        self.assertEqual(proof["changes"][0]["path"], ["acceptance", "A1", "given"])
+        self.assertEqual({key: value for key, value in plan["acceptance"][0].items() if key != "given"},
+                         {key: value for key, value in DRAFT["acceptance"][0].items() if key != "given"})
+        self.assertEqual(plan["required_host_acceptance"], requirements.obligations(
+            requirements.DOCUMENT.validate_python(self.document))["host"])
+        calls = list(self.calls)
+        self.assertEqual(self.plan()["hash"], result["hash"])
+        self.assertEqual(self.calls, calls)
+        original = self.db.execute("SELECT document FROM intake_requirements").fetchone()["document"]
+        self.assertEqual(original, requirements.DOCUMENT.validate_python(self.document).model_dump(mode="json"))
+        job = intake(self.journal, self.job)
+
+        with self.assertRaisesRegex(PermissionError, "outside the current plan"):
+            requirements.verify_plan(self.db, "repo", job, plan, run_id="f"*64)
+        forged = copy.deepcopy(plan)
+        forged["fixture_proposal"]["changes"][0]["finding"] = "a"*64
+        with self.assertRaises(PermissionError):
+            requirements.verify_plan(self.db, "repo", job, forged, run_id=run)
+        with self.db.transaction(force_rollback=True):
+            self.db.execute("DELETE FROM agent_events WHERE run_id=%s AND step_id=%s AND phase='finished'",
+                            (run, proof["steps"][1]))
+            with self.assertRaisesRegex(PermissionError, "Missing or duplicate scoped trace"):
+                requirements.verify_plan(self.db, "repo", job, plan, run_id=run)
+        with self.db.transaction(force_rollback=True):
+            with trace.Trace(self.db, run).step("model", capability="handoff_review"):
+                pass
+            with self.assertRaisesRegex(PermissionError, "Missing or stale fixture review"):
+                requirements.verify_plan(self.db, "repo", job, plan, run_id=run)
+
+        self.approve(result["hash"])
+        payload = requirements.DOCUMENT.validate_python(original)
+        with self.assertRaisesRegex(PermissionError, "pre-approval run"):
+            requirements.proposal_chain(self.db, run, ref, payload, "corrected")
+        self.assertEqual(policy.digest(plan), result["hash"])
+        actual = self.cli("build", "repo", self.job, result["hash"], "--db", self.journal)
+        self.assertEqual(actual["status"], "human_review")
+        self.assertEqual(actual["host_acceptance"][0]["status"], "NOT TESTED")
+
+    def test_frozen_fixture_field_routes_to_owner_without_correction(self):
+        self.proposal_inputs()
+        self.proposal_provider(flag_field="expect")
+        result = self.plan()
+        self.assertTrue(any("frozen obligation" in question for question in result["questions"]))
+        self.assertEqual(sum(name == "NativeDraft" for name, _ in self.calls), 1)
+        self.assertIsNone(self.db.execute("SELECT spec_hash FROM planner_runs").fetchone()["spec_hash"])
+
+    def test_unflagged_change_cannot_seal(self):
+        self.proposal_inputs()
+        self.proposal_provider(edited_field="expect")
+        self.assertEqual(self.plan()["reason"], "unscoped_draft_correction")
+        self.assertIsNone(self.db.execute("SELECT spec_hash FROM planner_runs").fetchone()["spec_hash"])
+
+    def test_invalid_version_two_declarations_fail_before_run(self):
+        self.document["version"] = 2
+        self.document["proposal_fields"] = [{"check_id": "A1", "field": "expect", "kind": "fixture_precondition"}]
+        with self.assertRaises(ValueError):
+            self.enroll()
+        self.document["proposal_fields"][0].update(field="given", check_id="FOREIGN")
+        with self.assertRaisesRegex(ValueError, "unknown fixture proposal"):
+            self.enroll()
+        self.assertFalse(self.calls)
+
+    def test_reviewer_cannot_accept_a_different_draft_digest(self):
+        self.proposal_inputs()
+        self.proposal_provider()
+        reply = self.response
+
+        def wrong_digest(schema, data):
+            value = reply(schema, data)
+            if schema == "ProposalReview" and data["proposal_review"]["corrected"]:
+                value["reviewed_draft"] = "0" * 64
+            return value
+
+        self.response = wrong_digest
+        with self.assertRaisesRegex(PermissionError, "did not identify the exact draft"):
+            self.plan()
+        self.assertIsNone(self.db.execute("SELECT spec_hash FROM planner_runs").fetchone()["spec_hash"])
+
+    def test_version_one_fixture_text_remains_frozen(self):
+        self.enroll()
+        reply = self.response
+
+        def correction(schema, data):
+            if schema == "Review" and "draft" in data:
+                return {"status": "repair", "findings": ["Clarify the cart fixture setup."],
+                        "targets": [{"finding": 1, "path": ["acceptance", "A1", "given"]}]}
+            if schema == "NativeDraft" and "exact_repair_targets" in data:
+                draft = copy.deepcopy(data["previous_draft"])
+                draft["acceptance"][0]["given"] = "Create a disposable cart with no items yet."
+                return draft
+            return reply(schema, data)
+
+        self.response = correction
+        result = self.plan()
+        self.assertEqual(result["issue"], "Persisted acceptance obligations changed")
+        self.assertIsNone(self.db.execute("SELECT spec_hash FROM planner_runs").fetchone()["spec_hash"])
