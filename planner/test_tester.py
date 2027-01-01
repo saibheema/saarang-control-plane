@@ -716,3 +716,7 @@ class UiAssetDriverTests(unittest.TestCase):
         )])
         with self.assertRaisesRegex(ValueError, "forbidden_text"):
             tester.validate_acceptance(bad_forbid, handoff, None)
+
+        self.assertTrue(tester.matches_fields({"comment": "Blocked by check C02"}, {"comment": "__nonempty_str__"}))
+        self.assertFalse(tester.matches_fields({"comment": "   "}, {"comment": "__nonempty_str__"}))
+        self.assertFalse(tester.matches_fields({"comment": 123}, {"comment": "__nonempty_str__"}))
