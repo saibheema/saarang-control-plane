@@ -42,6 +42,12 @@ CREATE TABLE IF NOT EXISTS workspace (
 CREATE TABLE IF NOT EXISTS agent_configs (
     id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provider_policies (
+    id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_authors (
+    job INTEGER PRIMARY KEY REFERENCES jobs(id), subject TEXT NOT NULL
+);
 INSERT OR IGNORE INTO machine VALUES(1, 'off', 0, 0, NULL);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY, nonce TEXT NOT NULL, ticket TEXT UNIQUE NOT NULL, task TEXT NOT NULL,
@@ -272,14 +278,86 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             saved = project.read_json(row["settings"])
             return providers.validate_agent_config(saved)
 
-    def save_agent_config(self, config):
-        from . import providers
+    def save_agent_config(self, config, *, actor="operator"):
+        from . import governance, providers
 
         normalized = providers.validate_agent_config(config)
+        policy = self.provider_policy()
+        governance.check_agent_policy(normalized, policy)
         with self.transaction() as db:
+            row = db.execute("SELECT settings FROM agent_configs WHERE id=1").fetchone()
+            previous = project.read_json(row["settings"]) if row else {}
             db.execute("INSERT OR REPLACE INTO agent_configs VALUES(1, ?)", (encode(normalized),))
+            if previous != normalized:
+                event(db, None, "agent_config_changed", {
+                    "actor": actor, "before": previous, "after": normalized,
+                })
+                # Invalidate pending plan/candidate approvals when active agent models change.
+                for pending_row in db.execute(
+                    "SELECT id FROM jobs WHERE state IN ('design', 'review')"
+                ).fetchall():
+                    db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, pending_row["id"]))
         providers.set_runtime_agent_config(normalized)
         return normalized
+
+    def provider_policy(self):
+        from . import governance
+
+        with self.transaction() as db:
+            row = db.execute("SELECT settings FROM provider_policies WHERE id=1").fetchone()
+            saved = project.read_json(row["settings"]) if row else None
+        return governance.effective_policy(saved)
+
+    def save_provider_policy(self, raw, *, actor="operator"):
+        from . import governance
+
+        normalized = governance.validate_policy(raw)
+        with self.transaction() as db:
+            row = db.execute("SELECT settings FROM provider_policies WHERE id=1").fetchone()
+            previous = project.read_json(row["settings"]) if row else dict(governance.DEFAULT_POLICY)
+            db.execute("INSERT OR REPLACE INTO provider_policies VALUES(1, ?)", (encode(normalized),))
+            if previous != normalized:
+                event(db, None, "policy_changed", {"actor": actor, "before": previous, "after": normalized})
+        governance.set_runtime_policy(normalized)
+        return normalized
+
+    def record_job_author(self, job_id, subject):
+        if not subject:
+            return
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO job_authors VALUES(?, ?)", (job_id, str(subject)))
+
+    def job_author(self, job_id):
+        with self.transaction() as db:
+            row = db.execute("SELECT subject FROM job_authors WHERE job=?", (job_id,)).fetchone()
+            return row["subject"] if row else None
+
+    def audit_log(self, limit=500):
+        from . import governance
+
+        safe_limit = max(1, min(int(limit or 500), 5000))
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT id, job, created, kind, detail, stage, status FROM events ORDER BY id ASC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        records = [{
+            "id": r["id"], "job": r["job"], "created": r["created"],
+            "kind": r["kind"], "stage": r["stage"], "status": r["status"],
+            "detail": event_detail(r["detail"]),
+        } for r in rows]
+        return governance.chain_audit_entries(records)
+
+    def prune_older_than(self, days):
+        cutoff = time.time() - max(1, int(days)) * 86400
+        with self.transaction() as db:
+            deleted = db.execute(
+                """DELETE FROM events WHERE created < ? AND job IN (
+                       SELECT id FROM jobs WHERE state IN ('complete', 'draft', 'failed', 'rejected')
+                   ) AND kind NOT IN ('approved', 'draft', 'agent_config_changed', 'policy_changed')""",
+                (cutoff,),
+            ).rowcount
+            return int(deleted or 0)
 
     def save_workspace(self, values, generation):
         with self.transaction() as db:

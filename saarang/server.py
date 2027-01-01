@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import providers
+from . import auth, governance, providers, telemetry
 from . import cloud, dashboard, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
@@ -59,6 +59,7 @@ class Runner:
                         self.overrides.append("--cloud")
                 self.store.power("off")
                 try:
+                    governance.set_runtime_policy(self.store.provider_policy())
                     providers.set_runtime_agent_config(self.store.agent_config())
                 except ValueError:
                     providers.set_runtime_agent_config({})
@@ -326,7 +327,7 @@ class Runner:
             time.sleep(max(0, min(2, deadline-time.monotonic())))
         raise RuntimeError("Cloud stop unconfirmed. Restart in cloud mode to reconcile.")
 
-    def request(self, route, payload):
+    def request(self, route, payload, principal=None):
         if self.closed.is_set():
             raise ValueError("Runner is shutting down")
         if route == "/power":
@@ -347,11 +348,15 @@ class Runner:
                 self.store.track_worker(name, False)
                 self.fault = None
         elif route == "/story" and (self.factory or self.planner_scope):
-            self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
+            job_id = self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
+            if principal is not None:
+                self.store.record_job_author(job_id, principal.subject)
         elif route == "/file":
-            self.store.file(payload["task"], ticket=payload.get("ticket"),
-                            revision=payload.get("revision", 1), delivery=payload.get("delivery"),
-                            executor=payload.get("executor", "local"))
+            job_id = self.store.file(payload["task"], ticket=payload.get("ticket"),
+                                     revision=payload.get("revision", 1), delivery=payload.get("delivery"),
+                                     executor=payload.get("executor", "local"))
+            if principal is not None:
+                self.store.record_job_author(job_id, principal.subject)
         elif route == "/settings":
             if not self.desktop:
                 raise Conflict("Update the factory deployment to change its settings" if self.factory
@@ -369,21 +374,25 @@ class Runner:
                     self.restart_required = True
                     self.saved_settings = values
                     self.settings_fault = None
-                    return self.snapshot()
+                    return self.snapshot(principal=principal)
             finally:
                 self.linear_lock.release()
         elif route == "/act":
             if self.stopping:
                 raise ValueError("Stop is pending")
+            action = payload["action"]
+            if action in ("approve", "publish", "continue_draft", "accept_story"):
+                policy = self.store.provider_policy()
+                auth.enforce_four_eyes(principal, self.store.job_author(payload["id"]), policy["require_four_eyes"])
             current = next((j for j in self.store.snapshot()["jobs"] if j["id"] == payload["id"]), None)
-            self.store.act(payload["id"], payload["action"], payload["approval"], payload.get("task"))
-            if current and current["state"] in ("planning", "building") and payload["action"] in ("takeover", "interrupt"):
+            self.store.act(payload["id"], action, payload["approval"], payload.get("task"))
+            if current and current["state"] in ("planning", "building") and action in ("takeover", "interrupt"):
                 if not self.idle.wait(15):
                     raise Conflict("Worker shutdown is still pending")
         else:
             raise ValueError("Unknown action")
         self.wake.set()
-        return self.snapshot()
+        return self.snapshot(principal=principal)
 
     def read_graphify_metadata(self, job_id, revision, run_id):
         unavailable = {"availability": "unavailable"}
@@ -422,7 +431,24 @@ class Runner:
                 planner_runs = []
         return dashboard.project(jobs, events, planner_runs=planner_runs, agent_config=resolved_agents)
 
-    def snapshot(self, cursor=None):
+    def readiness(self):
+        db_ok = True
+        try:
+            self.store.snapshot()
+        except sqlite3.Error:
+            db_ok = False
+        saved_agents = self.store.agent_config() if db_ok else {}
+        policy = self.store.provider_policy() if db_ok else governance.effective_policy()
+        preflight = providers.preflight(saved=saved_agents, policy=policy)
+        runner_ok = self.thread.is_alive() and not self.closed.is_set()
+        return {
+            "ready": db_ok and runner_ok,
+            "database": "ok" if db_ok else "unavailable",
+            "runner": "ok" if runner_ok else "stopped",
+            "providers": preflight,
+        }
+
+    def snapshot(self, cursor=None, principal=None):
         with self.settings_lock:
             data = self.store.snapshot(cursor)
             data["settings"] = self.saved_settings
@@ -430,9 +456,14 @@ class Runner:
             data["overrides"] = self.overrides
             data["fault"] = self.settings_fault or self.fault or self.sync_fault
         saved_agents = self.store.agent_config()
+        policy = self.store.provider_policy()
         data["coding_provider"] = providers.coding_provider(saved=saved_agents).name
         data["provider_catalog"] = providers.PROVIDER_CATALOG
         data["agent_config"] = providers.agent_config(saved=saved_agents)
+        data["provider_policy"] = policy
+        data["provider_preflight"] = providers.preflight(saved=saved_agents, policy=policy)
+        if principal is not None:
+            data["principal"] = principal.to_dict()
         scope = self.planner_scope
         data["planner_scope"] = scope
         if scope and any(job["executor"] == "repository" for job in data["jobs"]):
@@ -494,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def send_data(self, data, kind="application/json", status=200):
+    def send_data(self, data, kind="application/json", status=200, extra_headers=None):
         self.send_response(status)
         self.send_header("Content-Type", kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -503,38 +534,126 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
                          "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        for header_name, header_val in (extra_headers or {}).items():
+            self.send_header(header_name, header_val)
         self.end_headers()
         self.wfile.write(data)
+        started = getattr(self, "_started", None)
+        if started is not None:
+            elapsed_ms = (time.monotonic() - started) * 1000.0
+            telemetry.metrics.observe_http(self.command, self.path, status, elapsed_ms)
+            principal = getattr(self, "_principal", None)
+            telemetry.log_event(
+                "info" if status < 400 else "warn",
+                "http_request",
+                method=self.command,
+                path=urlsplit(self.path).path,
+                status=status,
+                latency_ms=round(elapsed_ms, 2),
+                actor=principal.subject if principal else None,
+            )
 
-    def reply(self, value, status=200):
-        self.send_data(json.dumps(value).encode(), status=status)
+    def reply(self, value, status=200, extra_headers=None):
+        self.send_data(json.dumps(value).encode(), status=status, extra_headers=extra_headers)
+
+    def authenticate(self):
+        if self.headers.get("Host") != self.server.host or self.headers.get("Origin") not in (None, self.server.origin):
+            telemetry.metrics.inc_auth_failure()
+            return None
+        principal = auth.authenticate(self.headers, self.server.token)
+        if principal is None:
+            telemetry.metrics.inc_auth_failure()
+        self._principal = principal
+        return principal
 
     def authorized(self):
-        return (self.headers.get("Host") == self.server.host
-                and self.headers.get("Origin") in (None, self.server.origin)
-                and secrets.compare_digest(self.headers.get("Authorization", "").encode(),
-                                           ("Bearer " + self.server.token).encode()))
+        return self.authenticate() is not None
+
+    def _check_rate_limit(self):
+        limiter = getattr(self.server, "rate_limiter", None)
+        if limiter is None:
+            return True
+        client = self.client_address[0] if self.client_address else "local"
+        allowed, _, retry_after = limiter.allow(client)
+        if not allowed:
+            telemetry.metrics.inc_rate_limited()
+            self.reply({"error": "Rate limit exceeded"}, 429, extra_headers={"Retry-After": str(int(retry_after) + 1)})
+            return False
+        return True
 
     def do_GET(self):
+        self._started = time.monotonic()
+        self._principal = None
+        path = urlsplit(self.path).path
+        if path == "/livez":
+            return self.reply({"status": "ok"})
+        if path == "/readyz":
+            status = self.server.runner.readiness()
+            return self.reply(status, status=200 if status["ready"] else 503)
         if self.headers.get("Host") != self.server.host:
             return self.reply({"error": "Wrong host"}, 403)
-        path = urlsplit(self.path).path
         if path in ASSETS:
             file, kind = ASSETS[path]
             data = (Path(__file__).parent / "ui" / file).read_bytes()
             return self.send_data(data, kind)
-        if path == "/planner/graph" and self.authorized():
+        if not self._check_rate_limit():
+            return
+        principal = self.authenticate()
+        if principal is None:
+            return self.reply({"error": "Access denied"}, 403)
+        if path == "/planner/graph":
             return self.planner_graph()
-        if path == "/planner/events" and self.authorized() and self.server.runner.planner_scope:
+        if path == "/planner/events" and self.server.runner.planner_scope:
             return self.planner_events()
-        if path == "/runs/dashboard" and self.authorized():
+        if path == "/metrics":
             try:
-                return self.reply(self.server.runner.runs_dashboard())
+                dash = self.server.runner.runs_dashboard()
+                body = telemetry.metrics.render_prometheus(dash.get("summary")).encode("utf-8")
+                return self.send_data(body, kind="text/plain; version=0.0.4")
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
-        if path == "/snapshot" and self.authorized():
+        if path == "/audit/export":
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            fmt = (params.get("format") or ["json"])[0].lower()
             try:
-                return self.reply(self.server.runner.snapshot(self.headers.get("X-Saarang-Cursor")))
+                limit = int((params.get("limit") or ["500"])[0])
+            except ValueError:
+                return self.reply({"error": "Invalid limit"}, 400)
+            try:
+                entries = self.server.runner.store.audit_log(limit=limit)
+            except sqlite3.Error:
+                return self.reply({"error": "Database unavailable"}, 503)
+            if fmt == "csv":
+                return self.send_data(
+                    governance.format_audit_csv(entries).encode("utf-8"),
+                    kind="text/csv",
+                    extra_headers={"Content-Disposition": 'attachment; filename="saarang-audit.csv"'},
+                )
+            return self.reply({"entries": entries, "verified": governance.verify_audit_chain(entries)})
+        if path == "/runs/dashboard":
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            try:
+                limit = int((params.get("limit") or ["50"])[0])
+                offset = int((params.get("offset") or ["0"])[0])
+            except ValueError:
+                return self.reply({"error": "Invalid pagination parameters"}, 400)
+            try:
+                projected = self.server.runner.runs_dashboard()
+                result = dashboard.filter_and_paginate(
+                    projected,
+                    status=(params.get("status") or [None])[0],
+                    repo=(params.get("repo") or [None])[0],
+                    provider=(params.get("provider") or [None])[0],
+                    query=(params.get("q") or [None])[0],
+                    limit=limit,
+                    offset=offset,
+                )
+                return self.reply(result)
+            except sqlite3.Error:
+                return self.reply({"error": "Database unavailable"}, 503)
+        if path == "/snapshot":
+            try:
+                return self.reply(self.server.runner.snapshot(self.headers.get("X-Saarang-Cursor"), principal=principal))
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
         self.reply({"error": "Access denied"}, 403)
@@ -606,8 +725,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         started = time.monotonic()
+        self._started = started
+        self._principal = None
         sync_epoch = self.server.runner.store.sync_epoch
-        if not self.authorized() or self.headers.get_content_type() != "application/json":
+        if not self._check_rate_limit():
+            return
+        principal = self.authenticate()
+        if principal is None or self.headers.get_content_type() != "application/json":
             return self.reply({"error": "Access denied"}, 403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -623,6 +747,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("Expected a JSON object")
             if self.path == "/planner/control":
+                auth.require_permission(principal, "operate_job")
                 operator = self.server.runner.native_operator
                 if not operator or self.headers.get("Origin") != self.server.origin:
                     return self.reply({"error": "Local operator binding required"}, 403)
@@ -635,18 +760,29 @@ class Handler(BaseHTTPRequestHandler):
                 except operator.storage_error:
                     return self.reply({"error": "Native operator storage unavailable"}, 503)
             if self.path == "/agents/config":
+                auth.require_permission(principal, "manage_agents")
                 runner = self.server.runner
                 agents = payload.get("agents")
                 if not isinstance(agents, dict):
                     raise ValueError("Provide an agents object")
-                runner.store.save_agent_config(agents)
-                return self.reply(runner.snapshot())
+                runner.store.save_agent_config(agents, actor=principal.subject)
+                return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/policy/providers":
+                auth.require_permission(principal, "manage_policy")
+                runner = self.server.runner
+                policy_input = payload.get("policy")
+                if not isinstance(policy_input, dict):
+                    raise ValueError("Provide a policy object")
+                runner.store.save_provider_policy(policy_input, actor=principal.subject)
+                return self.reply(runner.snapshot(principal=principal))
             if self.path == "/story/patch" and self.server.runner.factory:
+                auth.require_permission(principal, "read")
                 patch = self.server.runner.store.story_patch(payload["id"], payload["approval"])
                 return self.reply({"patch": patch})
             if self.path.startswith("/linear/") and self.server.runner.restart_required:
                 raise Conflict("Reopen Saarang to activate the saved workspace")
             if self.path == "/linear/sync":
+                auth.require_permission(principal, "linear_write")
                 runner = self.server.runner
                 if not runner.linear_lock.acquire(blocking=False):
                     raise Conflict("Wait for the current Linear request to finish")
@@ -656,8 +792,9 @@ class Handler(BaseHTTPRequestHandler):
                     count = runner.sync_inbox(False, started + 50, sync_epoch)
                 finally:
                     runner.linear_lock.release()
-                return self.reply({"synced": count, "snapshot": runner.snapshot()})
+                return self.reply({"synced": count, "snapshot": runner.snapshot(principal=principal)})
             if self.path == "/linear/preview":
+                auth.require_permission(principal, "read")
                 # Keep provider I/O outside the runner lock so Off stays responsive.
                 team = linear.configured_team()
                 if not team:
@@ -666,6 +803,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({"tickets": [{**vars(ticket), "fingerprint": ticket.fingerprint()}
                                                for ticket in tickets]})
             if self.path in ("/linear/comment", "/linear/comment/check", "/linear/comment/absent"):
+                auth.require_permission(principal, "linear_write")
                 runner = self.server.runner
                 if not runner.linear_lock.acquire(blocking=False):
                     raise Conflict("Wait for the current Linear request to finish")
@@ -677,11 +815,13 @@ class Handler(BaseHTTPRequestHandler):
                                                 acknowledge=self.path == "/linear/comment/absent")
                 finally:
                     runner.linear_lock.release()
-                return self.reply(runner.snapshot())
+                return self.reply(runner.snapshot(principal=principal))
             if self.path == "/repository/check":
+                auth.require_permission(principal, "read")
                 runner = self.server.runner
                 return self.reply(workspace.check_repository(payload["repository"], lambda: not runner.closed.is_set()))
             if self.path in ("/linear/create", "/linear/recover", "/linear/acknowledge"):
+                auth.require_permission(principal, "linear_write")
                 runner = self.server.runner
                 with runner.linear_lock:
                     if runner.closed.is_set():
@@ -690,17 +830,19 @@ class Handler(BaseHTTPRequestHandler):
                         raise Conflict("Reopen Saarang to activate the saved workspace")
                     if self.path == "/linear/acknowledge":
                         runner.store.acknowledge_creation(payload["id"])
-                        return self.reply({"snapshot": runner.snapshot()})
+                        return self.reply({"snapshot": runner.snapshot(principal=principal)})
                     if self.path == "/linear/create":
                         job_id = runner.store.create_linear(payload["id"], payload["title"], payload["description"],
                                                             active=lambda: not runner.closed.is_set() and
                                                             time.monotonic() - started < 45,
                                                             retries=payload.get("retries"))
+                        runner.store.record_job_author(job_id, principal.subject)
                     else:
                         job_id = runner.store.recover_creation(payload["id"])
                 runner.wake.set()
-                return self.reply({"job": job_id, "snapshot": runner.snapshot()})
+                return self.reply({"job": job_id, "snapshot": runner.snapshot(principal=principal)})
             if self.path == "/linear/import":
+                auth.require_permission(principal, "linear_write")
                 repository = linear.configured_repository()
                 if not repository or payload.get("repository") != repository:
                     raise Conflict("Check the team repository mapping before importing")
@@ -714,21 +856,36 @@ class Handler(BaseHTTPRequestHandler):
                     if runner.restart_required:
                         raise Conflict("Reopen Saarang to activate the saved workspace")
                     job_id = runner.store.import_linear(ticket, repository)
+                    runner.store.record_job_author(job_id, principal.subject)
                     runner.wake.set()
-                    return self.reply({"job": job_id, "snapshot": runner.snapshot()})
-            if self.path == "/power" and payload.get("mode") == "off":
-                self.server.runner.store.stop_requested.set()
+                    return self.reply({"job": job_id, "snapshot": runner.snapshot(principal=principal)})
+            if self.path == "/power":
+                auth.require_permission(principal, "manage_power")
+                if payload.get("mode") == "off":
+                    self.server.runner.store.stop_requested.set()
+            elif self.path == "/settings":
+                auth.require_permission(principal, "manage_settings")
+            elif self.path == "/worker/acknowledge":
+                auth.require_permission(principal, "manage_settings")
+            elif self.path in ("/file", "/story"):
+                auth.require_permission(principal, "file_job")
+            elif self.path == "/act":
+                action = payload.get("action")
+                auth.require_permission(principal, auth.ACTION_PERMISSIONS.get(action, "operate_job"))
             if self.path == "/settings":
                 # Validation can read a slow cases file. Power controls must remain independent.
-                data = self.server.runner.request(self.path, payload)
+                data = self.server.runner.request(self.path, payload, principal=principal)
             elif self.path == "/act" and payload.get("action") in (
                     "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr", "refresh_ci",
                     "takeover", "interrupt", "accept_story"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
-                data = self.server.runner.request(self.path, payload)
+                data = self.server.runner.request(self.path, payload, principal=principal)
             else:
                 with self.server.controls:
-                    data = self.server.runner.request(self.path, payload)
+                    data = self.server.runner.request(self.path, payload, principal=principal)
+        except PermissionError as error:
+            telemetry.metrics.inc_auth_failure()
+            return self.reply({"error": str(error)}, 403)
         except Conflict as error:
             return self.reply({"error": str(error)}, 409)
         except linear.IntakeError as error:
@@ -755,6 +912,8 @@ def create_server(path, cloud_enabled=False, desktop=False, *, planner_operator=
     server.host = f"127.0.0.1:{server.server_port}"
     server.origin = "http://" + server.host
     server.token = secrets.token_urlsafe(32)
+    rate_limit = int(os.getenv("SAARANG_RATE_LIMIT", "0") or "0")
+    server.rate_limiter = governance.RateLimiter(limit=rate_limit, window_seconds=60.0) if rate_limit > 0 else None
     try:
         server.runner = Runner(path, cloud_enabled, desktop)
         if planner_operator is not None:

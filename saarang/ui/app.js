@@ -15,8 +15,12 @@ let tab = "Timeline";
 let graph = null;
 let layout = "Board";
 let dashboardFilter = "all";
+let dashboardProvider = "all";
+let dashboardLimit = 25;
 let agentDraft = null;
 let agentSavedMessage = "";
+let policyDraft = null;
+let policySavedMessage = "";
 let pending = Promise.resolve();
 let polling = false;
 const refreshingPR = new Set();
@@ -68,7 +72,7 @@ function navigate(destination, id) {
   graph = null;
   tab = "Timeline";
   if (page !== "Jobs" && page !== "Dashboard") search.value = "";
-  if (page !== "Agents") { agentDraft = null; agentSavedMessage = ""; }
+  if (page !== "Agents") { agentDraft = null; agentSavedMessage = ""; policyDraft = null; policySavedMessage = ""; }
   render();
 }
 
@@ -1236,10 +1240,32 @@ function repositories() {
   view.replaceChildren(panel);
 }
 
+async function downloadAudit(format) {
+  try {
+    const res = await fetch("/audit/export?format=" + encodeURIComponent(format), {
+      headers: {Authorization: "Bearer " + secret}
+    });
+    if (!res.ok) throw new Error("Audit export failed");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "saarang-audit." + format;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    error.hidden = false;
+    error.textContent = err.message || "Audit export failed";
+  }
+}
+
 function runsDashboard() {
   const payload = data.runs_dashboard || {summary: {total: 0, running: 0, waiting: 0, passed: 0, failed: 0, paused: 0}, runs: []};
   const summary = payload.summary || {total: 0, running: 0, waiting: 0, passed: 0, failed: 0, paused: 0};
   const query = search.value.toLowerCase().trim();
+  const perms = new Set(data.principal?.permissions || ["read", "approve_job"]);
   const stats = group("summary-grid",
     group("stat-card", element("small", "Total runs"), element("strong", String(summary.total || 0))),
     group("stat-card", element("small", "Running"), element("strong", String(summary.running || 0))),
@@ -1253,22 +1279,38 @@ function runsDashboard() {
     ["all", "All"], ["running", "Running"], ["waiting", "Waiting"],
     ["passed", "Passed"], ["failed", "Failed"], ["paused", "Paused"]
   ]) {
-    const toggle = button(label, () => { dashboardFilter = key; render(); });
+    const toggle = button(label, () => { dashboardFilter = key; dashboardLimit = 25; render(); });
     toggle.setAttribute("aria-pressed", dashboardFilter === key);
     filters.append(toggle);
   }
+  const provFilter = document.createElement("select");
+  provFilter.setAttribute("aria-label", "Filter by provider");
+  for (const [val, text] of [["all", "All providers"], ["copilot", "Copilot"], ["codex", "Codex"], ["claude", "Claude"]]) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = text;
+    if (val === dashboardProvider) opt.selected = true;
+    provFilter.append(opt);
+  }
+  provFilter.onchange = () => { dashboardProvider = provFilter.value; dashboardLimit = 25; render(); };
+  filters.append(provFilter,
+    button("Audit JSON", () => downloadAudit("json"), "push"),
+    button("Audit CSV", () => downloadAudit("csv"))
+  );
   const filtered = (payload.runs || []).filter(run => {
     if (dashboardFilter !== "all" && run.status !== dashboardFilter) return false;
+    if (dashboardProvider !== "all" && !(run.providers || []).includes(dashboardProvider)) return false;
     if (!query) return true;
     return [run.run_id, run.ticket, run.task, run.repository, run.status, ...(run.models || []), ...(run.providers || [])]
       .some(value => String(value || "").toLowerCase().includes(query));
   });
+  const visible = filtered.slice(0, dashboardLimit);
   const list = group("runs-list");
   list.dataset.runsDashboard = "true";
-  if (!filtered.length) {
+  if (!visible.length) {
     list.append(group("panel", element("p", payload.runs?.length ? "No runs match this filter." : "No runs recorded yet. Create a job from Home to see runs and checklists.")));
   }
-  for (const run of filtered) {
+  for (const run of visible) {
     const cardNode = group("run-card");
     cardNode.dataset.runId = run.run_id;
     cardNode.dataset.runStatus = run.status;
@@ -1283,7 +1325,11 @@ function runsDashboard() {
     if (run.models?.length) metaParts.push("Models: " + run.models.join(", "));
     if (run.updated_at) metaParts.push("Updated: " + new Date(run.updated_at).toLocaleString());
     const metaRow = group("row", element("small", metaParts.join(" · "), "muted"));
-    if (run.job_id) {
+    const liveJob = run.job_id ? data.jobs.find(j => j.id === run.job_id) : null;
+    if (liveJob && liveJob.state === "design" && liveJob.approval && perms.has("approve_job")) {
+      metaRow.append(button("Approve plan", () => request("/act", {id: liveJob.id, action: "approve", approval: liveJob.approval}), "primary push"));
+      metaRow.append(button("Open job", () => openJob(run.job_id)));
+    } else if (run.job_id) {
       metaRow.append(button("Open job", () => openJob(run.job_id), "push"));
     }
     const stageStrip = group("stages-strip");
@@ -1297,7 +1343,7 @@ function runsDashboard() {
     const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
     const details = document.createElement("details");
     details.className = "checklist-box";
-    details.open = run.status === "failed" || run.status === "running" || filtered.length <= 3;
+    details.open = run.status === "failed" || run.status === "running" || visible.length <= 3;
     const summaryEl = document.createElement("summary");
     summaryEl.textContent = "Checklist (" + cs.passed + "/" + cs.total + " passed" +
       (cs.failed ? ", " + cs.failed + " failed" : "") +
@@ -1322,8 +1368,14 @@ function runsDashboard() {
     cardNode.append(headerRow, metaRow, stageStrip, details);
     list.append(cardNode);
   }
+  if (filtered.length > visible.length) {
+    list.append(button("Show more (" + (filtered.length - visible.length) + " remaining)", () => {
+      dashboardLimit += 25;
+      render();
+    }));
+  }
   const container = group("execution",
-    group("row space", element("h2", "Runs dashboard"), element("small", filtered.length + " shown", "push")),
+    group("row space", element("h2", "Runs dashboard"), element("small", visible.length + " of " + filtered.length + " shown", "push")),
     stats, filters, list
   );
   view.replaceChildren(container);
@@ -1439,12 +1491,91 @@ function agentsPage() {
     }
   }, "primary");
 
-  const panel = group("panel",
-    element("h2", "Agent providers & models"),
-    element("p", "Choose which CLI provider (GitHub Copilot, Codex, or Claude Code) and model runs each agent role.", "muted"),
-    presets,
-    grid,
-    group("row space", saveBtn, agentSavedMessage ? element("small", agentSavedMessage, "good") : element("small", ""))
+  const preflight = data.provider_preflight || {providers: {}, roles: {}};
+  const preflightRow = group("row space", element("small", "Provider preflight:", "muted"));
+  for (const [key, info] of Object.entries(preflight.providers || {})) {
+    const statusText = info.ready ? "ready" : (!info.allowed ? "blocked by policy" : "CLI missing");
+    preflightRow.append(element("span", (info.label || key) + " · " + statusText, "badge " + (info.ready ? "passed" : "failed")));
+  }
+
+  const pDraft = policyDraft || structuredClone(data.provider_policy || {
+    allowed_providers: ["copilot", "codex", "claude"],
+    allowed_models: [],
+    require_four_eyes: false,
+    max_spend_usd: 0,
+    retention_days: 90
+  });
+  policyDraft = pDraft;
+
+  const allowedChecks = group("row");
+  for (const key of ["copilot", "codex", "claude"]) {
+    const lbl = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = (pDraft.allowed_providers || []).includes(key);
+    box.onchange = () => {
+      const next = new Set(pDraft.allowed_providers || []);
+      if (box.checked) next.add(key); else next.delete(key);
+      pDraft.allowed_providers = [...next];
+    };
+    lbl.append(box, document.createTextNode(" " + (catalog[key]?.label || key)));
+    allowedChecks.append(lbl);
+  }
+  const modelsInput = document.createElement("input");
+  modelsInput.type = "text";
+  modelsInput.placeholder = "Optional glob allowlist, e.g. gemini-4-*, claude-*";
+  modelsInput.value = (pDraft.allowed_models || []).join(", ");
+  modelsInput.oninput = () => {
+    pDraft.allowed_models = modelsInput.value.split(",").map(s => s.trim()).filter(Boolean);
+  };
+  const fourEyesBox = document.createElement("input");
+  fourEyesBox.type = "checkbox";
+  fourEyesBox.checked = Boolean(pDraft.require_four_eyes);
+  fourEyesBox.onchange = () => { pDraft.require_four_eyes = fourEyesBox.checked; };
+  const fourEyesLabel = document.createElement("label");
+  fourEyesLabel.append(fourEyesBox, document.createTextNode(" Require 4-eyes separation of duties (job author cannot self-approve)"));
+
+  const spendInput = document.createElement("input");
+  spendInput.type = "number";
+  spendInput.min = "0";
+  spendInput.step = "0.5";
+  spendInput.value = String(pDraft.max_spend_usd || 0);
+  spendInput.oninput = () => { pDraft.max_spend_usd = Number(spendInput.value) || 0; };
+
+  const retentionInput = document.createElement("input");
+  retentionInput.type = "number";
+  retentionInput.min = "1";
+  retentionInput.max = "3650";
+  retentionInput.value = String(pDraft.retention_days || 90);
+  retentionInput.oninput = () => { pDraft.retention_days = parseInt(retentionInput.value, 10) || 90; };
+
+  const savePolicyBtn = button("Save governance policy", async () => {
+    const ok = await request("/policy/providers", {policy: pDraft});
+    if (ok !== false) {
+      policyDraft = null;
+      policySavedMessage = "Saved enterprise governance policy.";
+      render();
+    }
+  });
+
+  const panel = group("execution",
+    group("panel",
+      element("h2", "Agent providers & models"),
+      element("p", "Choose which CLI provider (GitHub Copilot, Codex, or Claude Code) and model runs each agent role.", "muted"),
+      preflightRow,
+      presets,
+      grid,
+      group("row space", saveBtn, agentSavedMessage ? element("small", agentSavedMessage, "good") : element("small", ""))
+    ),
+    group("panel settings",
+      element("h2", "Enterprise governance policy"),
+      element("p", "Enforce org-approved providers, model allowlists, 4-eyes approvals, spend caps, and retention.", "muted"),
+      group("row", element("strong", "Allowed providers:"), allowedChecks),
+      group("row", element("strong", "Allowed models:"), modelsInput),
+      fourEyesLabel,
+      group("row", element("strong", "Max USD spend cap (0 = off):"), spendInput, element("strong", "Retention days:"), retentionInput),
+      group("row space", savePolicyBtn, policySavedMessage ? element("small", policySavedMessage, "good") : element("small", ""))
+    )
   );
   view.replaceChildren(panel);
 }
@@ -1521,9 +1652,17 @@ function render() {
       const activeSummary = Object.keys(cfg).length
         ? Object.entries(cfg).map(([role, item]) => role + ": " + item.provider + "/" + item.model).join(" · ")
         : "Coding agent · " + (data.coding_provider || "codex");
-      const health = group("timeline", element("p", activeSummary), element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
-        (data.factory ? " · Factory service" : " · Local SQLite · " +
-          (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
+      const who = data.principal ? ("Signed in as " + data.principal.subject + " (" + data.principal.role + " via " + data.principal.auth_method + ")") : "";
+      const health = group("timeline",
+        ...(who ? [element("p", who)] : []),
+        element("p", activeSummary),
+        element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+          (data.factory ? " · Factory service" : " · Local SQLite · " +
+            (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
+      for (const [role, status] of Object.entries(data.provider_preflight?.roles || {})) {
+        health.append(element("p", role + " preflight (" + status.provider + "/" + status.model + "): " +
+          (status.ready ? "ready" : (status.issue || "unavailable")), status.ready ? "good" : "warn"));
+      }
       for (const name of data.pending_workers || []) {
         if (!data.acknowledge_workers?.includes(name)) {
           health.append(element("p", name + " · Waiting for Kubernetes cleanup or the Job deadline."));

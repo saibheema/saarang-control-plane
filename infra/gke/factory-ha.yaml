@@ -1,0 +1,176 @@
+# High-Availability stateless Saarang Enterprise deployment (Phase 3)
+# Uses external PostgreSQL (SKIP LOCKED), RollingUpdate, PDB, HPA, and separate web/worker deployments.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: saarang-web
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: saarang-worker
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: saarang-worker-launcher
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: saarang-worker-launcher
+subjects:
+  - kind: ServiceAccount
+    name: saarang-worker
+roleRef:
+  apiGroup: rbac.authorization.k8s.io/v1
+  kind: Role
+  name: saarang-worker-launcher
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: isolate-saarang-workers
+spec:
+  podSelector:
+    matchLabels:
+      app: saarang-sandbox-worker
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: saarang-web
+spec:
+  type: ClusterIP
+  selector:
+    app: saarang-web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: saarang-web
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: saarang-web
+  template:
+    metadata:
+      labels:
+        app: saarang-web
+    spec:
+      serviceAccountName: saarang-web
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web
+          image: saarang-factory:local
+          imagePullPolicy: IfNotPresent
+          command: ["uvicorn", "saarang.asgi:create_asgi_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SAARANG_STORE_BACKEND
+              value: postgres
+            - name: SAARANG_LOG_FORMAT
+              value: json
+            - name: SAARANG_RATE_LIMIT
+              value: "120"
+            - name: SAARANG_REQUIRE_FOUR_EYES
+              value: "1"
+            - name: SAARANG_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: saarang-enterprise
+                  key: database_url
+            - name: SAARANG_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: saarang-enterprise
+                  key: jwt_secret
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: saarang-web-pdb
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: saarang-web
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: saarang-web-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: saarang-web
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

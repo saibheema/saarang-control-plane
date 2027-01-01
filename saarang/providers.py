@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import shutil
+import sys
 
 PROVIDERS = ("copilot", "codex", "claude")
 AGENT_ROLES = ("planner", "developer", "reviewer", "tester")
@@ -186,4 +188,57 @@ def coding_provider(name=None, *, role=None, saved=None):
         chosen = role_selection("planner", saved=saved)["provider"]
         return _PROVIDER_CLASSES[chosen]()
     return _PROVIDER_CLASSES[default_provider_name()]()
+
+
+def _find_cli(name):
+    binary = shutil.which(name)
+    if not binary and sys.platform == "darwin":
+        extra = ["/opt/homebrew/bin", "/usr/local/bin"]
+        if name == "codex":
+            extra.append("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS")
+        binary = shutil.which(name, path=os.pathsep.join(extra))
+    return binary
+
+
+def preflight(saved=None, policy=None):
+    """Check CLI availability and policy compliance for every provider and active role."""
+    from . import governance
+
+    active_policy = governance.effective_policy(policy)
+    resolved = agent_config(saved=saved)
+    allowed_providers = set(active_policy["allowed_providers"])
+
+    providers_status = {}
+    for name in PROVIDERS:
+        binary = _find_cli(name)
+        allowed = name in allowed_providers
+        providers_status[name] = {
+            "label": PROVIDER_CATALOG[name]["label"],
+            "installed": bool(binary),
+            "binary": binary or "",
+            "allowed": allowed,
+            "ready": bool(binary) and allowed,
+        }
+
+    roles_status = {}
+    all_ready = True
+    for role, entry in resolved.items():
+        issue = None
+        try:
+            governance.check_agent_policy({role: entry}, active_policy)
+        except ValueError as error:
+            issue = str(error)
+        pinfo = providers_status[entry["provider"]]
+        if not issue and not pinfo["installed"]:
+            issue = f"{pinfo['label']} binary not installed on host"
+        ready = issue is None
+        if not ready:
+            all_ready = False
+        roles_status[role] = {**entry, "ready": ready, "issue": issue}
+
+    return {
+        "ready": all_ready,
+        "providers": providers_status,
+        "roles": roles_status,
+    }
 
