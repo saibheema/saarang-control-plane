@@ -38,6 +38,8 @@ class InvalidModelOutput(PlanningError):
 
 
 recovery_deadline = ContextVar("recovery_deadline", default=None)
+active_model_role = ContextVar("active_model_role", default=None)
+active_model_provider = ContextVar("active_model_provider", default=None)
 
 
 def docker_timeout(limit):
@@ -324,11 +326,131 @@ def commit_sources(repository, commit, files, active, *, max_bytes=24000, reader
     return sources
 
 
-def model(prompt, active, lock_fd, *, model_name=None, effort=None):
-    """One bounded, read-only model call with no checkout or inherited tracker key."""
-    from .providers import coding_provider
+def _parse_model_json(text, usage):
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            cleaned = "\n".join(lines[1:-1]).strip()
+    try:
+        return read_json(cleaned), usage
+    except json.JSONDecodeError as error:
+        code = "incomplete_json" if error.pos >= len(cleaned.rstrip()) or error.msg.startswith(
+            "Unterminated string") else "invalid_json"
+        raise InvalidModelOutput(usage, code=code, line=error.lineno, column=error.colno) from None
+    except PlanningError:
+        raise InvalidModelOutput(usage, code="duplicate_fields") from None
+    except (ValueError, RecursionError):
+        raise InvalidModelOutput(usage, code="invalid_json_value") from None
 
-    return coding_provider().generate(prompt, active, lock_fd, model_name=model_name, effort=effort)
+
+def model(prompt, active, lock_fd, *, model_name=None, effort=None, provider_name=None, role=None):
+    """One bounded, read-only model call with no checkout or inherited tracker key."""
+    from .providers import coding_provider, role_selection
+
+    role = role or active_model_role.get()
+    provider_name = provider_name or active_model_provider.get()
+    if role and not model_name and not provider_name:
+        selected = role_selection(role)
+        provider_name = selected["provider"]
+        # Keep Codex CLI's default local model unless a non-codex provider or explicit role model is active.
+        if provider_name != "codex" or os.getenv(f"SAARANG_{role.upper()}_MODEL"):
+            model_name = selected["model"]
+    return coding_provider(provider_name, role=role).generate(
+        prompt, active, lock_fd, model_name=model_name, effort=effort
+    )
+
+
+def copilot_model(prompt, active, lock_fd, *, model_name=None, effort=None):
+    binary = shutil.which("copilot")
+    if not binary and sys.platform == "darwin":
+        binary = shutil.which("copilot", path=os.pathsep.join(("/opt/homebrew/bin", "/usr/local/bin")))
+    if not binary:
+        raise PlanningError("Install and sign in to GitHub Copilot CLI to run repository jobs")
+    command = [
+        binary, "--no-auto-update", "--no-custom-instructions",
+        "--disable-builtin-mcps", "--no-ask-user", "--output-format", "json",
+    ]
+    if model_name:
+        command.extend(["--model", model_name])
+    if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+        command.extend(["--reasoning-effort", effort])
+    # Place variadic --available-tools last with empty string so no tools are exposed.
+    command.extend(["--available-tools", ""])
+    environment = runtime.environment("COPILOT_HOME", "GITHUB_TOKEN", "GH_TOKEN")
+    with tempfile.TemporaryDirectory() as directory:
+        result = run(command, active, 480 if model_name else 120, cwd=directory, env=environment,
+                     payload=prompt, lock_fd=lock_fd)
+        if result.returncode:
+            raise PlanningError("Copilot CLI call failed. Check `copilot` sign-in and model access.")
+    messages = []
+    input_tokens = 0
+    output_tokens = 0
+    saw_result = False
+    for line in result.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "assistant.message":
+            data = event.get("data") or {}
+            if data.get("toolRequests"):
+                raise PlanningError("The agent attempted a tool call")
+            content = data.get("content")
+            if isinstance(content, str) and content.strip():
+                messages.append(content)
+            if isinstance(data.get("outputTokens"), int):
+                output_tokens += data["outputTokens"]
+            if isinstance(data.get("inputTokens"), int):
+                input_tokens += data["inputTokens"]
+        elif kind == "result":
+            saw_result = True
+            if event.get("exitCode") not in (None, 0):
+                raise PlanningError("Copilot CLI exited with a non-zero status")
+    if not saw_result and not messages:
+        raise PlanningError("Incomplete Copilot CLI response")
+    usage = {"input_tokens": input_tokens, "output_tokens": output_tokens}
+    if not messages:
+        raise InvalidModelOutput(usage, "The model returned no answer", code="missing_message")
+    return _parse_model_json(messages[-1], usage)
+
+
+def claude_model(prompt, active, lock_fd, *, model_name=None, effort=None):
+    binary = shutil.which("claude")
+    if not binary and sys.platform == "darwin":
+        binary = shutil.which("claude", path=os.pathsep.join(("/opt/homebrew/bin", "/usr/local/bin")))
+    if not binary:
+        raise PlanningError("Install and sign in to Claude Code CLI to run repository jobs")
+    command = [binary, "-p", "--output-format", "json", "--tools", ""]
+    if model_name:
+        command.extend(["--model", model_name])
+    environment = runtime.environment("ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")
+    with tempfile.TemporaryDirectory() as directory:
+        result = run(command, active, 480 if model_name else 120, cwd=directory, env=environment,
+                     payload=prompt, lock_fd=lock_fd)
+        if result.returncode:
+            raise PlanningError("Claude Code CLI call failed. Check `claude` sign-in and model access.")
+    try:
+        envelope = json.loads(result.stdout)
+    except ValueError as error:
+        raise PlanningError("Invalid Claude Code response") from error
+    if not isinstance(envelope, dict) or envelope.get("is_error"):
+        raise PlanningError("Claude Code returned an error response")
+    raw_usage = envelope.get("usage") or {}
+    usage = {
+        "input_tokens": int(raw_usage.get("input_tokens") or 0),
+        "output_tokens": int(raw_usage.get("output_tokens") or 0),
+    }
+    text = envelope.get("result")
+    if not isinstance(text, str) or not text.strip():
+        raise InvalidModelOutput(usage, "The model returned no answer", code="missing_message")
+    return _parse_model_json(text, usage)
 
 
 def codex_model(prompt, active, lock_fd, *, model_name=None, effort=None):
@@ -392,12 +514,15 @@ def codex_model(prompt, active, lock_fd, *, model_name=None, effort=None):
 
 def ask(role, prompt, active, lock_fd, reserve):
     report_usage = reserve(role) if reserve else None
+    role_token = active_model_role.set(role)
     try:
         result, usage = model(prompt, active, lock_fd)
     except InvalidModelOutput as error:
         if report_usage:
             report_usage(error.usage)
         raise
+    finally:
+        active_model_role.reset(role_token)
     if report_usage:
         report_usage(usage)
     return result, usage

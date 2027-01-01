@@ -23,7 +23,10 @@ def validate(settings):
 
 
 def choose(settings, context, task, source, attempt):
-    limits = {**DEFAULTS, **settings}
+    from saarang.providers import role_selection
+
+    dev_default = role_selection("developer")["model"]
+    limits = {**DEFAULTS, "standard": dev_default, "advanced": dev_default, **settings}
     reasons = []
     if context["security"]:
         reasons.append("security")

@@ -28,8 +28,8 @@ FOCUSED = {"profile":graphify_view.PROFILE, "driver":"local_graphify_reader_revi
                "superseded_revision_unavailable"), True)}
 
 # Host-installed runtime only. These files are not projected into role grants.
-APP_MODULES = ("__init__", "__main__", "audit", "cloud", "fixture", "inbox", "intake_review", "kube",
-               "linear", "project", "providers", "publish", "runtime", "store_cloud", "store_common",
+APP_MODULES = ("__init__", "__main__", "audit", "cloud", "dashboard", "fixture", "inbox", "intake_review",
+               "kube", "linear", "project", "providers", "publish", "runtime", "store_cloud", "store_common",
                "store_linear", "store_publish", "workspace")
 EXTRA_HOST = ("checklist", "evidence", "export_build", "export_tester", "fixture_continuation", "graphify_catalog",
               "graphify_fixture_artifacts", "graphify_observer", "graphify_startup", "graphify_view", "impact",

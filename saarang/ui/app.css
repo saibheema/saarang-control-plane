@@ -131,3 +131,29 @@ pre { overflow: auto; padding: 14px; border-radius: 8px; background: var(--bg); 
   font-weight: 600;
   pointer-events: none;
 }
+
+.summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.stat-card { border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 12px 14px; }
+.stat-card strong { display: block; font-size: 22px; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.runs-list { display: grid; gap: 12px; }
+.run-card { border: 1px solid var(--line); background: var(--panel); border-radius: 13px; padding: 16px; display: grid; gap: 10px; }
+.badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid var(--line); background: var(--bg); }
+.badge.passed, .badge.reviewed { color: var(--good); border-color: var(--good); }
+.badge.failed, .badge.blocked, .badge.flagged { color: var(--warn); border-color: var(--warn); }
+.badge.running { color: var(--accent); border-color: var(--accent); background: var(--soft); }
+.badge.waiting, .badge.paused { color: #b26a00; border-color: #e19732; }
+.stages-strip { display: flex; flex-wrap: wrap; gap: 6px; }
+.stage-pill { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 4px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); }
+.stage-pill.passed { border-color: var(--good); color: var(--good); }
+.stage-pill.running { border-color: var(--accent); background: var(--soft); color: var(--accent); }
+.stage-pill.failed { border-color: var(--warn); color: var(--warn); }
+.stage-pill.waiting { border-color: #e19732; }
+.checklist-box { border-top: 1px solid var(--line); padding-top: 8px; }
+.checklist-box summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.checklist-items { display: grid; gap: 6px; margin-top: 10px; }
+.checklist-row { display: grid; grid-template-columns: 72px 1fr auto auto; gap: 10px; align-items: center; padding: 6px 10px; border-radius: 8px; background: var(--bg); font-size: 13px; }
+.agents-grid { display: grid; gap: 12px; max-width: 820px; }
+.agent-row { display: grid; grid-template-columns: 150px 180px 1fr; gap: 10px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); }
+@media (max-width: 760px) {
+  .agent-row, .checklist-row { grid-template-columns: 1fr; }
+}

@@ -14,6 +14,9 @@ let revisionDraft = null;
 let tab = "Timeline";
 let graph = null;
 let layout = "Board";
+let dashboardFilter = "all";
+let agentDraft = null;
+let agentSavedMessage = "";
 let pending = Promise.resolve();
 let polling = false;
 const refreshingPR = new Set();
@@ -64,7 +67,8 @@ function navigate(destination, id) {
   selected = id;
   graph = null;
   tab = "Timeline";
-  if (page !== "Jobs") search.value = "";
+  if (page !== "Jobs" && page !== "Dashboard") search.value = "";
+  if (page !== "Agents") { agentDraft = null; agentSavedMessage = ""; }
   render();
 }
 
@@ -1232,6 +1236,219 @@ function repositories() {
   view.replaceChildren(panel);
 }
 
+function runsDashboard() {
+  const payload = data.runs_dashboard || {summary: {total: 0, running: 0, waiting: 0, passed: 0, failed: 0, paused: 0}, runs: []};
+  const summary = payload.summary || {total: 0, running: 0, waiting: 0, passed: 0, failed: 0, paused: 0};
+  const query = search.value.toLowerCase().trim();
+  const stats = group("summary-grid",
+    group("stat-card", element("small", "Total runs"), element("strong", String(summary.total || 0))),
+    group("stat-card", element("small", "Running"), element("strong", String(summary.running || 0))),
+    group("stat-card", element("small", "Waiting"), element("strong", String(summary.waiting || 0))),
+    group("stat-card", element("small", "Passed"), element("strong", String(summary.passed || 0), "good")),
+    group("stat-card", element("small", "Failed"), element("strong", String(summary.failed || 0), "warn")),
+    group("stat-card", element("small", "Paused"), element("strong", String(summary.paused || 0)))
+  );
+  const filters = group("row space");
+  for (const [key, label] of [
+    ["all", "All"], ["running", "Running"], ["waiting", "Waiting"],
+    ["passed", "Passed"], ["failed", "Failed"], ["paused", "Paused"]
+  ]) {
+    const toggle = button(label, () => { dashboardFilter = key; render(); });
+    toggle.setAttribute("aria-pressed", dashboardFilter === key);
+    filters.append(toggle);
+  }
+  const filtered = (payload.runs || []).filter(run => {
+    if (dashboardFilter !== "all" && run.status !== dashboardFilter) return false;
+    if (!query) return true;
+    return [run.run_id, run.ticket, run.task, run.repository, run.status, ...(run.models || []), ...(run.providers || [])]
+      .some(value => String(value || "").toLowerCase().includes(query));
+  });
+  const list = group("runs-list");
+  list.dataset.runsDashboard = "true";
+  if (!filtered.length) {
+    list.append(group("panel", element("p", payload.runs?.length ? "No runs match this filter." : "No runs recorded yet. Create a job from Home to see runs and checklists.")));
+  }
+  for (const run of filtered) {
+    const cardNode = group("run-card");
+    cardNode.dataset.runId = run.run_id;
+    cardNode.dataset.runStatus = run.status;
+    const headerRow = group("row",
+      element("strong", (run.job_id ? "Job " + run.job_id + " · " : "") + run.task),
+      element("span", run.status, "badge " + run.status),
+      element("small", "Rev " + run.revision + " · " + run.source, "push")
+    );
+    const metaParts = [run.ticket];
+    if (run.repository) metaParts.push(run.repository);
+    if (run.providers?.length) metaParts.push("Providers: " + run.providers.join(", "));
+    if (run.models?.length) metaParts.push("Models: " + run.models.join(", "));
+    if (run.updated_at) metaParts.push("Updated: " + new Date(run.updated_at).toLocaleString());
+    const metaRow = group("row", element("small", metaParts.join(" · "), "muted"));
+    if (run.job_id) {
+      metaRow.append(button("Open job", () => openJob(run.job_id), "push"));
+    }
+    const stageStrip = group("stages-strip");
+    for (const stage of run.stages || []) {
+      const label = stage.elapsed_ms != null ? stage.name + " (" + (stage.elapsed_ms / 1000).toFixed(1) + "s)" : stage.name;
+      const pill = element("span", label + " · " + stage.status, "stage-pill " + stage.status);
+      pill.dataset.stage = stage.name;
+      pill.dataset.stageStatus = stage.status;
+      stageStrip.append(pill);
+    }
+    const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
+    const details = document.createElement("details");
+    details.className = "checklist-box";
+    details.open = run.status === "failed" || run.status === "running" || filtered.length <= 3;
+    const summaryEl = document.createElement("summary");
+    summaryEl.textContent = "Checklist (" + cs.passed + "/" + cs.total + " passed" +
+      (cs.failed ? ", " + cs.failed + " failed" : "") +
+      (cs.pending ? ", " + cs.pending + " pending" : "") + ")";
+    details.append(summaryEl);
+    const itemsBox = group("checklist-items");
+    if (!(run.checklist || []).length) {
+      itemsBox.append(element("small", "No checklist items recorded for this run yet.", "muted"));
+    }
+    for (const item of run.checklist || []) {
+      const row = group("checklist-row",
+        element("strong", item.id || "-"),
+        element("span", item.label || ""),
+        element("small", item.role || "", "muted"),
+        element("span", item.status || "pending", "badge " + (item.status || "pending"))
+      );
+      row.dataset.checkId = item.id || "";
+      row.dataset.checkStatus = item.status || "pending";
+      itemsBox.append(row);
+    }
+    details.append(itemsBox);
+    cardNode.append(headerRow, metaRow, stageStrip, details);
+    list.append(cardNode);
+  }
+  const container = group("execution",
+    group("row space", element("h2", "Runs dashboard"), element("small", filtered.length + " shown", "push")),
+    stats, filters, list
+  );
+  view.replaceChildren(container);
+}
+
+function agentsPage() {
+  const catalog = data.provider_catalog || {
+    copilot: {label: "GitHub Copilot CLI", models: ["gemini-4-neon", "gemini-4-hydrogen", "claude-sonnet-5.5", "claude-opus-5.5", "gpt-5.6-sol", "auto"],
+      default_models: {planner: "gemini-4-neon", developer: "gemini-4-hydrogen", reviewer: "gemini-4-neon", tester: "gemini-4-hydrogen"}},
+    codex: {label: "Codex CLI", models: ["gpt-6.1-terra", "gpt-5.4", "o3"],
+      default_models: {planner: "gpt-6.1-terra", developer: "gpt-6.1-terra", reviewer: "gpt-6.1-terra", tester: "gpt-6.1-terra"}},
+    claude: {label: "Claude Code CLI", models: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+      default_models: {planner: "claude-opus-4-6", developer: "claude-sonnet-4-6", reviewer: "claude-opus-4-6", tester: "claude-sonnet-4-6"}}
+  };
+  const current = agentDraft || structuredClone(data.agent_config || {
+    planner: {provider: "copilot", model: "gemini-4-neon"},
+    developer: {provider: "copilot", model: "gemini-4-hydrogen"},
+    reviewer: {provider: "copilot", model: "gemini-4-neon"},
+    tester: {provider: "copilot", model: "gemini-4-hydrogen"}
+  });
+  agentDraft = current;
+
+  const roles = [
+    ["planner", "Planner"],
+    ["developer", "Developer (Implementer)"],
+    ["reviewer", "Reviewer"],
+    ["tester", "Tester"]
+  ];
+
+  const applyPreset = preset => {
+    agentDraft = structuredClone(preset);
+    agentSavedMessage = "";
+    render();
+  };
+
+  const presets = group("row space",
+    element("small", "Presets:", "muted"),
+    button("Copilot · Gemini Neon + Hydrogen", () => applyPreset({
+      planner: {provider: "copilot", model: "gemini-4-neon"},
+      developer: {provider: "copilot", model: "gemini-4-hydrogen"},
+      reviewer: {provider: "copilot", model: "gemini-4-neon"},
+      tester: {provider: "copilot", model: "gemini-4-hydrogen"}
+    })),
+    button("Codex · GPT-6.1 Terra", () => applyPreset({
+      planner: {provider: "codex", model: "gpt-6.1-terra"},
+      developer: {provider: "codex", model: "gpt-6.1-terra"},
+      reviewer: {provider: "codex", model: "gpt-6.1-terra"},
+      tester: {provider: "codex", model: "gpt-6.1-terra"}
+    })),
+    button("Claude Code · Opus + Sonnet", () => applyPreset({
+      planner: {provider: "claude", model: "claude-opus-4-6"},
+      developer: {provider: "claude", model: "claude-sonnet-4-6"},
+      reviewer: {provider: "claude", model: "claude-opus-4-6"},
+      tester: {provider: "claude", model: "claude-sonnet-4-6"}
+    }))
+  );
+
+  const grid = group("agents-grid");
+  for (const [role, title] of roles) {
+    const entry = current[role] || {provider: "copilot", model: "gemini-4-neon"};
+    const provSelect = document.createElement("select");
+    provSelect.setAttribute("aria-label", title + " provider");
+    provSelect.dataset.agentProvider = role;
+    for (const [key, info] of Object.entries(catalog)) {
+      const opt = document.createElement("option");
+      opt.value = key;
+      opt.textContent = info.label || key;
+      if (key === entry.provider) opt.selected = true;
+      provSelect.append(opt);
+    }
+
+    const modelInput = document.createElement("input");
+    modelInput.type = "text";
+    modelInput.value = entry.model || "";
+    modelInput.setAttribute("aria-label", title + " model");
+    modelInput.dataset.agentModel = role;
+    const listId = "models-" + role;
+    modelInput.setAttribute("list", listId);
+    const datalist = document.createElement("datalist");
+    datalist.id = listId;
+    for (const m of (catalog[entry.provider]?.models || [])) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      datalist.append(opt);
+    }
+
+    provSelect.onchange = () => {
+      const nextProvider = provSelect.value;
+      const defaultModel = catalog[nextProvider]?.default_models?.[role] || (catalog[nextProvider]?.models?.[0] || "");
+      current[role] = {provider: nextProvider, model: defaultModel};
+      agentSavedMessage = "";
+      render();
+    };
+    modelInput.oninput = () => {
+      current[role] = {provider: provSelect.value, model: modelInput.value.trim()};
+      agentSavedMessage = "";
+    };
+
+    const row = group("agent-row",
+      element("strong", title),
+      provSelect,
+      group("row", modelInput, datalist)
+    );
+    grid.append(row);
+  }
+
+  const saveBtn = button("Save agent configuration", async () => {
+    const ok = await request("/agents/config", {agents: current});
+    if (ok !== false) {
+      agentDraft = null;
+      agentSavedMessage = "Saved per-agent provider and model configuration.";
+      render();
+    }
+  }, "primary");
+
+  const panel = group("panel",
+    element("h2", "Agent providers & models"),
+    element("p", "Choose which CLI provider (GitHub Copilot, Codex, or Claude Code) and model runs each agent role.", "muted"),
+    presets,
+    grid,
+    group("row space", saveBtn, agentSavedMessage ? element("small", agentSavedMessage, "good") : element("small", ""))
+  );
+  view.replaceChildren(panel);
+}
+
 function render() {
   const status = stopping ? "stopping" : connected ? data.mode : "disconnected";
   window.webkit?.messageHandlers?.status?.postMessage(status);
@@ -1255,6 +1472,8 @@ function render() {
   }
   view.className = page === "Home" ? "home" : "";
   if (page === "Home") return home();
+  if (page === "Dashboard") return runsDashboard();
+  if (page === "Agents") return agentsPage();
   if (page === "Linear") return linearPreview();
   if (page === "Repositories") return repositories();
   if (page === "Job") return detail();
@@ -1267,7 +1486,7 @@ function render() {
       if (!summaries.length) panel.append(element("p", data.planner_error || "No planner runs for these jobs."));
       for (const [job, metrics] of summaries) {
         const rate = metrics.success_rate === null ? "Unknown" : Math.round(metrics.success_rate * 100) + "%";
-        const card = group("card", element("strong", "Job " + job + " · Codex CLI"),
+        const card = group("card", element("strong", "Job " + job + " · " + (data.coding_provider || "codex")),
           element("p", metrics.completed + " completed / " + metrics.attempted + " attempted · " +
                   metrics.verified + " independently verified · " + rate),
           element("p", (metrics.elapsed_ms / 1000).toFixed(2) + " s elapsed · " +
@@ -1298,7 +1517,11 @@ function render() {
       })) : element("p", "No recorded model calls.");
     },
     Health: () => {
-      const health = group("timeline", element("p", "Coding agent · Codex CLI only"), element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+      const cfg = data.agent_config || {};
+      const activeSummary = Object.keys(cfg).length
+        ? Object.entries(cfg).map(([role, item]) => role + ": " + item.provider + "/" + item.model).join(" · ")
+        : "Coding agent · " + (data.coding_provider || "codex");
+      const health = group("timeline", element("p", activeSummary), element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
         (data.factory ? " · Factory service" : " · Local SQLite · " +
           (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
       for (const name of data.pending_workers || []) {

@@ -7,8 +7,6 @@ import tempfile
 from pathlib import Path
 from pydantic import TypeAdapter, ValidationError
 
-from saarang.providers import coding_provider
-
 from .spec import Assessment, NativeDraft, Research, RepairReview, Review, Stretch, Triage
 
 DEFAULT_MODEL = "gpt-6.1-terra"
@@ -146,9 +144,19 @@ def draft_schema(context):
 
 
 class Model:
-    def __init__(self, settings=None):
-        self.provider = coding_provider().name
-        self.name = (settings or {}).get("name") or os.getenv("SAARANG_PLANNER_MODEL") or DEFAULT_MODEL
+    def __init__(self, settings=None, *, role="planner"):
+        from saarang.providers import role_selection
+
+        self.role = role
+        selected = role_selection(role)
+        self.provider = (settings or {}).get("provider") or selected["provider"]
+        pinned = (settings or {}).get("name")
+        if pinned:
+            self.name = pinned
+        elif role == "planner" and os.getenv("SAARANG_PLANNER_MODEL"):
+            self.name = os.getenv("SAARANG_PLANNER_MODEL")
+        else:
+            self.name = selected["model"] or DEFAULT_MODEL
 
     def search(self, topic, skill, settings):
         raise ValueError("Supply reviewed public evidence for Codex planning")
@@ -210,13 +218,18 @@ class Model:
                          "Do not use Markdown fences or commentary. Escape newlines in JSON strings.")
         from saarang import project
 
+        role_token = project.active_model_role.set(self.role)
+        provider_token = project.active_model_provider.set(self.provider)
         try:
             output, usage = project.model(instructions + "\n" + payload, lambda: True, None,
                                           model_name=self.name, effort=effort)
         except project.InvalidModelOutput as error:
-            record_usage(self.name, error.usage)
+            record_usage(self.name, error.usage, provider=self.provider)
             raise
-        record_usage(self.name, usage)
+        finally:
+            project.active_model_provider.reset(provider_token)
+            project.active_model_role.reset(role_token)
+        record_usage(self.name, usage, provider=self.provider)
         try:
             result = adapter.validate_python(output)
         except ValidationError as error:

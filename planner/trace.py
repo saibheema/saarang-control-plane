@@ -17,10 +17,12 @@ EVENT_CHANNEL = "saarang_agent_events"
 active_step = ContextVar("active_step", default=None)
 
 
-def record_usage(model, usage):
+def record_usage(model, usage, *, provider=None):
     step = active_step.get()
     if step is not None:
-        step.details.update(provider="codex", model=model, usage=usage, cost=None)
+        from saarang.providers import coding_provider
+
+        step.details.update(provider=provider or coding_provider().name, model=model, usage=usage, cost=None)
 
 
 EXITS = {

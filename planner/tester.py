@@ -481,7 +481,7 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
         check()
         grants = quality[role]
         policy.require(grants, "qa_read" if role == "tester" else "review_read", "tool")
-        model = tools.Model(policy.require(grants, "model", "tool"))
+        model = tools.Model(policy.require(grants, "model", "tool"), role=role)
         trace.memory = Memory(db, run_id, role, task_id=task)
         if role == "reviewer" and trace.memory.reference_only:
             pending = acceptance_snapshot(db, run_id, handoff, browser, allow_pending=True)
@@ -1281,7 +1281,7 @@ def verify(db, run_id, grants, skill, versions, handoffs, files, units, targets,
 
     def design(state):
         retry = state.get("retry", False)
-        model = tools.Model({"name": settings.get("name", tools.DEFAULT_MODEL)})
+        model = tools.Model({"name": settings["name"]} if "name" in settings else None, role="tester")
         with trace.step("test_design", candidate=candidate, model=model.name, skills=versions) as step:
             step.reader = memories[tasks[0]]
             contracts = [{key: task[key] for key in ("task", "action", "requirements", "checks", "read_paths")}
