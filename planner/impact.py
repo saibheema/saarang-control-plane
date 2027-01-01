@@ -223,7 +223,8 @@ def packet(spec, files, edits, authorized, protected):
     contracts = contract_inventory(source)
     fields.update(case["witness"]["field"] for contract in contracts for case in contract["cases"])
     variants = producer_variants(source, fields)
-    key = lambda item: (item["path"], item["field"], item["value"])
+    def key(item):
+        return (item["path"], item["field"], item["value"])
     revised = {key(item): item for item in producer_variants({**source, **edits}, fields)}
     original = {key(item) for item in variants}
     for item in variants:

@@ -12,7 +12,8 @@ from . import policy
 
 ROLES = ("planner", "developer", "reviewer", "tester", "delivery")
 REPAIR_FILES = {
-    "planner/build.py", "planner/developer.py", "planner/tester.py", "planner/tools.py", "planner/reviewer.py",
+    "planner/build.py", "planner/export_build.py", "planner/developer.py", "planner/tester.py",
+    "planner/export_tester.py", "planner/tools.py", "planner/reviewer.py",
     "planner/trace.py", "planner/workflow_fixture.py", "planner/assertions.py",
     "planner/skills/dev_implementation.yaml", "planner/skills/dev_unit_tests.yaml",
     "planner/__main__.py", "planner/schema.sql", "planner/continuity.py", "planner/README.md",

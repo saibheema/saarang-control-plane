@@ -3,10 +3,15 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
+import os
+import threading
+import time
 from uuid import uuid4
 
 from langgraph.errors import GraphInterrupt
 from psycopg.types.json import Jsonb
+
+EVENT_CHANNEL = "saarang_agent_events"
 
 
 active_step = ContextVar("active_step", default=None)
@@ -163,6 +168,7 @@ class Trace:
         self.db.execute("""INSERT INTO agent_events(run_id,step_id,phase,agent,task_id,payload,digest)
                            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
                         (self.run_id, step_id, phase, actor, task_id, Jsonb(body), policy.digest(body)))
+        self.db.execute("SELECT pg_notify(%s, %s)", (EVENT_CHANNEL, self.run_id))
 
     @contextmanager
     def step(self, name, *, task_id=None, **details):
@@ -297,7 +303,6 @@ def history(db, scope, job, *, run_id=None, task_id=None):
 
 
 def read_connection():
-    import os
     import psycopg
     from psycopg.conninfo import conninfo_to_dict
     from psycopg.rows import dict_row
@@ -306,6 +311,98 @@ def read_connection():
     options = conninfo_to_dict(url).get("options", "")
     options += " -c default_transaction_read_only=on -c statement_timeout=2000"
     return psycopg.connect(url, row_factory=dict_row, connect_timeout=2, options=options)
+
+
+class EventHub:
+    """Single shared PostgreSQL LISTEN/NOTIFY fan-out hub for SSE streams.
+
+    Avoids holding one idle Postgres connection per connected browser tab.
+    """
+
+    def __init__(self, channel=EVENT_CHANNEL):
+        self.channel = channel
+        self._lock = threading.Lock()
+        self._subscribers = {}
+        self._listener = None
+        self._listener_url = None
+        self._stop = threading.Event()
+
+    def _ensure_listener(self, url):
+        if self._listener is not None and self._listener.is_alive() and self._listener_url == url:
+            return
+        self._stop.set()
+        self._stop = threading.Event()
+        self._listener_url = url
+        stop = self._stop
+        self._listener = threading.Thread(target=self._run, args=(url, stop), daemon=True, name="saarang-sse-hub")
+        self._listener.start()
+
+    def _has_subscribers(self):
+        with self._lock:
+            return any(self._subscribers.values())
+
+    def _dispatch(self, run_id):
+        with self._lock:
+            targets = list(self._subscribers.get(run_id, ()))
+        for waiter in targets:
+            waiter.set()
+
+    def _wake_all(self):
+        with self._lock:
+            targets = [w for group in self._subscribers.values() for w in group]
+        for waiter in targets:
+            waiter.set()
+
+    def _run(self, url, stop):
+        import psycopg
+
+        while not stop.is_set() and self._has_subscribers():
+            try:
+                with psycopg.connect(url, autocommit=True, connect_timeout=2) as conn:
+                    conn.execute(f"LISTEN {self.channel}")
+                    # Wake subscribers once LISTEN is active so no event committed during connect is missed.
+                    self._wake_all()
+                    while not stop.is_set() and self._has_subscribers():
+                        for notify in conn.notifies(timeout=0.5):
+                            self._dispatch(notify.payload)
+            except Exception:
+                # Fall back to periodic wakeups if LISTEN temporarily drops.
+                self._wake_all()
+                stop.wait(1.0)
+
+    @contextmanager
+    def subscribe(self, run_id, stop_event):
+        url = os.environ["SAARANG_PLANNER_DB"]
+        signal = threading.Event()
+        with self._lock:
+            self._subscribers.setdefault(run_id, set()).add(signal)
+            self._ensure_listener(url)
+
+        def wait(timeout=15.0):
+            deadline = time.monotonic() + timeout
+            while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                if signal.wait(min(0.25, remaining)):
+                    signal.clear()
+                    return True
+            return False
+
+        try:
+            yield wait
+        finally:
+            with self._lock:
+                group = self._subscribers.get(run_id)
+                if group is not None:
+                    group.discard(signal)
+                    if not group:
+                        self._subscribers.pop(run_id, None)
+                if not self._subscribers:
+                    self._stop.set()
+
+
+event_hub = EventHub()
 
 
 def event_page(db, scope, job, run_id, after):

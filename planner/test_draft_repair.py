@@ -1,8 +1,6 @@
 """Actual CLI replay on disposable scopes; all provider answers are fixture data."""
 import copy
 import json
-import os
-from pathlib import Path
 from unittest.mock import patch
 
 from langgraph.checkpoint.postgres import PostgresSaver

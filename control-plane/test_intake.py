@@ -1,5 +1,4 @@
 """Run against a disposable Postgres database with TEST_DATABASE_URL."""
-import hashlib
 import hmac
 import json
 import os

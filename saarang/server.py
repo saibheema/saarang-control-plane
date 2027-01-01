@@ -544,11 +544,12 @@ class Handler(BaseHTTPRequestHandler):
         job_id, run_id, after = int(params["job"][0]), params["run"][0], int(cursor)
         started = False
         try:
-            with trace.read_connection() as db:
-                db.autocommit = True
+            with trace.event_hub.subscribe(run_id, runner.closed) as wait_for_event:
                 while not runner.closed.is_set():
                     job = intake(runner.store.path, job_id)
-                    rows = trace.event_page(db, runner.planner_scope, job, run_id, after)
+                    with trace.read_connection() as db:
+                        db.autocommit = True
+                        rows = trace.event_page(db, runner.planner_scope, job, run_id, after)
                     if not started:
                         self.send_response(200)
                         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -563,8 +564,10 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.write(f"id: {after}\nevent: {row['phase']}\ndata: {message}\n\n".encode())
                     if not rows:
                         self.wfile.write(b": idle\n\n")
-                        runner.closed.wait(1)
-                    self.wfile.flush()
+                        self.wfile.flush()
+                        wait_for_event(timeout=15.0)
+                    else:
+                        self.wfile.flush()
         except (PermissionError, ValueError, Conflict):
             if not started:
                 self.reply({"error": "Run unavailable"}, 403)

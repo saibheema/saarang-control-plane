@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m pip install ruff==0.17.8
+      - run: ruff check saarang planner control-plane tests
       - run: python -m pip install -r control-plane/requirements.txt httpx2==2.18.2
       - run: python control-plane/test_intake.py -v
         env:

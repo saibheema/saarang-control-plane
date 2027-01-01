@@ -138,7 +138,8 @@ def compare(surface, expected):
         rows = surface[group]
         wanted = expected[group]
         # A hidden marker or extra raw payload cannot stand in for the visible safe row.
-        normalize = lambda text: " ".join(text.split())
+        def normalize(text):
+            return " ".join(text.split())
         matched &= ([row["values"] for row in rows] == wanted
                     and all(row["visible"] and normalize(row["text"]) ==
                             normalize(" ".join(value for value in values.values() if value))
