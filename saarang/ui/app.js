@@ -64,20 +64,20 @@ function button(label, click, className) {
   return node;
 }
 
-function navigate(destination, id) {
+function navigate(destination, id, initialTab = "Timeline") {
   if (destination !== "Job") id = null;
   if (destination !== page || id !== selected) revisionDraft = null;
   page = destination;
   selected = id;
   graph = null;
-  tab = "Timeline";
+  tab = initialTab;
   if (page !== "Jobs" && page !== "Dashboard") search.value = "";
   if (page !== "Agents") { agentDraft = null; agentSavedMessage = ""; policyDraft = null; policySavedMessage = ""; }
   render();
 }
 
-function openJob(id) {
-  navigate("Job", id);
+function openJob(id, initialTab = "Timeline") {
+  navigate("Job", id, initialTab);
 }
 
 function eventLabel(event, interrupted = false) {
@@ -923,7 +923,7 @@ function detail() {
     plan.append(edit);
   }
   const tabs = group("row");
-  for (const name of ["Timeline", "Diff", "Evidence", "History", "Dependency graph"]) {
+  for (const name of ["Checklist", "Timeline", "Diff", "Evidence", "History", "Dependency graph"]) {
     const control = button(name, () => {
       if (name === "Dependency graph" && tab === name) {
         dependencyGraph(job, true);
@@ -937,6 +937,7 @@ function detail() {
     tabs.append(control);
   }
   const output = group("panel", tabs);
+  if (tab === "Checklist") output.append(jobChecklist(job));
   if (tab === "Dependency graph") output.append(dependencyGraph(job));
   if (tab === "Timeline") output.append(timeline(job.id));
   if (tab === "Diff") output.append(element("pre", job.evidence?.diff || "No candidate yet."));
@@ -1261,6 +1262,99 @@ async function downloadAudit(format) {
   }
 }
 
+function jobChecklist(job) {
+  const runs = data.runs_dashboard?.runs || [];
+  const run = runs.find(r => r.job_id === job.id && r.revision === job.revision)
+    || runs.find(r => r.job_id === job.id);
+  const section = group("checklist-section");
+  section.dataset.jobChecklist = String(job.id);
+  if (!run) {
+    section.append(element("p", "No checklist data recorded for this job yet.", "muted"));
+    return section;
+  }
+  const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
+  section.append(group("row",
+    element("h3", "Agent Work & Verification Checklist"),
+    element("span", cs.passed + "/" + cs.total + " passed" +
+      (cs.failed ? " · " + cs.failed + " failed" : "") +
+      (cs.pending ? " · " + cs.pending + " pending" : ""),
+      "badge " + (cs.failed ? "failed" : cs.passed === cs.total && cs.total > 0 ? "passed" : "waiting"))
+  ));
+
+  const stageGrid = group("stage-cards");
+  const cfg = data.agent_config || {};
+  const stageRoleMap = {
+    Planner: "planner", "Plan Review": "planner", Developer: "developer",
+    "Code Review": "reviewer", Tester: "tester", Delivery: "developer"
+  };
+  for (const st of run.stages || []) {
+    const roleKey = stageRoleMap[st.name];
+    const roleCfg = cfg[roleKey];
+    const cardEl = group("stage-card " + st.status,
+      group("row", element("strong", st.name), element("span", st.status, "badge " + st.status + " push")),
+      element("small", roleCfg ? roleCfg.provider + " / " + roleCfg.model : (st.elapsed_ms != null ? (st.elapsed_ms / 1000).toFixed(1) + "s" : ""), "muted")
+    );
+    cardEl.dataset.stage = st.name;
+    cardEl.dataset.stageStatus = st.status;
+    stageGrid.append(cardEl);
+  }
+  section.append(stageGrid);
+
+  const tableWrap = group("table-wrap");
+  const table = document.createElement("table");
+  table.className = "checklist-table";
+  const thead = document.createElement("thead");
+  const hrow = document.createElement("tr");
+  for (const col of ["ID", "Agent", "Work / Check", "Status", "Details"]) {
+    const th = document.createElement("th");
+    th.textContent = col;
+    hrow.append(th);
+  }
+  thead.append(hrow);
+  table.append(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const item of run.checklist || []) {
+    const tr = document.createElement("tr");
+    tr.dataset.checkId = item.id || "";
+    tr.dataset.checkStatus = item.status || "pending";
+    const tdId = document.createElement("td");
+    tdId.append(element("strong", item.id || "-"));
+    const tdRole = document.createElement("td");
+    tdRole.append(element("span", item.role || "agent", "badge"));
+    const tdLabel = document.createElement("td");
+    tdLabel.textContent = item.label || "";
+    const tdStatus = document.createElement("td");
+    tdStatus.append(element("span", item.status || "pending", "badge " + (item.status || "pending")));
+    const tdReason = document.createElement("td");
+    tdReason.append(element("small", item.reason || "", "muted"));
+    tr.append(tdId, tdRole, tdLabel, tdStatus, tdReason);
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  tableWrap.append(table);
+  section.append(tableWrap);
+
+  const workSteps = run.agent_work || [];
+  if (workSteps.length) {
+    const stepsWrap = document.createElement("details");
+    stepsWrap.open = true;
+    const stepsSummary = document.createElement("summary");
+    stepsSummary.textContent = "Agent activity steps (" + workSteps.length + ")";
+    stepsWrap.append(stepsSummary);
+    const stepList = group("timeline");
+    for (const entry of workSteps) {
+      stepList.append(element("p",
+        (entry.stage || "system") + " · " + (entry.kind || "") + " (" + (entry.status || "") + ")" +
+        (entry.timestamp ? " · " + new Date(entry.timestamp).toLocaleString() : "")
+      ));
+    }
+    stepsWrap.append(stepList);
+    section.append(stepsWrap);
+  }
+  return section;
+}
+
 function runsDashboard() {
   const payload = data.runs_dashboard || {summary: {total: 0, running: 0, waiting: 0, passed: 0, failed: 0, paused: 0}, runs: []};
   const summary = payload.summary || {total: 0, running: 0, waiting: 0, passed: 0, failed: 0, paused: 0};
@@ -1305,78 +1399,120 @@ function runsDashboard() {
       .some(value => String(value || "").toLowerCase().includes(query));
   });
   const visible = filtered.slice(0, dashboardLimit);
-  const list = group("runs-list");
-  list.dataset.runsDashboard = "true";
+  const listWrap = group("execution");
+  listWrap.dataset.runsDashboard = "true";
+
   if (!visible.length) {
-    list.append(group("panel", element("p", payload.runs?.length ? "No runs match this filter." : "No runs recorded yet. Create a job from Home to see runs and checklists.")));
-  }
-  for (const run of visible) {
-    const cardNode = group("run-card");
-    cardNode.dataset.runId = run.run_id;
-    cardNode.dataset.runStatus = run.status;
-    const headerRow = group("row",
-      element("strong", (run.job_id ? "Job " + run.job_id + " · " : "") + run.task),
-      element("span", run.status, "badge " + run.status),
-      element("small", "Rev " + run.revision + " · " + run.source, "push")
-    );
-    const metaParts = [run.ticket];
-    if (run.repository) metaParts.push(run.repository);
-    if (run.providers?.length) metaParts.push("Providers: " + run.providers.join(", "));
-    if (run.models?.length) metaParts.push("Models: " + run.models.join(", "));
-    if (run.updated_at) metaParts.push("Updated: " + new Date(run.updated_at).toLocaleString());
-    const metaRow = group("row", element("small", metaParts.join(" · "), "muted"));
-    const liveJob = run.job_id ? data.jobs.find(j => j.id === run.job_id) : null;
-    if (liveJob && liveJob.state === "design" && liveJob.approval && perms.has("approve_job")) {
-      metaRow.append(button("Approve plan", () => request("/act", {id: liveJob.id, action: "approve", approval: liveJob.approval}), "primary push"));
-      metaRow.append(button("Open job", () => openJob(run.job_id)));
-    } else if (run.job_id) {
-      metaRow.append(button("Open job", () => openJob(run.job_id), "push"));
+    listWrap.append(group("panel", element("p", payload.runs?.length ? "No runs match this filter." : "No runs recorded yet. Create a job from Home to see runs and checklists.")));
+  } else {
+    const tableWrap = group("table-wrap");
+    const table = document.createElement("table");
+    table.className = "runs-table";
+    const thead = document.createElement("thead");
+    const hrow = document.createElement("tr");
+    for (const col of ["Run", "Task", "Status", "Stages", "Checklist", "Providers & Models", "Updated", ""]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      hrow.append(th);
     }
-    const stageStrip = group("stages-strip");
-    for (const stage of run.stages || []) {
-      const label = stage.elapsed_ms != null ? stage.name + " (" + (stage.elapsed_ms / 1000).toFixed(1) + "s)" : stage.name;
-      const pill = element("span", label + " · " + stage.status, "stage-pill " + stage.status);
-      pill.dataset.stage = stage.name;
-      pill.dataset.stageStatus = stage.status;
-      stageStrip.append(pill);
-    }
-    const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
-    const details = document.createElement("details");
-    details.className = "checklist-box";
-    details.open = run.status === "failed" || run.status === "running" || visible.length <= 3;
-    const summaryEl = document.createElement("summary");
-    summaryEl.textContent = "Checklist (" + cs.passed + "/" + cs.total + " passed" +
-      (cs.failed ? ", " + cs.failed + " failed" : "") +
-      (cs.pending ? ", " + cs.pending + " pending" : "") + ")";
-    details.append(summaryEl);
-    const itemsBox = group("checklist-items");
-    if (!(run.checklist || []).length) {
-      itemsBox.append(element("small", "No checklist items recorded for this run yet.", "muted"));
-    }
-    for (const item of run.checklist || []) {
-      const row = group("checklist-row",
-        element("strong", item.id || "-"),
-        element("span", item.label || ""),
-        element("small", item.role || "", "muted"),
-        element("span", item.status || "pending", "badge " + (item.status || "pending"))
+    thead.append(hrow);
+    table.append(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const run of visible) {
+      const tr = document.createElement("tr");
+      tr.dataset.runId = run.run_id;
+      tr.dataset.runStatus = run.status;
+      if (run.job_id) {
+        tr.tabIndex = 0;
+        tr.setAttribute("role", "button");
+        tr.onclick = () => openJob(run.job_id, "Checklist");
+        tr.onkeydown = event => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openJob(run.job_id, "Checklist");
+          }
+        };
+      }
+
+      const tdRun = document.createElement("td");
+      tdRun.append(element("strong", run.job_id ? "Job " + run.job_id : run.run_id.slice(0, 8)),
+                   document.createElement("br"),
+                   element("small", run.ticket + " · r" + run.revision, "muted"));
+
+      const tdTask = document.createElement("td");
+      tdTask.append(element("span", run.task || ""));
+      if (run.repository) {
+        tdTask.append(document.createElement("br"), element("small", run.repository, "muted"));
+      }
+
+      const tdStatus = document.createElement("td");
+      tdStatus.append(element("span", run.status, "badge " + run.status));
+
+      const tdStages = document.createElement("td");
+      const stageStrip = group("stages-strip");
+      for (const stage of run.stages || []) {
+        const pill = element("span", stage.name + " · " + stage.status, "stage-pill " + stage.status);
+        pill.dataset.stage = stage.name;
+        pill.dataset.stageStatus = stage.status;
+        stageStrip.append(pill);
+      }
+      tdStages.append(stageStrip);
+
+      const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
+      const tdCheck = document.createElement("td");
+      const checkClass = cs.failed ? "failed" : (cs.passed === cs.total && cs.total > 0 ? "passed" : "waiting");
+      tdCheck.append(element("span", cs.passed + "/" + cs.total + " passed", "badge " + checkClass));
+      if (cs.failed) {
+        tdCheck.append(document.createElement("br"), element("small", cs.failed + " failed", "warn"));
+      }
+
+      const tdModels = document.createElement("td");
+      tdModels.append(
+        element("small", (run.providers || []).join(", ") || "-"),
+        document.createElement("br"),
+        element("small", (run.models || []).join(", ") || "-", "muted")
       );
-      row.dataset.checkId = item.id || "";
-      row.dataset.checkStatus = item.status || "pending";
-      itemsBox.append(row);
+
+      const tdUpdated = document.createElement("td");
+      tdUpdated.append(element("small", run.updated_at ? new Date(run.updated_at).toLocaleString() : "-", "muted"));
+
+      const tdAction = document.createElement("td");
+      const liveJob = run.job_id ? data.jobs.find(j => j.id === run.job_id) : null;
+      if (liveJob && liveJob.state === "design" && liveJob.approval && perms.has("approve_job")) {
+        const approveBtn = button("Approve", event => {
+          event.stopPropagation();
+          request("/act", {id: liveJob.id, action: "approve", approval: liveJob.approval});
+        }, "primary");
+        tdAction.append(approveBtn);
+      } else if (run.job_id) {
+        const openBtn = button("Checklist →", event => {
+          event.stopPropagation();
+          openJob(run.job_id, "Checklist");
+        });
+        tdAction.append(openBtn);
+      }
+
+      tr.append(tdRun, tdTask, tdStatus, tdStages, tdCheck, tdModels, tdUpdated, tdAction);
+      tbody.append(tr);
     }
-    details.append(itemsBox);
-    cardNode.append(headerRow, metaRow, stageStrip, details);
-    list.append(cardNode);
+    table.append(tbody);
+    tableWrap.append(table);
+    listWrap.append(tableWrap);
   }
+
   if (filtered.length > visible.length) {
-    list.append(button("Show more (" + (filtered.length - visible.length) + " remaining)", () => {
+    listWrap.append(button("Show more (" + (filtered.length - visible.length) + " remaining)", () => {
       dashboardLimit += 25;
       render();
     }));
   }
   const container = group("execution",
-    group("row space", element("h2", "Runs dashboard"), element("small", visible.length + " of " + filtered.length + " shown", "push")),
-    stats, filters, list
+    group("row space",
+      element("h2", "Runs dashboard"),
+      element("small", "Click any run row to open its Job & Agent Checklist · " + visible.length + " of " + filtered.length + " shown", "push")
+    ),
+    stats, filters, listWrap
   );
   view.replaceChildren(container);
 }

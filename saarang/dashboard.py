@@ -87,10 +87,74 @@ def _sqlite_stages(job, job_events):
     return [{"name": name, "status": status_for(name), "elapsed_ms": None} for name in STAGES]
 
 
-def _sqlite_checklist(job, job_events):
+def _sqlite_checklist(job, job_events, agent_config=None):
     items = []
     plan = job.get("plan") or {}
     evidence = job.get("evidence") or {}
+    state = job["state"]
+    cfg = agent_config or {}
+
+    def role_model(role):
+        return f"{cfg[role]['provider']}/{cfg[role]['model']}" if role in cfg else ""
+
+    # 1. Planner work
+    target_files = plan.get("files") or ([plan["file"]] if plan.get("file") else [])
+    plan_label = plan.get("change") or "Implementation plan & scope"
+    plan_detail = (", ".join(target_files) if target_files else "scope pending")
+    if role_model("planner"):
+        plan_detail = f"{role_model('planner')} · {plan_detail}"
+    items.append({
+        "id": "PLAN",
+        "label": plan_label,
+        "status": "passed" if plan else ("running" if state == "planning" else ("failed" if state in ("failed", "rejected") else "pending")),
+        "role": "planner",
+        "reason": plan_detail,
+    })
+
+    # 2. Plan Review / Human approval gate
+    approved = (any(e.get("kind") == "approved" for e in job_events)
+                or bool(evidence)
+                or state in ("approved", "building", "review", "publish_pending", "publishing", "draft", "complete"))
+    items.append({
+        "id": "APPROVE",
+        "label": "Human plan approval",
+        "status": "passed" if approved else ("waiting" if state in ("design", "blocked") else "pending"),
+        "role": "owner",
+        "reason": "approved" if approved else ("clarification_required" if state == "blocked" else "awaiting_approval"),
+    })
+
+    # 3. Developer (Implementer) work
+    diff_text = evidence.get("diff") or ""
+    diff_lines = sum(1 for ln in diff_text.splitlines() if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")))
+    cand_short = (evidence.get("candidate") or "")[:10]
+    dev_detail = f"candidate {cand_short} ({diff_lines} diff lines)" if evidence else "not built yet"
+    if role_model("developer"):
+        dev_detail = f"{role_model('developer')} · {dev_detail}"
+    items.append({
+        "id": "DEV",
+        "label": "Candidate implementation",
+        "status": "passed" if evidence else ("running" if state == "building" else ("failed" if state == "failed" and approved else "pending")),
+        "role": "developer",
+        "reason": dev_detail,
+    })
+
+    # 4. Code Reviewer work
+    review_text = evidence.get("review") or evidence.get("critic") or ""
+    review_passed = bool(evidence.get("passed")) and bool(review_text)
+    review_detail = review_text or ("awaiting candidate" if not evidence else "pending review")
+    if role_model("reviewer"):
+        review_detail = f"{role_model('reviewer')} · {review_detail}"
+    items.append({
+        "id": "REVIEW",
+        "label": "Independent code review",
+        "status": "passed" if (review_passed or state in ("complete", "draft")) else (
+            "failed" if (evidence and not evidence.get("passed")) else "pending"
+        ),
+        "role": "reviewer",
+        "reason": review_detail,
+    })
+
+    # 5. Tester checks (every individual verification case)
     after_checks = (evidence.get("after") or {}).get("checks")
     before_checks = (evidence.get("before") or {}).get("checks")
     if isinstance(after_checks, dict):
@@ -111,41 +175,28 @@ def _sqlite_checklist(job, job_events):
                       else (before_checks[pos] if isinstance(before_checks, list) and pos < len(before_checks) else None))
         if after_val is not None:
             status = "passed" if after_val else "failed"
-            reason = "candidate_verified" if after_val else "candidate_failed"
+            before_note = "baseline failed → candidate passed" if (before_val is False and after_val is True) else (
+                "candidate verified" if after_val else "candidate failed"
+            )
+            reason = f"{role_model('tester')} · {before_note}" if role_model("tester") else before_note
         elif before_val is not None:
             status = "pending"
-            reason = "baseline_recorded"
+            reason = "baseline recorded"
         else:
             status = "pending"
-            reason = "not_run"
+            reason = "not run"
         items.append({"id": f"C{pos + 1:02d}", "label": name, "status": status, "role": "tester", "reason": reason})
 
-    approved = (any(e.get("kind") == "approved" for e in job_events)
-                or bool(evidence)
-                or job["state"] in ("approved", "building", "review", "publish_pending", "publishing", "draft", "complete"))
-    if not items:
-        items.append({
-            "id": "G01",
-            "label": "Plan produced",
-            "status": "passed" if plan else ("running" if job["state"] == "planning" else "pending"),
-            "role": "planner",
-            "reason": "plan_ready" if plan else job["state"],
-        })
+    # 6. Delivery / PR work
+    delivery_detail = job.get("pr") or ("demo draft recorded" if state == "draft" else state)
     items.append({
-        "id": "G-PLAN",
-        "label": "Human plan approval",
-        "status": "passed" if approved else ("waiting" if job["state"] == "design" else "pending"),
-        "role": "owner",
-        "reason": "approved" if approved else "awaiting_approval",
-    })
-    items.append({
-        "id": "G-DELIVERY",
+        "id": "DELIVERY",
         "label": "Draft PR / acceptance",
-        "status": "passed" if job["state"] in ("complete", "draft") else (
-            "waiting" if job["state"] == "review" else "pending"
+        "status": "passed" if state in ("complete", "draft") else (
+            "running" if state == "publishing" else ("waiting" if state in ("review", "publish_pending", "publication_pending") else "pending")
         ),
         "role": "delivery",
-        "reason": job["state"],
+        "reason": delivery_detail,
     })
     return items
 
@@ -318,6 +369,16 @@ def read_planner_runs(scope, jobs):
                 "stages": stages,
                 "checklist": checklist,
                 "checklist_summary": _checklist_summary(checklist),
+                "agent_work": [
+                    {
+                        "stage": _STAGE_MAP.get(s["step"], s["step"]),
+                        "agent": (s.get("details") or {}).get("provider") or s["step"],
+                        "kind": s["step"],
+                        "status": s["status"],
+                        "timestamp": s.get("finished_at") or s.get("started_at"),
+                    }
+                    for s in steps
+                ],
             })
     return runs
 
@@ -340,7 +401,17 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
         job_events = [e for e in events_by_job.get(job["id"], []) if e.get("revision") in (None, job["revision"])]
         run_id = next((e.get("run_id") for e in job_events if e.get("run_id")), f"job-{job['id']}-r{job['revision']}")
         stages = _sqlite_stages(job, job_events)
-        checklist = _sqlite_checklist(job, job_events)
+        checklist = _sqlite_checklist(job, job_events, agent_config=agent_config)
+        agent_work = [
+            {
+                "stage": e.get("stage") or "system",
+                "agent": e.get("stage") or "system",
+                "kind": e.get("kind") or "",
+                "status": e.get("status") or "",
+                "timestamp": datetime.fromtimestamp(e["created"]).isoformat() if isinstance(e.get("created"), (int, float)) else None,
+            }
+            for e in sorted(job_events, key=lambda item: item.get("id", 0))
+        ]
         timestamps = [e["created"] for e in job_events if isinstance(e.get("created"), (int, float))]
         created_iso = datetime.fromtimestamp(min(timestamps)).isoformat() if timestamps else None
         updated_iso = datetime.fromtimestamp(max(timestamps)).isoformat() if timestamps else None
@@ -364,6 +435,7 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
             "stages": stages,
             "checklist": checklist,
             "checklist_summary": _checklist_summary(checklist),
+            "agent_work": agent_work,
         })
 
     summary = {"total": len(runs), "running": 0, "waiting": 0, "passed": 0, "failed": 0, "paused": 0}
