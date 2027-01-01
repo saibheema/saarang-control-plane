@@ -375,20 +375,28 @@ def copilot_model(prompt, active, lock_fd, *, model_name=None, effort=None):
         binary = shutil.which("copilot", path=os.pathsep.join(("/opt/homebrew/bin", "/usr/local/bin")))
     if not binary:
         raise PlanningError("Install and sign in to GitHub Copilot CLI to run repository jobs")
-    command = [
-        binary, "--no-auto-update", "--no-custom-instructions",
-        "--disable-builtin-mcps", "--no-ask-user", "--output-format", "json",
-    ]
-    if model_name:
-        command.extend(["--model", model_name])
-    if effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
-        command.extend(["--reasoning-effort", effort])
-    # Place variadic --available-tools last with empty string so no tools are exposed.
-    command.extend(["--available-tools", ""])
+    def _build_cmd(with_effort):
+        cmd = [
+            binary, "--no-auto-update", "--no-custom-instructions",
+            "--disable-builtin-mcps", "--no-ask-user", "--output-format", "json",
+        ]
+        if model_name:
+            cmd.extend(["--model", model_name])
+        if with_effort and effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            cmd.extend(["--reasoning-effort", effort])
+        # Place variadic --available-tools last with empty string so no tools are exposed.
+        cmd.extend(["--available-tools", ""])
+        return cmd
+
     environment = runtime.environment("COPILOT_HOME", "GITHUB_TOKEN", "GH_TOKEN")
     with tempfile.TemporaryDirectory() as directory:
-        result = run(command, active, 480 if model_name else 120, cwd=directory, env=environment,
+        has_effort = effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        result = run(_build_cmd(has_effort), active, 480 if model_name else 120, cwd=directory, env=environment,
                      payload=prompt, lock_fd=lock_fd)
+        if result.returncode and has_effort:
+            # Some Copilot models (e.g. gemini-4-neon) reject --reasoning-effort; retry without it.
+            result = run(_build_cmd(False), active, 480 if model_name else 120, cwd=directory, env=environment,
+                         payload=prompt, lock_fd=lock_fd)
         if result.returncode:
             raise PlanningError("Copilot CLI call failed. Check `copilot` sign-in and model access.")
     messages = []

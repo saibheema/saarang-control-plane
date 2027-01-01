@@ -684,3 +684,35 @@ class RealScanner(unittest.TestCase):
         self.assertTrue(good["passed"])
         self.assertEqual(good["findings"], [])
         self.assertEqual(good["dependency_check"], "skipped_offline")
+
+
+class UiAssetDriverTests(unittest.TestCase):
+    def test_ui_asset_driver_validation_and_python_forbidden_text_rejection(self):
+        handoff = {
+            "checks": [{"id": "AC-1", "test_file": "tests/test_ui.py"}],
+            "read_paths": ["saarang/ui/index.html", "saarang/ui/app.js", "tests/test_ui.py"],
+            "write_paths": ["saarang/ui/app.js"],
+        }
+        plan = tester.AcceptancePlan(cases=[tester.AcceptanceCase(
+            check_id="AC-1",
+            name="matrix_headers_and_no_innerhtml",
+            driver="ui_asset",
+            inputs={"path": "saarang/ui/app.js", "checks": ["colSpan"], "forbid": ["innerHTML"], "syntax_check": True},
+            expected={"present": {"colSpan": True}, "forbidden_absent": {"innerHTML": True}, "syntax_ok": True},
+            defect="Missing colspan=2 matrix headers or unsafe innerHTML usage",
+            wrong_output={"present": {"colSpan": False}, "forbidden_absent": {"innerHTML": True}, "syntax_ok": True},
+        )])
+        tester.validate_acceptance(plan, handoff, None)
+
+        bad_forbid = tester.AcceptancePlan(cases=[tester.AcceptanceCase(
+            check_id="AC-1",
+            name="bad_forbidden_text",
+            driver="ui_asset",
+            inputs={"path": "saarang/ui/app.js", "checks": ["colSpan"]},
+            expected={"present": {"colSpan": True}},
+            forbidden_text=["SECRET"],
+            defect="forbidden_text not allowed on ui_asset",
+            wrong_output={"present": {"colSpan": False}},
+        )])
+        with self.assertRaisesRegex(ValueError, "forbidden_text"):
+            tester.validate_acceptance(bad_forbid, handoff, None)
