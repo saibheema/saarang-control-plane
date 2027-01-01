@@ -44,3 +44,27 @@ The additive table and run protocol marker are installed by the ordinary host
 schema setup. The marker defaults to legacy for existing records and is set
 only when admitting a new run. No existing run, checklist, attempt, approval,
 or receipt is rewritten.
+
+## Opt-in fixture proposals before approval
+
+Version 1 remains strict. Version 2 additionally accepts a nonempty
+`proposal_fields` list. Each declaration names an ordinary acceptance ID:
+`{"check_id":"A01","field":"given","kind":"fixture_precondition"}`. Only the
+listed synthetic fixture setup text is proposed. IDs, coverage, scope,
+`when`, `expect`, assignment, unlisted fields, and host obligations remain
+immutable. Filing version 2 does not grant access or allow editing a filed
+document or existing run.
+
+The initial draft must preserve the filed baseline. Independent Plan Review
+must identify the exact draft and flag eligible fields as fixture-only. The
+Planner may amend only those flags. If the finding requires a change to
+business behavior, authority, expected output or frozen owner text, the
+reviewer routes it to owner clarification; a different user obligation must
+be filed in another reviewed intake revision.
+
+The host reopens the original draft, review flags, corrected draft and fresh
+independent verdict from same-run durable events. It checks their order and
+digests, the exact delta, and the original source/reference before sealing.
+The sealed plan references that lineage; local approval, Build and Delivery
+recheck it through their existing gates. These records are review evidence,
+not proof that a fixture executed or a host check passed.

@@ -72,6 +72,11 @@ class Review(Record):
     targets: list[DraftTarget] = Field(default_factory=list, max_length=30)
 
 
+class ProposalReview(Review):
+    reviewed_draft: str = Field(pattern=r"^[a-f0-9]{64}$")
+    disposition: Literal["unchanged", "fixture_only", "owner_scope"]
+
+
 class RepairResolution(Record):
     finding: str = Field(pattern=r"^[a-f0-9]{64}$")
     status: Literal["resolved", "unresolved"]

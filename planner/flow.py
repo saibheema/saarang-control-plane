@@ -36,6 +36,7 @@ class State(TypedDict, total=False):
     repaired: bool
     review_repaired: bool
     review_targets: list[dict]
+    fixture_pending: bool
     scoped_draft: bool
     repair_lineage: dict
     repair_resolutions: list[dict]
@@ -91,12 +92,14 @@ class Planner:
         names = self.route["native"][stage]
         return "\n".join(self.grant(name, "skill") for name in names)
 
-    def model_call(self, name, method, *args):
+    def model_call(self, name, method, *args, review_binding=None):
         with self.trace.step("model", capability=name, model=self.model.name, model_call_limit=8,
                              provider=self.model.provider) as step:
             self.grant("model")
             self.event(name, "model_call")
-            if name == "handoff_review" and self.repair:
+            if review_binding is not None:
+                step.details["review_inputs_digest"] = review_binding
+            elif name == "handoff_review" and self.repair:
                 step.details["review_inputs_digest"] = policy.digest(self.repair.lineage())
             response = method(*args)
             if hasattr(response, "status"):
@@ -136,9 +139,12 @@ class Planner:
         payload = self.requirements_payload()
         if not payload:
             return {}
-        return {"requirements_envelope": {"run_id": self.id, "intake_id": self.job["id"],
+        data = {"requirements_envelope": {"run_id": self.id, "intake_id": self.job["id"],
                                           "revision": self.job["revision"], "reference": self.requirements_ref},
                 "required_obligations": requirements.obligations(payload)}
+        if isinstance(payload, requirements.ProposedRequirements):
+            data["fixture_proposal_fields"] = [row.model_dump(mode="json") for row in payload.proposal_fields]
+        return data
 
     def preflight(self):
         guard = self.grant("intake_guard", "script")
@@ -292,8 +298,36 @@ class Planner:
                         task_order=state["task_order"], **self.planning_sources(state))
             if self.trace.memory.reference_only and not self.repair:
                 data.update(self.review_draft(state["draft"]))
-        method = self.model.repair_review if handoff and self.repair else self.model.review
-        review = self.model_call(name, method, skill, data)
+        proposal = bool(handoff and "fixture_proposal_fields" in data)
+        binding = None
+        if proposal:
+            digest = data["draft_envelope"]["digest"]
+            binding = requirements.review_pin(self.id, self.requirements_ref, digest)
+            data["proposal_review"] = {"draft_digest": digest, "corrected": bool(state.get("fixture_pending"))}
+            skill += (" Only the exact declared fixture preconditions can be revised; do not suggest edits "
+                      "to the user's frozen fields. A change to product behavior or authority needs the owner.")
+        method = (self.model.proposal_review if proposal else self.model.repair_review
+                  if handoff and self.repair else self.model.review)
+        review = self.model_call(name, method, skill, data, review_binding=binding)
+        if proposal:
+            if review.reviewed_draft != digest:
+                raise PermissionError("Independent review did not identify the exact draft")
+            if review.disposition == "owner_scope" or review.status == "clarify":
+                if review.status == "pass" or not review.findings:
+                    raise PermissionError("Unresolved fixture scope cannot pass review")
+                return {"review": "clarify", "questions": review.findings}
+            if review.status == "pass":
+                expected = "fixture_only" if state.get("fixture_pending") else "unchanged"
+                if review.disposition != expected or review.targets:
+                    raise PermissionError("Independent fixture review is incomplete")
+                if state.get("fixture_pending"):
+                    from .trace import active_step
+
+                    _, lineage = requirements.proposal_chain(
+                        self.db, self.id, self.requirements_ref, self.requirements_payload(), "accepted")
+                    active_step.get().details["checklist_review"] = {
+                        **lineage, "lane": "plan", "disposition": "reviewed_fixture_proposal",
+                    }
         if handoff and self.repair:
             from .draft_repair import next_rejection
             from .trace import active_step
@@ -328,12 +362,17 @@ class Planner:
                     "reason": "exact_field_binding_required", "owner": "planner"}
                 return {"review": "block", "result": {"status": "blocked", "reason": "review_repair_limit",
                                                      "findings": review.findings}}
+            if proposal and (review.disposition != "fixture_only"
+                             or not requirements.eligible(self.requirements_payload(), targets)):
+                return {"review": "clarify", "questions": [*review.findings,
+                        "The flagged change is outside the filed fixture proposal; changing a frozen obligation "
+                        "requires a separately reviewed intake revision."]}
             step.details["checklist_review"] = {"version": 1, "lane": "plan",
                 "before": policy.digest(state["draft"]), "disposition": "flagged",
                 "targets": targets, "owner": "planner", "reason": "independent_plan_review_finding",
                 "requested": "Correct only the exact fields identified by the independent Reviewer."}
             return {"review": "repair", "review_repaired": True, "questions": [], "review_targets": targets,
-                    "draft_error": "\n".join(review.findings)}
+                    "fixture_pending": proposal, "draft_error": "\n".join(review.findings)}
         outcome = {"review": review.status, "questions": review.findings}
         if handoff and self.repair and review.status == "pass":
             outcome["repair_resolutions"] = [item.model_dump() for item in review.resolutions]
@@ -509,6 +548,13 @@ class Planner:
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
         targets = state.get("review_targets")
         if targets:
+            if state.get("fixture_pending"):
+                original, authenticated = requirements.proposal_chain(
+                    self.db, self.id, self.requirements_ref, self.requirements_payload(), "flagged")
+                if original != state["draft"] or authenticated != targets:
+                    raise PermissionError("Pending fixture handoff differs from the authenticated flags")
+                skills.append("Amend only the independently flagged, opted-in fixture preconditions. "
+                              "Do not change the user obligations, authority or expected result.")
             context["exact_repair_targets"] = targets
             skills.append("Change only the exact flagged fields in previous_draft. Keep all other structured values unchanged.")
         draft = self.model_call("specs", self.model.plan, "\n".join(skills), context)
@@ -545,7 +591,8 @@ class Planner:
             raise ValueError("Clarification requires a safe, consistent answer")
         inputs = state["inputs"]
         return {"inputs": {**inputs, f"answer_{len(inputs)}": answer.strip()}, "questions": [],
-                "feedback": state["questions"], "draft": None, "choices": [], "asked": [*asked, fingerprint]}
+                "feedback": state["questions"], "draft": None, "choices": [], "asked": [*asked, fingerprint],
+                "fixture_pending": False, "review_targets": []}
 
     def assess(self, state):
         skill = self.grant("architecture_choice", "skill")
@@ -586,7 +633,17 @@ class Planner:
             sources.update(("execution_gates", "registered_contract"))
         payload = self.requirements_payload()
         if payload:
-            requirements.verify(draft.model_dump(mode="json"), payload)
+            current = draft.model_dump(mode="json")
+            if state.get("fixture_pending"):
+                corrected, changes = requirements.proposal_chain(
+                    self.db, self.id, self.requirements_ref, payload, "corrected")
+                if corrected != current:
+                    raise PermissionError("Draft differs from the persisted fixture correction")
+                if tools.intake_findings(self.grant("intake_guard", "script"), self.job["title"],
+                                        ". ".join(item["value"] for item in changes)):
+                    raise ValueError("Fixture correction did not pass the intake guard")
+            else:
+                requirements.verify(current, payload)
         return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]), decision_sources=sources)
 
     def validate(self, state):
@@ -687,7 +744,10 @@ class Planner:
         if self.requirements_ref:
             result["intake_requirements"] = self.requirements_ref
             result["required_host_acceptance"] = requirements.obligations(self.requirements_payload())["host"]
-            requirements.verify_plan(self.db, self.scope, self.job, result)
+            if state.get("fixture_pending"):
+                _, result["fixture_proposal"] = requirements.proposal_chain(
+                    self.db, self.id, self.requirements_ref, self.requirements_payload(), "accepted")
+            requirements.verify_plan(self.db, self.scope, self.job, result, run_id=self.id)
         if state.get("approved_plan"):
             result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
         if "export_contract" in self.route["skills"]:

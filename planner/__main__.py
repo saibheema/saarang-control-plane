@@ -183,7 +183,7 @@ def execute(planner, args, graph):
             raise ValueError("Spec hash mismatch")
         from . import requirements
 
-        requirements.verify_plan(planner.db, planner.scope, planner.job, result["spec"])
+        requirements.verify_plan(planner.db, planner.scope, planner.job, result["spec"], run_id=planner.id)
         decision = None
         with planner.db.transaction():
             if args.continuation or args.repair_proof:
