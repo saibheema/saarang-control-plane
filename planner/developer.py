@@ -270,8 +270,8 @@ def run_suite(grants, handoff, snapshot, edits, test, capabilities, *, increment
         raise ValueError("Invalid workspace path")
     if sum(len(text.encode()) for text in [*snapshot.values(), *edits.values()]) > 1024 * 1024:
         raise ValueError("Workspace too large for this pilot")
-    checks = [(check["test_file"], check["test_case"]) for check in handoff.get("checks", [])]
-    units = [(unit["test_file"], unit["test_case"]) for unit in handoff.get("unit_tests", [])]
+    checks = [(check["test_file"], check["test_case"].rsplit(".", 1)[-1]) for check in handoff.get("checks", [])]
+    units = [(unit["test_file"], unit["test_case"].rsplit(".", 1)[-1]) for unit in handoff.get("unit_tests", [])]
     if any(path not in readable or not path.endswith(".py") or not re.fullmatch(r"test_\w+", case)
            for path, case in checks + units):
         raise ValueError("Require named Python unittest checks in the approved snapshot")
