@@ -39,7 +39,7 @@ class AcceptanceCase(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     check_id: str
     name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")
-    driver: Literal["python", "serializer", "download", "reject", "graphify_http", "graphify_browser"]
+    driver: Literal["python", "ui_asset", "serializer", "download", "reject", "graphify_http", "graphify_browser"]
     inputs: dict[str, JsonValue]
     expected: JsonValue
     exact: bool = False
@@ -177,6 +177,8 @@ def acceptance_target(case, browser):
     """Identify the public consumer used by an existing isolated fixture driver."""
     if case.driver == "python":
         return case.inputs["module"].replace(".", "/") + ".py"
+    if case.driver == "ui_asset":
+        return case.inputs["path"]
     if browser == "job_export":
         return "saarang/ui/app.js"
     raise PermissionError("No approved browser consumer for this acceptance driver")
@@ -210,9 +212,11 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
         if omitted and (case.driver not in ("serializer", "download") or not isinstance(case.expected, dict)
                         or set(omitted).intersection(case.expected) or len(set(omitted)) != len(omitted)):
             raise ValueError("Only omitted document fields can be listed as absent")
-        if case.forbidden_text and (case.driver not in ("serializer", "download", "reject")
-                                    or not all(case.forbidden_text) or contains_marker(case.expected, case.forbidden_text)):
-            raise ValueError("Use nonempty privacy markers outside the expected result")
+        if case.forbidden_text:
+            if case.driver not in ("serializer", "download", "reject"):
+                raise ValueError("forbidden_text is only valid for serializer/download/reject; set forbidden_text=[] for python and ui_asset")
+            if not all(case.forbidden_text) or contains_marker(case.expected, case.forbidden_text):
+                raise ValueError("Use nonempty privacy markers outside the expected result")
         if case.driver == "python":
             if set(inputs) != {"module", "function", "args", "kwargs"}:
                 raise ValueError("Require a public Python call with arguments")
@@ -223,6 +227,22 @@ def validate_acceptance(plan, handoff, browser, *, with_host_coverage=False):
                     or acceptance_target(case, browser) not in set(handoff["read_paths"]) - test_paths
                     or not isinstance(inputs["args"], list) or not isinstance(inputs["kwargs"], dict)):
                 raise ValueError("Invalid Python acceptance interface")
+        elif case.driver == "ui_asset":
+            allowed_keys = {"path", "checks", "forbid", "syntax_check"}
+            if not set(inputs) <= allowed_keys or "path" not in inputs:
+                raise ValueError("ui_asset requires path and optional checks, forbid, syntax_check")
+            path = inputs["path"]
+            checks_list = inputs.get("checks", [])
+            forbid_list = inputs.get("forbid", [])
+            syntax_flag = inputs.get("syntax_check", False)
+            if (not isinstance(path, str) or path not in set(handoff["read_paths"]) - test_paths
+                    or not isinstance(checks_list, list) or len(checks_list) > 30
+                    or any(not isinstance(s, str) or not s for s in checks_list)
+                    or not isinstance(forbid_list, list) or len(forbid_list) > 20
+                    or any(not isinstance(s, str) or not s for s in forbid_list)
+                    or type(syntax_flag) is not bool
+                    or (not checks_list and not forbid_list and not syntax_flag)):
+                raise ValueError("Invalid ui_asset acceptance interface")
         else:
             if acceptance_target(case, browser) not in handoff["read_paths"]:
                 raise PermissionError("Unapproved browser or serializer driver")
@@ -515,9 +535,11 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
 This is test_plan. Return AcceptancePlan data only, never source or an executable script.
 Design independent, executable data fixtures before implementation. Cover every check ID. Use
 distinct names, concrete inputs and expected output values derived from the approved criteria.
-Include meaningful edge cases and negative controls. No code or developer tests. A python case
-uses inputs {module,function,args,kwargs} for a public function in an approved Python file and
-expected is the exact JSON return value. For the job_export profile use a complete synthetic snapshot
+Include meaningful edge cases and negative controls. No code or developer tests. A python case uses inputs {module,function,args,kwargs} for a public function in an approved Python file
+and expected is the exact JSON return value. For HTML/JS/CSS UI tasks without a browser profile, use
+driver="ui_asset" with inputs {"path": "<approved asset path>", "checks": ["substring", ...], "forbid": ["innerHTML", ...], "syntax_check": true|false}
+where expected matches {"present": {s: true}, "forbidden_absent": {s: true}, "syntax_ok": true} (syntax_ok only when syntax_check is true).
+CRITICAL: For driver="python" and driver="ui_asset", ALWAYS set absent=[], absent_or_null=[], and forbidden_text=[]. For the job_export profile use a complete synthetic snapshot
 as inputs. Use download for a real button click, reject for an alert and no download with expected
 {alerts:1,downloads:0}, or serializer for the production serializer independently of Playwright.
 For download and serializer expected is a nonempty subset of JSON fields with full ordered lists.
@@ -616,6 +638,8 @@ Return the complete revised set in the same order, appending only explicitly aut
                 review = model.structured(AcceptanceReview, skill + """
 This is test_plan_review. There is no candidate yet. Give structured findings with the exact
 check_id, case name (null only for a whole-check gap), issue and concrete reason.
+Emit at most ONE finding per (check_id, case) pair; never combine a whole-check finding (case=null)
+with a case-specific finding for the same check_id.
 For a blocked suite, accepted may name independently validated unflagged checks only.
 Never use legacy prose findings for a multi-check suite.
 Review the proposed fixtures before implementation. Compare every check with its approved
@@ -903,6 +927,23 @@ spec = data["inputs"]
 function = getattr(importlib.import_module(spec["module"]), spec["function"])
 value = function(*spec["args"], **spec["kwargs"])
 print(json.dumps(value, allow_nan=False))
+"""
+    elif case.driver == "ui_asset":
+        runner = developer.WORKSPACE + """
+import subprocess
+from pathlib import Path
+spec = data["inputs"]
+target = Path(spec["path"])
+text = target.read_text(encoding="utf-8")
+out = {}
+if "checks" in spec:
+    out["present"] = {s: (s in text) for s in spec["checks"]}
+if "forbid" in spec:
+    out["forbidden_absent"] = {s: (s not in text) for s in spec["forbid"]}
+if spec.get("syntax_check"):
+    res = subprocess.run(["node", "--check", str(target)], capture_output=True, text=True, timeout=15)
+    out["syntax_ok"] = res.returncode == 0
+print(json.dumps(out, allow_nan=False))
 """
     else:
         if case.driver == "serializer":
