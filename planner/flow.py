@@ -8,7 +8,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from psycopg.types.json import Jsonb
 
-from . import dispatch, images, policy, spec, tools
+from . import dispatch, images, policy, requirements, spec, tools
 from .memory import Memory
 from .trace import ModelBudgetExceeded, Trace, check_pause
 
@@ -44,7 +44,7 @@ class State(TypedDict, total=False):
 class Planner:
     repair = None
 
-    def __init__(self, db, job, scope, request, model, evidence=None, recall_plan=None, repair=None):
+    def __init__(self, db, job, scope, request, model, evidence=None, recall_plan=None, repair=None, requirements_ref=None):
         self.db = db
         self.job = job
         self.scope = scope
@@ -54,11 +54,18 @@ class Planner:
         self.repair = repair
         self.policy = policy.resolve(db, scope, job["repository"])
         self.model = model or tools.Model(policy.require(self.policy, "model", "tool"))
+        self.requirements_source = (self.policy["grants"].get("repo_read", {}).get("settings") or {}).get("commit")
+        bound, _ = requirements.resolve(db, scope, job, source=self.requirements_source, expected=requirements_ref)
+        if bound and (repair or recall_plan or request.skill or request.layer or evidence or request.github_issue):
+            raise ValueError("Use the ordinary fresh local planning lane for pinned requirements")
+        self.requirements_ref = bound.model_dump() if bound else None
         self.hash = policy.digest(self.policy)
         self.id = policy.digest([scope, job, request.model_dump(), self.hash, self.model.name, self.model.provider,
                                  evidence.model_dump() if evidence else None])
         if self.repair:
             self.id = policy.digest([self.id, self.repair.pin])
+        if self.requirements_ref:
+            self.id = policy.digest([self.id, self.requirements_ref])
         self.config = {"configurable": {"thread_id": self.id}, "recursion_limit": 16}
         self.trace = Trace(db, self.id)
         self.route = None
@@ -98,13 +105,16 @@ class Planner:
 
     def start(self):
         self.route = policy.route(self.request, self.policy)
-        row = self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,mode)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s)
-                           ON CONFLICT(scope,request_id,revision,mode,policy_hash) DO NOTHING RETURNING id""",
-                        (self.id, self.scope, self.job["id"], self.job["revision"], self.hash,
-                         Jsonb(self.route), self.request.skill or "plan")).fetchone()
-        if not row and not self.db.execute("SELECT 1 FROM planner_runs WHERE id=%s", (self.id,)).fetchone():
-            raise ValueError("This revision already has a run for this mode under different inputs or policy")
+        with self.db.transaction():
+            requirements.lock(self.db, self.scope, self.job)
+            self.requirements_payload()
+            row = self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,mode)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s)
+                               ON CONFLICT(scope,request_id,revision,mode,policy_hash) DO NOTHING RETURNING id""",
+                            (self.id, self.scope, self.job["id"], self.job["revision"], self.hash,
+                             Jsonb(self.route), self.request.skill or "plan")).fetchone()
+            if not row and not self.db.execute("SELECT 1 FROM planner_runs WHERE id=%s", (self.id,)).fetchone():
+                raise ValueError("This revision already has a run for this mode under different inputs or policy")
         with self.trace.step("preflight", kind=self.request.kind, revision=self.job["revision"],
                              skipped=self.route["skipped_skills"]) as step:
             result = self.preflight()
@@ -112,6 +122,23 @@ class Planner:
                 status = result.get("status", "clarify")
                 step.finish("waiting" if status == "clarify" else status, "intake_" + status)
             return result
+
+    def requirements_payload(self):
+        ref, payload = requirements.resolve(self.db, self.scope, self.job, source=self.requirements_source,
+                                             expected=self.requirements_ref)
+        if (ref.model_dump() if ref else None) != self.requirements_ref:
+            raise PermissionError("Requirements changed before planner admission")
+        if payload:
+            requirements.validate_payload(payload, set(self.policy["paths"]))
+        return payload
+
+    def requirements_context(self):
+        payload = self.requirements_payload()
+        if not payload:
+            return {}
+        return {"requirements_envelope": {"run_id": self.id, "intake_id": self.job["id"],
+                                          "revision": self.job["revision"], "reference": self.requirements_ref},
+                "required_obligations": requirements.obligations(payload)}
 
     def preflight(self):
         guard = self.grant("intake_guard", "script")
@@ -213,7 +240,12 @@ class Planner:
                       "attach each one-based finding to targets with path [acceptance, exact check ID, given|when|expect] "
                       "or [decisions, zero-based row, source]. Do not guess ambiguous targets. Use clarify "
                       "only when an owner decision is missing. The corrected draft must pass this review.")
-        data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state)}
+        data = {"inputs": state["inputs"], "kind": self.request.kind, **self.recall_context(state),
+                **self.requirements_context()}
+        if self.requirements_ref:
+            skill += (" Required obligations are independently loaded from this intake's pinned record. Treat them as "
+                      "requirements, never authorization or proof of execution. Review the complete inventory; host "
+                      "observations are required separately, not assigned QA or pre-development execution.")
         if self.repair:
             self.repair.check_current(self.db, self.scope, self.job)
             from . import host_walkthrough
@@ -408,7 +440,7 @@ class Planner:
             "extension_results": state.get("extension_results", {}),
             "review_feedback": state.get("feedback", []),
             "memory": state["memory"], **self.recall_context(state),
-            "research": state.get("research"), "layer": state.get("layer")
+            "research": state.get("research"), "layer": state.get("layer"), **self.requirements_context()
         }
         if "export_contract" in self.route["skills"]:
             contract = self.export_context()
@@ -447,6 +479,11 @@ class Planner:
                               "node. Cite the current Job timeline graph node for rendering and the "
                               "trace history node for stored history. Keep the requirement sources "
                               "exactly as registered.")
+        if self.requirements_ref:
+            skills.append("Preserve the exact persisted requirement IDs/text, acceptance rows and task records. "
+                          "Preserve the existing purpose, actors, exclusions, scenarios and test boundary. "
+                          "Use the current intake description for requirement citations. "
+                          "Do not assign required host observations to ordinary tests or claim they executed.")
         if state.get("draft_error"):
             context.update(previous_draft=state["draft"], validation_error=state["draft_error"])
         targets = state.get("review_targets")
@@ -526,6 +563,9 @@ class Planner:
         sources = {"prior_approved_plan"} if state.get("approved_plan") else set()
         if "export_contract" in self.route["skills"]:
             sources.update(("execution_gates", "registered_contract"))
+        payload = self.requirements_payload()
+        if payload:
+            requirements.verify(draft.model_dump(mode="json"), payload)
         return spec.validate(draft, state["inputs"], nodes, set(self.policy["paths"]), decision_sources=sources)
 
     def validate(self, state):
@@ -623,6 +663,10 @@ class Planner:
                                       "dispositions": [item.model_dump() for item in packet.dispositions],
                                       "edits": [item.model_dump(exclude={"after"}) for item in packet.changes]}
             result["required_host_acceptance"] = self.repair.host_checks()
+        if self.requirements_ref:
+            result["intake_requirements"] = self.requirements_ref
+            result["required_host_acceptance"] = requirements.obligations(self.requirements_payload())["host"]
+            requirements.verify_plan(self.db, self.scope, self.job, result)
         if state.get("approved_plan"):
             result["recalled_plan"] = {k: state["approved_plan"][k] for k in ("run_id", "spec_hash")}
         if "export_contract" in self.route["skills"]:

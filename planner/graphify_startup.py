@@ -32,7 +32,7 @@ APP_MODULES = ("__init__", "__main__", "audit", "cloud", "fixture", "inbox", "in
                "linear", "project", "providers", "publish", "runtime", "workspace")
 EXTRA_HOST = ("checklist", "evidence", "fixture_continuation", "graphify_catalog", "graphify_fixture_artifacts",
               "graphify_observer", "graphify_startup", "graphify_view", "impact", "metrics",
-              "native_evidence", "startup_evidence", "timeline", "continuity", "assertions")
+              "native_evidence", "startup_evidence", "timeline", "continuity", "assertions", "requirements")
 
 
 def support_files():

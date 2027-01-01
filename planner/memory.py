@@ -25,7 +25,8 @@ class Memory:
         self.agent = agent
         self.task_id = task_id
         self.run = db.execute("""
-            SELECT r.scope, r.request_id, r.revision, s.repository
+            SELECT r.scope, r.request_id, r.revision, s.repository,
+                   r.spec->'intake_requirements' AS requirements
             FROM planner_runs r JOIN scopes s ON s.id=r.scope WHERE r.id=%s
             """, (run_id,)).fetchone()
         if not self.run or not agent or (agent != "planner" and not task_id):
@@ -136,10 +137,20 @@ class Memory:
             """, (self.run_id, self.task_id)).fetchone()
         if not row or row["digest"] != policy.digest(handoff):
             raise PermissionError("Missing or changed approved handoff")
-        return {"run_id": self.run_id, "task_id": self.task_id, "spec_hash": row["spec_hash"],
+        envelope = {"run_id": self.run_id, "task_id": self.task_id, "spec_hash": row["spec_hash"],
                 "handoff_step_id": row["id"], "handoff_digest": row["digest"],
                 "episodes": [{key: item[key] for key in ("id", "step_id", "agent", "action", "outcome")}
                              for item in episodes]}
+        if self.run["requirements"]:
+            from . import checklist
+
+            bound = checklist.load(self.db, self.run_id, handoff)
+            if not bound:
+                raise PermissionError("Missing checklist for persisted requirements")
+            envelope.update(revision=self.run["revision"], intake_id=self.run["request_id"],
+                            requirements=self.run["requirements"], checklist_id=bound["id"],
+                            parent_ids=bound["parents"])
+        return envelope
 
     def conversation(self, data):
         """Resolve this run's turns for the host. A sibling's private edits stay in its task."""
@@ -160,7 +171,9 @@ class Memory:
                 item.update(schema=turn["schema"], model=payload["model"])
                 if "capability" in payload:
                     item["capability"] = payload["capability"]
-                if self.agent == "tester" or row["task_id"] in (None, self.task_id):
+                if self.run["requirements"]:
+                    item["reply_digest"] = policy.digest(turn["reply"])
+                elif self.agent == "tester" or row["task_id"] in (None, self.task_id):
                     item["reply"] = self.project_reply(turn, data)
             elif payload["step"] in ("check_ui", "check_methods", "sandbox", "browser_gate", "test_wave",
                                      "test_browser", "test_scenarios", "test_acceptance", "handoff", "approve", "clarify"):

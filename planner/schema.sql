@@ -118,6 +118,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS planner_runs_policy_key
 DROP INDEX IF EXISTS planner_runs_mode_key;
 ALTER TABLE planner_runs DROP CONSTRAINT IF EXISTS planner_runs_scope_request_id_revision_key;
 
+-- Immutable host-filed obligations for an intake that has not been planned yet.
+CREATE TABLE IF NOT EXISTS intake_requirements (
+    scope text NOT NULL REFERENCES scopes(id),
+    request_id text NOT NULL,
+    revision integer NOT NULL CHECK (revision > 0),
+    intake_digest text NOT NULL,
+    source text NOT NULL,
+    id text NOT NULL UNIQUE,
+    digest text NOT NULL,
+    document jsonb NOT NULL,
+    PRIMARY KEY (scope,request_id,revision)
+);
+
 -- A continuity decision records an explicit owner authorization for one new hash.
 -- It is never an approval credential and cannot be spent a second time.
 CREATE TABLE IF NOT EXISTS approval_continuity (

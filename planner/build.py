@@ -1343,6 +1343,9 @@ class Build:
             raise PermissionError("Require the exact approved spec for the current intake")
         self.run_id = row["id"]
         self.spec = row["spec"]
+        from . import requirements
+
+        requirements.verify_plan(db, scope, job, self.spec)
         self.execution = self.spec["execution"]
         self.waves = self.execution["waves"]
         self.trace = Trace(db, self.run_id)

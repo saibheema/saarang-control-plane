@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -144,8 +145,9 @@ def run(db, args, *, request=None, expected_run=None, on_ready=None):
 
         policy.require(policy.resolve(db, args.scope, job["repository"]), "memory_read", "tool")
         repair = draft_repair.load(db, args.draft_repair, args.scope, job, request)
-    planner = Planner(db, job, args.scope, request, None, evidence, recall_plan=getattr(args, "recall_plan", None),
-                      repair=repair)
+    planner = Planner(db, job, args.scope, request, None, evidence, recall_plan=getattr(args, "recall_plan", None), repair=repair,
+                      requirements_ref=({"version": 1, "id": args.requirements[0], "digest": args.requirements[1]}
+                                        if getattr(args, "requirements", None) else None))
     if expected_run is not None and planner.id != expected_run:
         raise PermissionError("Planner launch inputs changed")
     if not db.execute("SELECT pg_try_advisory_lock(hashtextextended(%s,0)) AS locked",
@@ -179,6 +181,9 @@ def execute(planner, args, graph):
         result = current.values["result"]
         if policy.digest(result["spec"]) != args.hash:
             raise ValueError("Spec hash mismatch")
+        from . import requirements
+
+        requirements.verify_plan(planner.db, planner.scope, planner.job, result["spec"])
         decision = None
         with planner.db.transaction():
             if args.continuation or args.repair_proof:
@@ -312,6 +317,10 @@ def main():
         toggle.add_argument("name")
         toggle.add_argument("version", type=int)
     commands.add_parser("versions").add_argument("name")
+    enroll = commands.add_parser("file-requirements", help="File a bounded typed requirements record from stdin")
+    enroll.add_argument("scope")
+    enroll.add_argument("job", type=int)
+    enroll.add_argument("--db", type=Path, required=True)
     for name in ("route", "plan", "approve"):
         command = commands.add_parser(name)
         command.add_argument("scope")
@@ -320,6 +329,7 @@ def main():
         command.add_argument("--evidence", type=Path)
         command.add_argument("--db", type=Path, default=Path.home()/".saarang"/"demo.sqlite")
         if name in ("plan", "approve"):
+            command.add_argument("--requirements", nargs=2, metavar=("ID", "DIGEST"))
             command.add_argument("--draft-repair", type=Path, help="Host-reviewed ordinary draft correction packet")
         if name == "plan":
             command.add_argument("--answer")
@@ -392,6 +402,12 @@ def main():
                     raise ValueError("Evidence exceeds 1 MiB")
                 result = hawkeye.record(db, args.run, read_json(args.file.read_bytes()))
             print(json.dumps(result, indent=2))
+        elif args.command == "file-requirements":
+            from . import requirements
+
+            ref = requirements.register(db, args.scope, intake(args.db, args.job),
+                                        sys.stdin.buffer.read(requirements.MAX_BYTES + 1))
+            print(ref.model_dump_json())
         elif args.command == "trace":
             job = intake(args.db, args.job)
             grants = policy.resolve(db, args.scope, job["repository"])
