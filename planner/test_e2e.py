@@ -14,7 +14,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 
-from . import developer, tester, tools, trace
+from . import developer, policy, spec, tester, tools, trace
 from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 
@@ -62,9 +62,11 @@ class Lifecycle(WorkflowFixture):
         respond = self.response
         feeds = {}
         conversations = {}
+        contexts = {}
 
         def capture(schema, data):
-            if schema in ("Candidate", "Verdict", "Scenarios"):
+            contexts[schema] = data
+            if schema in ("AcceptancePlan", "AcceptanceReview", "Candidate", "Verdict", "Scenarios"):
                 feed = data["task_feeds"][0] if schema == "Scenarios" else data["task_feed"]
                 feeds[schema] = feed
                 conversations[schema] = {e.get("schema"): e for e in data["conversation"]}
@@ -85,16 +87,33 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual(build["delivery"]["status"], "awaiting_review")
         self.assertEqual(build["edits"], EDITS)
         self.assertTrue(build["metrics"][0]["passed"])
-        self.assertEqual(conversations["Candidate"]["NativeDraft"]["reply"]["decisions"], DRAFT["decisions"])
-        self.assertIn("edits", conversations["Verdict"]["Candidate"]["reply"])
-        self.assertEqual(conversations["Scenarios"]["Verdict"]["reply"]["findings"], [])
-        self.assertIn("NativeDraft", conversations["Scenarios"])
-        self.assertIn("Candidate", conversations["Scenarios"])
+        self.assertEqual(self.db.execute("SELECT handoff_protocol FROM planner_runs").fetchone()["handoff_protocol"], 1)
+        self.assertIsNone(result["spec"].get("intake_requirements"))
+        self.assertEqual(contexts["Review"]["run_envelope"]["run_id"], build["run_id"])
+        self.assertEqual(contexts["Review"]["draft_envelope"]["digest"],
+                         policy.digest(spec.NativeDraft.model_validate(DRAFT).model_dump(mode="json")))
+        self.assertEqual(contexts["NativeDraft"]["run_envelope"]["revision"], 1)
+        fixture = contexts["AcceptanceReview"]["fixture_envelope"]
+        design = self.db.execute("SELECT step,details FROM planner_steps WHERE id=%s", (fixture["step_id"],)).fetchone()
+        self.assertEqual((design["step"], design["details"]["suite_digest"]), ("test_plan", fixture["digest"]))
+        for context in contexts.values():
+            self.assertTrue(all("reply" not in event for event in context["conversation"]))
+        for consumer, producer in (("Candidate", "NativeDraft"), ("Verdict", "Candidate"), ("Scenarios", "Verdict")):
+            event = conversations[consumer][producer]
+            durable = self.db.execute("SELECT payload FROM agent_events WHERE id=%s", (event["id"],)).fetchone()
+            self.assertEqual(event["reply_digest"], policy.digest(durable["payload"]["turn"]["reply"]))
+        self.assertEqual(contexts["Candidate"]["approved_task_context"]["decisions"], DRAFT["decisions"])
+        self.assertEqual(contexts["Verdict"]["edits"], EDITS)
+        self.assertEqual(contexts["Scenarios"]["contracts"][0]["checks"], DRAFT["acceptance"])
         for schema, action in (("Candidate", "implement"), ("Verdict", "sandbox"), ("Scenarios", "review")):
-            feed = feeds[schema]
+            self.assertIn(action, [e["action"] for e in feeds[schema]["episodes"]])
+        for feed in feeds.values():
             self.assertEqual((feed["run_id"], feed["spec_hash"], feed["task_id"]),
                              (build["run_id"], checksum, "T1"))
-            self.assertIn(action, [e["action"] for e in feed["episodes"]])
+            self.assertEqual(feed["revision"], 1)
+            self.assertEqual(feed["checklist_id"], result["spec"]["execution"]["checklist"]["id"])
+            self.assertEqual(set(feed["parent_ids"]), {"A1"})
+            self.assertNotIn("requirements", feed)
         self.assertEqual({model for schema, model in self.calls if schema in ("Candidate", "Verdict", "Scenarios")},
                          {"gpt-6.1-terra"})
         self.assertEqual([model for schema, model in self.calls if schema == "Candidate"],
@@ -113,7 +132,12 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual(history["run_id"], build["run_id"])
         self.assert_inventory(history)
         if os.getenv("SAARANG_TEST_BROWSER"):
+            # Observe terminal delivery before the replay adds newer build steps.
             self.browser()
+        calls = list(self.calls)
+        again = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertEqual(again["candidate"], build["candidate"])
+        self.assertEqual(self.calls, calls)
 
     def assert_inventory(self, history):
         # Steps are ordered by start, including nested model and QA work.
@@ -200,9 +224,28 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual(sum(s["step"] == "implement" for s in steps), 1)
 
     def test_pause_between_sandbox_and_review_then_resume(self):
+        self.resume_tested_checkpoint(legacy=False)
+
+    def test_legacy_approved_checkpoint_keeps_original_wire_protocol(self):
+        self.resume_tested_checkpoint(legacy=True)
+
+    def resume_tested_checkpoint(self, *, legacy):
         checksum = self.plan()["hash"]
-        self.approve(checksum)
         run_id = self.trace()["run_id"]
+        if legacy:
+            # Seed the same schema-default marker as a persisted pre-upgrade run.
+            self.db.execute("UPDATE planner_runs SET handoff_protocol=DEFAULT WHERE id=%s", (run_id,))
+        self.approve(checksum)
+        respond = self.response
+
+        def review_after_restart(schema, data):
+            if schema == "Verdict":
+                prior = next(event for event in data["conversation"] if event.get("schema") == "Candidate")
+                self.assertEqual("reply" in prior, legacy)
+                self.assertEqual("checklist_id" in data["task_feed"], not legacy)
+            return respond(schema, data)
+
+        self.response = review_after_restart
         verify = tester.run_acceptance
 
         def pause_after_sandbox(*args, **kwargs):
@@ -228,6 +271,24 @@ class Lifecycle(WorkflowFixture):
         self.assertEqual([e["status"] for e in self.trace()["timeline"] if e["stage"] == "control"],
                          ["paused", "resumed"])
         self.assertEqual(len(self.repo.writes), 4)
+        bound = self.db.execute("SELECT handoff_protocol,spec_hash FROM planner_runs WHERE id=%s",
+                                (run_id,)).fetchone()
+        self.assertEqual((bound["handoff_protocol"], bound["spec_hash"]), (0 if legacy else 1, checksum))
+
+    def test_unverified_writer_fixture_never_reaches_reviewer(self):
+        checksum = self.plan()["hash"]
+        self.approve(checksum)
+        reopen = tester.acceptance_snapshot
+
+        def corrupt_on_handoff(db, run_id, handoff, browser, **options):
+            db.execute("""UPDATE agent_events SET digest='wrong'
+                          WHERE run_id=%s AND phase='finished' AND payload->>'step'='test_plan'""", (run_id,))
+            return reopen(db, run_id, handoff, browser, **options)
+
+        with patch.object(tester, "acceptance_snapshot", corrupt_on_handoff),                 self.assertRaisesRegex(PermissionError, "Unverified independent test evidence"):
+            self.cli("build", "repo", self.job, checksum, "--db", self.journal)
+        self.assertIn("AcceptancePlan", [schema for schema, _ in self.calls])
+        self.assertNotIn("AcceptanceReview", [schema for schema, _ in self.calls])
 
     def test_recover_interrupted_step_and_refuse_modified_checkpoint(self):
         checksum = self.plan()["hash"]

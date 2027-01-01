@@ -84,6 +84,9 @@ class Delivery:
             raise PermissionError("Require a current, approved build")
         self.spec = self.plan["spec"]
         self.job = self.spec["request"]
+        from . import requirements
+
+        requirements.verify_plan(db, self.plan["scope"], self.job, self.spec)
         self.repo = self.job["repository"]
         self.base = "repos/" + self.repo
         self.branch = "saarang/" + run_id

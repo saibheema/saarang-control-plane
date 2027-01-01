@@ -439,7 +439,8 @@ def reviewed_design(rows, run_id, handoff, browser):
         raise PermissionError("Independent test review does not match the approved suite")
     if len(rows) == 1:
         return {"digest": digest, "cases": plan.model_dump()["cases"], "pending": True,
-                "revises": design["details"].get("revises"), "authored_cases": reply["cases"]}
+                "revises": design["details"].get("revises"), "authored_cases": reply["cases"],
+                "design_step": design["id"]}
     review = rows[1]
     verdict = AcceptanceReview.model_validate(review["payload"]["turn"]["reply"])
     checks = [c["id"] for c in handoff["checks"]]
@@ -537,6 +538,12 @@ def design_acceptance(db, run_id, handoff, spec_hash, source, quality, instructi
         policy.require(grants, "qa_read" if role == "tester" else "review_read", "tool")
         model = tools.Model(policy.require(grants, "model", "tool"))
         trace.memory = Memory(db, run_id, role, task_id=task)
+        if role == "reviewer" and trace.memory.reference_only:
+            pending = acceptance_snapshot(db, run_id, handoff, browser, allow_pending=True)
+            if not pending or not pending.get("pending") or pending["digest"] != details["suite_digest"]:
+                raise PermissionError("Missing or changed fixture handoff")
+            data["fixtures"] = {"cases": pending["cases"]}
+            data["fixture_envelope"] = {"step_id": pending["design_step"], "digest": pending["digest"]}
         skill, versions = instructions[role]
         previous = db.execute("""SELECT id,reason,details FROM planner_steps WHERE run_id=%s
             AND task_id=%s AND step=%s AND status NOT IN ('waiting','stopped') ORDER BY id DESC LIMIT 1""",

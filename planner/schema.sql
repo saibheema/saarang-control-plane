@@ -110,6 +110,10 @@ CREATE TABLE IF NOT EXISTS planner_runs (
 
 ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false;
 
+-- Only admission opts new runs in. Existing checkpoints keep their wire contract.
+ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS handoff_protocol smallint NOT NULL DEFAULT 0
+    CHECK (handoff_protocol IN (0, 1));
+
 -- A stretch proposal can accompany a normal plan for the same intake revision.
 ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'plan'
     CHECK (mode IN ('plan','be-delusional'));
@@ -117,6 +121,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS planner_runs_policy_key
     ON planner_runs(scope,request_id,revision,mode,policy_hash);
 DROP INDEX IF EXISTS planner_runs_mode_key;
 ALTER TABLE planner_runs DROP CONSTRAINT IF EXISTS planner_runs_scope_request_id_revision_key;
+
+-- Immutable host-filed obligations for an intake that has not been planned yet.
+CREATE TABLE IF NOT EXISTS intake_requirements (
+    scope text NOT NULL REFERENCES scopes(id),
+    request_id text NOT NULL,
+    revision integer NOT NULL CHECK (revision > 0),
+    intake_digest text NOT NULL,
+    source text NOT NULL,
+    id text NOT NULL UNIQUE,
+    digest text NOT NULL,
+    document jsonb NOT NULL,
+    PRIMARY KEY (scope,request_id,revision)
+);
 
 -- A continuity decision records an explicit owner authorization for one new hash.
 -- It is never an approval credential and cannot be spent a second time.
