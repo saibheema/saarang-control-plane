@@ -131,12 +131,13 @@ class Lifecycle(WorkflowFixture):
         history = self.trace()
         self.assertEqual(history["run_id"], build["run_id"])
         self.assert_inventory(history)
+        if os.getenv("SAARANG_TEST_BROWSER"):
+            # Observe terminal delivery before the replay adds newer build steps.
+            self.browser()
         calls = list(self.calls)
         again = self.cli("build", "repo", self.job, checksum, "--db", self.journal)
         self.assertEqual(again["candidate"], build["candidate"])
         self.assertEqual(self.calls, calls)
-        if os.getenv("SAARANG_TEST_BROWSER"):
-            self.browser()
 
     def assert_inventory(self, history):
         # Steps are ordered by start, including nested model and QA work.
