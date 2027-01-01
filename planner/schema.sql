@@ -110,6 +110,10 @@ CREATE TABLE IF NOT EXISTS planner_runs (
 
 ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS paused boolean NOT NULL DEFAULT false;
 
+-- Only admission opts new runs in. Existing checkpoints keep their wire contract.
+ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS handoff_protocol smallint NOT NULL DEFAULT 0
+    CHECK (handoff_protocol IN (0, 1));
+
 -- A stretch proposal can accompany a normal plan for the same intake revision.
 ALTER TABLE planner_runs ADD COLUMN IF NOT EXISTS mode text NOT NULL DEFAULT 'plan'
     CHECK (mode IN ('plan','be-delusional'));

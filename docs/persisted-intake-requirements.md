@@ -27,11 +27,20 @@ the contract. Typed data is not verified product evidence or approval.
 
 The sealed plan retains just the reference in addition to the existing built
 checklist. Build and Delivery recheck the binding and obligations. Existing
-task feeds still resolve assigned cases and receipts; for these runs they add
-the checklist and requirements references and omit raw conversation replies.
+task feeds still resolve assigned cases and receipts. All newly admitted
+runs use reference-only conversation events and checklist-bound task feeds,
+whether or not an extra requirements record was filed. Implementation and
+Code Review receive the relevant constraints from the approved task and sealed
+plan, rather than a copy of the Planner reply. Plan Review reopens the draft
+event, TDD Review reopens the exact pending suite, and Code Review reopens the
+tested candidate checkpoint before their role-scoped inputs are materialized.
+Existing in-progress runs
+retain their original conversation protocol and approval/checkpoint semantics.
 QA still executes the approved cases. Additional host obligations need actual
 matching independent host evidence; without it they remain NOT TESTED and
 delivery holds. Filing an obligation cannot register an observer.
 
-The additive table is installed by the ordinary host schema setup. No existing
-run, checklist, attempt, approval, or receipt is migrated.
+The additive table and run protocol marker are installed by the ordinary host
+schema setup. The marker defaults to legacy for existing records and is set
+only when admitting a new run. No existing run, checklist, attempt, approval,
+or receipt is rewritten.

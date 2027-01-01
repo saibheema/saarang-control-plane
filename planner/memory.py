@@ -26,7 +26,7 @@ class Memory:
         self.task_id = task_id
         self.run = db.execute("""
             SELECT r.scope, r.request_id, r.revision, s.repository,
-                   r.spec->'intake_requirements' AS requirements
+                   r.handoff_protocol, r.spec->'intake_requirements' AS requirements
             FROM planner_runs r JOIN scopes s ON s.id=r.scope WHERE r.id=%s
             """, (run_id,)).fetchone()
         if not self.run or not agent or (agent != "planner" and not task_id):
@@ -124,6 +124,34 @@ class Memory:
                 "decisions": plan["decisions"],
                 "tasks": [{k: task[k] for k in ("id", "steps", "checks")} for task in plan["tasks"]]}
 
+    @property
+    def reference_only(self):
+        return self.run["handoff_protocol"] == 1 or self.run["requirements"] is not None
+
+    def run_envelope(self):
+        return {"version": 1, "run_id": self.run_id, "intake_id": self.run["request_id"],
+                "revision": self.run["revision"]}
+
+    def approved_task_context(self, feed):
+        """Project approved design constraints, not a replay of the Planner turn."""
+        if (self.agent not in ("developer", "reviewer") or not self.task_id
+                or (feed["run_id"], feed["task_id"]) != (self.run_id, self.task_id)):
+            raise PermissionError("Approved constraints require the assigned review or implementation task")
+        self.require("memory_read")
+        row = self.db.execute("""SELECT spec,spec_hash FROM planner_runs
+                                 WHERE id=%s AND approved_by IS NOT NULL AND NOT paused""",
+                              (self.run_id,)).fetchone()
+        if not row or row["spec_hash"] != feed["spec_hash"] or policy.digest(row["spec"]) != row["spec_hash"]:
+            raise PermissionError("Missing or changed approved task context")
+        plan = row["spec"]
+        tasks = [task for task in plan["tasks"] if task["id"] == self.task_id]
+        if len(tasks) != 1:
+            raise PermissionError("Missing or ambiguous approved task")
+        citations = set(tasks[0]["nodes"]) | set(plan.get("inputs", {}))
+        return {key: plan[key] for key in ("goal", "exclusions", "test_boundary")} | {
+            "decisions": [decision for decision in plan["decisions"] if decision["source"] in citations],
+        }
+
     def task_feed(self, handoff):
         """Resolve the approved task by ID and return only bounded, same-task episode references."""
         if not self.task_id or handoff["task"] != self.task_id:
@@ -141,15 +169,15 @@ class Memory:
                 "handoff_step_id": row["id"], "handoff_digest": row["digest"],
                 "episodes": [{key: item[key] for key in ("id", "step_id", "agent", "action", "outcome")}
                              for item in episodes]}
-        if self.run["requirements"]:
+        if self.reference_only:
             from . import checklist
 
             bound = checklist.load(self.db, self.run_id, handoff)
             if not bound:
-                raise PermissionError("Missing checklist for persisted requirements")
-            envelope.update(revision=self.run["revision"], intake_id=self.run["request_id"],
-                            requirements=self.run["requirements"], checklist_id=bound["id"],
-                            parent_ids=bound["parents"])
+                raise PermissionError("Missing checklist for reference handoff")
+            envelope.update(self.run_envelope(), checklist_id=bound["id"], parent_ids=bound["parents"])
+            if self.run["requirements"]:
+                envelope["requirements"] = self.run["requirements"]
         return envelope
 
     def conversation(self, data):
@@ -171,7 +199,7 @@ class Memory:
                 item.update(schema=turn["schema"], model=payload["model"])
                 if "capability" in payload:
                     item["capability"] = payload["capability"]
-                if self.run["requirements"]:
+                if self.reference_only:
                     item["reply_digest"] = policy.digest(turn["reply"])
                 elif self.agent == "tester" or row["task_id"] in (None, self.task_id):
                     item["reply"] = self.project_reply(turn, data)

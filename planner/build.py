@@ -1512,6 +1512,13 @@ class Build:
                 or len(browser["downloads"]) != 3):
             raise PermissionError("Missing or mismatched pre-review browser evidence")
 
+    def checkpoint_payload(self, saved, handoff, source):
+        payload = saved["payload"]
+        if (policy.digest(payload) != saved["digest"] or
+                payload["input"] != policy.digest([self.checksum, handoff, source])):
+            raise PermissionError("Task checkpoint changed")
+        return payload
+
     def restore(self, db, trace, handoff, source, files):
         task = handoff["task"]
         saved = db.execute("SELECT payload,digest FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
@@ -1519,10 +1526,7 @@ class Build:
         if not saved:
             return None
         with trace.step("restore", task_id=task) as step:
-            payload = saved["payload"]
-            if (policy.digest(payload) != saved["digest"] or
-                    payload["input"] != policy.digest([self.checksum, handoff, source])):
-                raise PermissionError("Task checkpoint changed")
+            payload = self.checkpoint_payload(saved, handoff, source)
             edits, receipt = payload["edits"], payload["receipt"]
             if db.execute("""SELECT 1 FROM planner_steps WHERE run_id=%s AND task_id=%s
                 AND step IN ('review','review_static') AND status='blocked' AND details->>'candidate'=%s""",
@@ -1840,6 +1844,16 @@ class Build:
 
             def review(state):
                 self.check(db)
+                if trace.memory.reference_only:
+                    saved = db.execute("SELECT payload,digest FROM build_checkpoints WHERE run_id=%s AND task_id=%s",
+                                       (self.run_id, task)).fetchone()
+                    if not saved:
+                        raise PermissionError("Missing tested candidate checkpoint")
+                    payload = self.checkpoint_payload(saved, handoff, source)
+                    material = {key: payload[key] for key in ("edits", "receipt")}
+                    if policy.digest(material) != policy.digest({key: state[key] for key in material}):
+                        raise PermissionError("Tested candidate handoff changed")
+                    state = {**state, **material}
                 self.check_browser_receipt(db, handoff, files, state["edits"], state["receipt"])
                 self.check_independent_receipt(db, handoff, state["receipt"]["candidate"],
                                                state["receipt"].get("independent_acceptance"), "developer")

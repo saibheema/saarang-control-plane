@@ -108,8 +108,8 @@ class Planner:
         with self.db.transaction():
             requirements.lock(self.db, self.scope, self.job)
             self.requirements_payload()
-            row = self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,mode)
-                               VALUES (%s,%s,%s,%s,%s,%s,%s)
+            row = self.db.execute("""INSERT INTO planner_runs(id,scope,request_id,revision,policy_hash,route,mode,handoff_protocol)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,1)
                                ON CONFLICT(scope,request_id,revision,mode,policy_hash) DO NOTHING RETURNING id""",
                             (self.id, self.scope, self.job["id"], self.job["revision"], self.hash,
                              Jsonb(self.route), self.request.skill or "plan")).fetchone()
@@ -229,6 +229,25 @@ class Planner:
             "approval": "Fresh independent handoff review and exact-hash approval before implementation.",
         }
 
+    def review_draft(self, current):
+        """Reopen the Planner's exact verified output before independent handoff."""
+        from .trace import finished_evidence
+
+        latest = self.db.execute("""SELECT id FROM planner_steps WHERE run_id=%s AND step='model'
+                                   AND details->>'capability'='specs' ORDER BY id DESC LIMIT 1""",
+                                 (self.id,)).fetchone()
+        if not latest:
+            raise PermissionError("Missing Planner draft evidence")
+        row = finished_evidence(self.db, self.id, latest["id"], "model", None, "planner")
+        turn = row["payload"].get("turn", {})
+        checksum = policy.digest(current)
+        if (row["status"] != "passed" or turn.get("schema") != "NativeDraft"
+                or row["details"].get("reply_digest") != checksum
+                or policy.digest(turn.get("reply")) != checksum):
+            raise PermissionError("Changed Planner draft evidence")
+        return {"draft": spec.NativeDraft.model_validate(turn["reply"]).model_dump(mode="json"),
+                "draft_envelope": {"step_id": latest["id"], "digest": checksum}}
+
     def review(self, state):
         handoff = bool(state.get("draft"))
         name = "handoff_review" if handoff else "intake_review"
@@ -271,6 +290,8 @@ class Planner:
         if handoff:
             data.update(draft=state["draft"], graph=state["graph"], research=state.get("research"),
                         task_order=state["task_order"], **self.planning_sources(state))
+            if self.trace.memory.reference_only and not self.repair:
+                data.update(self.review_draft(state["draft"]))
         method = self.model.repair_review if handoff and self.repair else self.model.review
         review = self.model_call(name, method, skill, data)
         if handoff and self.repair:
