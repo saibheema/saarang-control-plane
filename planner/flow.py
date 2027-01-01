@@ -54,7 +54,7 @@ class Planner:
         self.recall_plan = recall_plan
         self.repair = repair
         self.policy = policy.resolve(db, scope, job["repository"])
-        self.model = model or tools.Model(policy.require(self.policy, "model", "tool"))
+        self.model = model or tools.Model(policy.require(self.policy, "model", "tool"), role="planner")
         self.requirements_source = (self.policy["grants"].get("repo_read", {}).get("settings") or {}).get("commit")
         bound, _ = requirements.resolve(db, scope, job, source=self.requirements_source, expected=requirements_ref)
         if bound and (repair or recall_plan or request.skill or request.layer or evidence or request.github_issue):

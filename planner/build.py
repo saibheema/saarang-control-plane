@@ -736,7 +736,7 @@ class Build:
             def propose(state):
                 nonlocal prior_sections
                 route = state["route"]
-                model = tools.Model({"name": route["model"]})
+                model = tools.Model({"name": route["model"]}, role="developer")
                 skill, versions = self.skill, self.skill_versions
                 if state["attempt"] > 1:
                     skill, versions = router.instructions(self.grants, self.spec["kind"], self.context, retry=True)

@@ -169,7 +169,7 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
 
     def assess(state):
         retry = state.get("retry", False)
-        model = tools.Model({"name": settings.get("name", tools.DEFAULT_MODEL)})
+        model = tools.Model({"name": settings["name"]} if "name" in settings else None, role="reviewer")
         with trace.step("review", task_id=task, candidate=digest, model=model.name, skills=versions) as step:
             limits = {path: len(text.splitlines()) for path, text in edits.items()}
             feed = trace.memory.task_feed(handoff)

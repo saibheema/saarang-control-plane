@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS machine (
 CREATE TABLE IF NOT EXISTS workspace (
     id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS agent_configs (
+    id INTEGER PRIMARY KEY CHECK (id=1), settings TEXT NOT NULL
+);
 INSERT OR IGNORE INTO machine VALUES(1, 'off', 0, 0, NULL);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY, nonce TEXT NOT NULL, ticket TEXT UNIQUE NOT NULL, task TEXT NOT NULL,
@@ -258,6 +261,25 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             if not isinstance(saved, dict):
                 raise ValueError("Invalid workspace settings")
             return saved
+
+    def agent_config(self):
+        from . import providers
+
+        with self.transaction() as db:
+            row = db.execute("SELECT settings FROM agent_configs WHERE id=1").fetchone()
+            if not row:
+                return {}
+            saved = project.read_json(row["settings"])
+            return providers.validate_agent_config(saved)
+
+    def save_agent_config(self, config):
+        from . import providers
+
+        normalized = providers.validate_agent_config(config)
+        with self.transaction() as db:
+            db.execute("INSERT OR REPLACE INTO agent_configs VALUES(1, ?)", (encode(normalized),))
+        providers.set_runtime_agent_config(normalized)
+        return normalized
 
     def save_workspace(self, values, generation):
         with self.transaction() as db:

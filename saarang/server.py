@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import providers
-from . import cloud, fixture, inbox, kube, linear, project, publish, workspace
+from . import cloud, dashboard, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -58,6 +58,10 @@ class Runner:
                     if cloud_enabled and not self.saved_settings.get("cloud"):
                         self.overrides.append("--cloud")
                 self.store.power("off")
+                try:
+                    providers.set_runtime_agent_config(self.store.agent_config())
+                except ValueError:
+                    providers.set_runtime_agent_config({})
                 self.off_generation = self.store.snapshot()["generation"]
                 # An attached Docker CLI can hold the lock until its container is removed.
                 for name in self.store.pending_workers():
@@ -404,6 +408,20 @@ class Runner:
             return unavailable
         return unavailable
 
+    def runs_dashboard(self, jobs=None, events=None, resolved_agents=None):
+        if jobs is None or events is None:
+            snap = self.store.snapshot()
+            jobs, events = snap["jobs"], snap["events"]
+        if resolved_agents is None:
+            resolved_agents = providers.agent_config(saved=self.store.agent_config())
+        planner_runs = []
+        if self.planner_scope:
+            try:
+                planner_runs = dashboard.read_planner_runs(self.planner_scope, jobs)
+            except Exception:
+                planner_runs = []
+        return dashboard.project(jobs, events, planner_runs=planner_runs, agent_config=resolved_agents)
+
     def snapshot(self, cursor=None):
         with self.settings_lock:
             data = self.store.snapshot(cursor)
@@ -411,7 +429,10 @@ class Runner:
             data["restart_required"] = self.restart_required
             data["overrides"] = self.overrides
             data["fault"] = self.settings_fault or self.fault or self.sync_fault
-        data["coding_provider"] = providers.coding_provider().name
+        saved_agents = self.store.agent_config()
+        data["coding_provider"] = providers.coding_provider(saved=saved_agents).name
+        data["provider_catalog"] = providers.PROVIDER_CATALOG
+        data["agent_config"] = providers.agent_config(saved=saved_agents)
         scope = self.planner_scope
         data["planner_scope"] = scope
         if scope and any(job["executor"] == "repository" for job in data["jobs"]):
@@ -423,6 +444,9 @@ class Runner:
             except Exception:
                 # Keep the local queue usable without exposing database connection details.
                 data["planner_error"] = "Planner history unavailable. Check the local database and scope."
+        data["runs_dashboard"] = self.runs_dashboard(
+            data["jobs"], data["events"] if cursor is None else None, data["agent_config"]
+        )
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
@@ -503,6 +527,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.planner_graph()
         if path == "/planner/events" and self.authorized() and self.server.runner.planner_scope:
             return self.planner_events()
+        if path == "/runs/dashboard" and self.authorized():
+            try:
+                return self.reply(self.server.runner.runs_dashboard())
+            except sqlite3.Error:
+                return self.reply({"error": "Database unavailable"}, 503)
         if path == "/snapshot" and self.authorized():
             try:
                 return self.reply(self.server.runner.snapshot(self.headers.get("X-Saarang-Cursor")))
@@ -605,6 +634,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"error": "Invalid or stale native operator action"}, 409)
                 except operator.storage_error:
                     return self.reply({"error": "Native operator storage unavailable"}, 503)
+            if self.path == "/agents/config":
+                runner = self.server.runner
+                agents = payload.get("agents")
+                if not isinstance(agents, dict):
+                    raise ValueError("Provide an agents object")
+                runner.store.save_agent_config(agents)
+                return self.reply(runner.snapshot())
             if self.path == "/story/patch" and self.server.runner.factory:
                 patch = self.server.runner.store.story_patch(payload["id"], payload["approval"])
                 return self.reply({"patch": patch})
