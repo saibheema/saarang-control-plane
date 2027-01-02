@@ -16,6 +16,7 @@ interface Scope {
 interface Capability {
   name: string;
   kind: 'skill' | 'tool' | 'script';
+  instructions?: string;
   versions?: number[] | null;
   agent?: string;
   default?: boolean;
@@ -45,6 +46,38 @@ interface Configuration {
 
 const levels = { org: 'Organization', division: 'Division', project: 'Project', repo: 'Repository' };
 const kinds = { skill: 'Skills', script: 'Scripts', tool: 'Tools' };
+const exampleSkill = `name: acceptance-edge-cases
+instructions: |-
+  Identify one boundary case and one invalid input for the proposed change.
+  Cite the source file that establishes the current behavior.
+  Describe the expected outcome for each case in the acceptance criteria.`;
+
+function SkillEditor({ saving, save, close }: {
+  saving: boolean;
+  save: (values: object) => void;
+  close: () => void;
+}) {
+  const [yaml, setYaml] = useState(exampleSkill);
+  return <form className="config-panel config-editor" onSubmit={event => {
+    event.preventDefault();
+    save({ action: 'create_skill', yaml });
+  }}>
+    <div className="saarang-header-row">
+      <h3>New skill</h3>
+      <button type="button" disabled={saving} onClick={() => setYaml(exampleSkill)}>Restore example</button>
+    </div>
+    <label>Skill definition (YAML)
+      <textarea value={yaml} onChange={event => setYaml(event.target.value)} rows={8}
+        required maxLength={16000} spellCheck={false} disabled={saving} />
+    </label>
+    <small>Use a unique name with letters, numbers, hyphens or underscores. Indent instructions by two spaces.
+      Save the skill, then assign it to a scope to use it in new runs.</small>
+    <div className="work-meta">
+      <button type="submit" disabled={saving || !yaml.trim()} className="config-primary">Create skill</button>
+      <button type="button" disabled={saving} onClick={close}>Cancel</button>
+    </div>
+  </form>;
+}
 const settings = {
   org: 'Organization', division: 'Division', project: 'Project', default_branch: 'Default branch',
   stack: 'Stack', policy_path: 'Policy path', test_command: 'Repository test command',
@@ -108,13 +141,14 @@ function AssignmentEditor({ config, path, item, agent, save, close, saving }: {
   const template = config.mode === 'workspace' && item.kind === 'script';
   const [command, setCommand] = useState(source?.command || path.at(-1)?.workspace?.test_command || config.command || '');
   const [version, setVersion] = useState(local?.version || '');
-  const [stages, setStages] = useState(local?.stages || []);
+  const [stages, setStages] = useState(local?.stages || (item.kind === 'skill' && !source ? ['all'] : []));
   const inheritedDeny = denied && denied.scope !== path.at(-1)?.id;
   const change = (action: string) => save({
     action, name: item.name, agent, version: version || null, stages, ...(template ? { command } : {}),
   });
   return <div className="config-editor">
     <h3>{item.name} · {agent}</h3>
+    {item.instructions && <p className="config-instructions">{item.instructions}</p>}
     <small>{path.map(s => s.name).join(' / ')} · Applies to this scope and its descendants</small>
     {template && <label>Workspace test command<input value={command} onChange={e => setCommand(e.target.value)} /></label>}
     {config.mode === 'planner' && <>
@@ -156,7 +190,7 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
   const [agent, setAgent] = useState('planner');
   const [filter, setFilter] = useState('');
   const [kind, setKind] = useState('all');
-  const [editing, setEditing] = useState<Capability | 'workspace'>();
+  const [editing, setEditing] = useState<Capability | 'workspace' | 'skill'>();
   const [dragging, setDragging] = useState<Capability>();
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState('');
@@ -180,7 +214,8 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
   const path = lineage(config.scopes, scope);
   const workspace = scope?.workspace;
   const native = config.mode === 'planner';
-  const canEdit = (item: Capability) => config.editable && !(native && agent === 'planner' && item.name === 'trace');
+  const canEdit = (item: Capability) => config.editable && !(native && agent === 'planner' && item.name === 'trace')
+    && !(agent === 'delivery' && item.kind === 'skill');
   const assigned = config.catalog.flatMap(item => {
     const role = item.agent || agent;
     const setting = effective(config, path, item, role);
@@ -194,7 +229,7 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
     setMessage('');
     setError('');
   };
-  const save = async (change: object) => {
+  const save = async (change: { action?: string } & object) => {
     setSaving(true);
     setError('');
     try {
@@ -205,7 +240,14 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
       const updated = result.scopes.find(s => s.level === 'repo' && s.name === scope?.name);
       if (updated) setScopeId(updated.id);
       setEditing(undefined);
-      setMessage('Configuration saved');
+      if (change.action === 'create_skill') {
+        const created = result.catalog.find(item => !config.catalog.some(old => old.name === item.name));
+        setKind('skill');
+        setFilter(created?.name || '');
+        setMessage(`${created?.name || 'Skill'} saved to the catalog. Select it to assign it to a scope.`);
+      } else {
+        setMessage('Configuration saved');
+      }
       onSaved();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save the configuration');
@@ -244,7 +286,16 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
       The matrix will define edit rights for each organization, division, project and repository.</p>
     {error && <p role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
+    {editing === 'skill' && <SkillEditor saving={saving} save={save} close={() => {
+      setEditing(undefined);
+      setError('');
+    }} />}
     {!scope ? <div className="config-panel">
+      <div className="saarang-header-row">
+        <h3>Catalog</h3>
+        {config.editable && <button onClick={() => setEditing('skill')} disabled={saving}>New skill</button>}
+      </div>
+      <p>{config.catalog.filter(item => item.kind === 'skill').map(item => item.name).join(' · ')}</p>
       <h3>Connect a repository to configure its workspace</h3>
       <Button label="Open New Run" onClick={() => onNavigate('New Run')} />
     </div> : <div className={`config-grid${dragging ? ' is-dragging' : ''}`}>
@@ -272,7 +323,7 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
           Workspace scripts are defaults. Verification uses the pinned launch command.</small>}
         {editing === 'workspace' && workspace && <WorkspaceSettings workspace={workspace} save={save} saving={saving}
           close={() => setEditing(undefined)} />}
-        {editing && editing !== 'workspace' && <AssignmentEditor key={scope.id + agent + editing.name}
+        {editing && editing !== 'workspace' && editing !== 'skill' && <AssignmentEditor key={scope.id + agent + editing.name}
           config={config} path={path} item={editing} agent={editing.agent || agent} saving={saving}
           save={save} close={() => setEditing(undefined)} />}
         <h4>Effective assignments</h4>
@@ -300,7 +351,14 @@ export function ConfigurablesPage({ data, repository, onSaved, onNavigate }: {
         </details>}
       </section>
       <section className="config-panel config-library">
-        <h3>Catalog</h3>
+        <div className="saarang-header-row">
+          <h3>Catalog</h3>
+          {config.editable && <button className="config-primary" disabled={saving} onClick={() => {
+            setEditing('skill');
+            setError('');
+            setMessage('');
+          }}>New skill</button>}
+        </div>
         <small>{config.editable ? 'Drag to a scope or select an item to edit its assignment.' : 'Available capabilities'}</small>
         <input type="search" aria-label="Search catalog" placeholder="Search catalog" value={filter}
           onChange={e => setFilter(e.target.value)} />

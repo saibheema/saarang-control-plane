@@ -129,6 +129,18 @@
 .config-entry > div:first-child { min-width: 0; flex: 1; }
 .config-editor { padding: 14px; background: var(--panel-tint); }
 .config-editor label, .config-role { display: grid; gap: 4px; font-size: 13px; }
+.config-editor textarea {
+  width: 100%;
+  min-height: 160px;
+  resize: vertical;
+  padding: 12px;
+  color: inherit;
+  background: var(--color-background-surface, white);
+  border: 1px solid var(--panel-line);
+  border-radius: 8px;
+  font: 14px/1.55 ui-monospace, monospace;
+}
+.config-instructions { white-space: pre-wrap; }
 .config-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .config-fields label:last-child { grid-column: 1 / -1; }
 .config-editor fieldset { border: none; padding: 0; display: flex; gap: 10px; flex-wrap: wrap; }

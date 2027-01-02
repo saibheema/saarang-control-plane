@@ -19,6 +19,25 @@ from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 
 class Lifecycle(WorkflowFixture):
+    def test_catalog_skill_is_registered_before_it_is_granted(self):
+        from saarang import auth, configurables
+
+        admin = auth.Principal("operator", "admin", "test")
+        data = configurables.configure(self.store, "repo", admin)
+        data = configurables.configure(self.store, "repo", admin, {
+            "action": "create_skill", "revision": data["revision"],
+            "yaml": "name: edge-cases\ninstructions: |-\n  Check boundary conditions.",
+        })
+        grants = policy.resolve(self.db, "repo", REPO)
+        self.assertNotIn("edge-cases", grants["grants"])
+        configurables.configure(self.store, "repo", admin, {
+            "action": "assign", "scope": "project", "name": "edge-cases", "agent": "planner",
+            "stages": ["all"], "revision": data["revision"],
+        })
+        grants = policy.resolve(self.db, "repo", REPO)
+        self.assertIn("edge-cases", policy.route(policy.Request(kind="feature"), grants)["skills"])
+        self.assertEqual(policy.require(grants, "edge-cases", "skill"), "Check boundary conditions.")
+
     def test_configurables_write_versioned_grants_to_the_bound_lineage(self):
         from saarang import auth, configurables
 

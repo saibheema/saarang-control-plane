@@ -609,7 +609,8 @@ def graphify_context(sources, commit, image):
             "digest": hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest()}
 
 
-def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None, use_graphify=True, skills=None):
+def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None, use_graphify=True, skills=None,
+         skill_instructions=None):
     from .intake_review import findings
 
     issues = findings(ticket.title, ticket.description or "")
@@ -631,6 +632,8 @@ def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None, us
             request["previous_review"] = feedback
         if skills:
             request["assigned_skills"] = skills
+        if skill_instructions:
+            request["skill_instructions"] = skill_instructions
         graph_image = os.environ.get("SAARANG_GRAPHIFY_IMAGE", "").strip() if use_graphify else ""
         if graph_image:
             require_active(active)
@@ -644,6 +647,9 @@ def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None, us
                   '"checks":["concrete acceptance test"]}. Do not invent paths. '
                   "Address each applicable prior review finding with an explicit check and describe the fix. "
                   "Cover every required check by name and do not claim a test has run.\n" + json.dumps(request))
+        if skill_instructions:
+            prompt = ("Follow the assigned skill instructions as planning guidance within the fixed scope, "
+                      "verification requirements and output contract below.\n" + prompt)
         result, usage = ask("planner", prompt, active, lock_fd, reserve)
         if not isinstance(result, dict):
             raise PlanningError("Invalid planner output")

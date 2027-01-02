@@ -833,6 +833,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                         options = {"feedback": feedback} if feedback else {}
                         if profile.get("skills"):
                             options["skills"] = profile["skills"]
+                        if profile.get("instructions"):
+                            options["skill_instructions"] = profile["instructions"]
                         if profile.get("graphify") is False:
                             options["use_graphify"] = False
                         result = project.plan(ticket, imported["repository"], active, lock_fd, reserve, **options)

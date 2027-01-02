@@ -143,6 +143,15 @@ async function main() {
     await page.getByRole("link", {name: /Open Drawit repository/}).waitFor();
     await click("Configurables");
     await page.getByText(/Role-based access matrix pending/).waitFor();
+    await click("New skill");
+    const skill = page.getByLabel("Skill definition (YAML)");
+    assert.match(await skill.inputValue(), /^name: acceptance-edge-cases\ninstructions: \|-/);
+    await skill.fill("name: bad/name\ninstructions: |-\n  Check a boundary.");
+    await click("Create skill");
+    await page.getByText(/Use a name followed by instructions/).waitFor();
+    await click("Restore example");
+    await click("Create skill");
+    await page.getByText(/acceptance-edge-cases saved to the catalog/).waitFor();
     await page.reload();
     await click("Runs");
     await page.locator(".card").click();
@@ -164,7 +173,7 @@ async function main() {
         [e.stage, e.task_id, e.attempt && "Attempt " + e.attempt, e.status].filter(Boolean)]));
     } else {
       assert.deepEqual(snapshot.events.map(e => e.kind),
-        ["off", "draft", "review", "building", "approved", "design", "planning", "on", "filed"]);
+        ["configuration_changed", "off", "draft", "review", "building", "approved", "design", "planning", "on", "filed"]);
       const query = "import json, sqlite3, sys; print(json.dumps(sqlite3.connect(sys.argv[1]).execute('SELECT id,kind,run_id FROM events WHERE job=1 ORDER BY id DESC').fetchall()))";
       const persisted = JSON.parse(compose ?
         execFileSync("docker", ["compose", "exec", "-T", "app", "python", "-c", query, "/data/demo.sqlite"]) :

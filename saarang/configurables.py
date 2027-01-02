@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-from . import adlc_policy, linear, project, workspaces
+from . import adlc_policy, governance, linear, project, workspaces
 from .store_common import Conflict, digest, encode, event
 
 ROLES = ("planner", "developer", "reviewer", "tester", "delivery")
@@ -12,6 +12,45 @@ STAGES = ("all", "feature", "ticket", "bug", "security", "market_analysis", "sec
           "architecture_choice", "api", "retry")
 SETTING_KEYS = ("default_branch", "stack", "policy_path", "test_command")
 KEY = "configurables_v1"
+SKILL_PREFIX = "catalog_skill:"
+
+
+def _skill_definition(raw):
+    """Use a portable YAML block scalar in the standard-library desktop build."""
+    if not isinstance(raw, str) or len(raw) > 16000:
+        raise ValueError("Use a YAML skill of up to 16,000 characters")
+    raw = raw.replace("\r\n", "\n").strip()
+    if re.search(r"[\x00-\x08\x0b-\x1f\ud800-\udfff]", raw):
+        raise ValueError("Remove control characters from the skill")
+    lines = raw.split("\n")
+    name = re.fullmatch(r"name: +([a-zA-Z0-9_-]{1,128}) *", lines[0])
+    if not name or len(lines) < 3 or not re.fullmatch(r"instructions: +\|-? *", lines[1]):
+        raise ValueError("Use a name followed by instructions: |- and an indented block")
+    body = lines[2:]
+    if any(line and not line.startswith("  ") for line in body):
+        raise ValueError("Indent each instruction by at least two spaces")
+    instructions = "\n".join(line[2:] for line in body).strip()
+    if not instructions:
+        raise ValueError("Enter at least one instruction")
+    if governance.redact_secrets(raw) != raw:
+        raise ValueError("Keep credentials out of skill definitions")
+    return name[1], instructions, raw
+
+
+def _create_skill(db, data, payload):
+    if payload.get("revision") != digest(data):
+        raise Conflict("Configuration changed. Reload to review the latest assignments.")
+    name, instructions, raw = _skill_definition(payload.get("yaml"))
+    if name.casefold() == "graphify" or any(item["name"].casefold() == name.casefold() for item in data["catalog"]):
+        raise Conflict("This name is already in the catalog. Choose a distinct skill name.")
+    if data["mode"] == "planner":
+        from planner import versions
+
+        versions.publish(db, name, "skill", source=raw.encode())
+    else:
+        definition = {"name": name, "kind": "skill", "agent": "planner", "instructions": instructions}
+        db.execute("INSERT INTO saarang_kv VALUES (?,?)", (SKILL_PREFIX + name, encode(definition)))
+    return name
 
 
 def _local_catalog(db, store):
@@ -35,6 +74,8 @@ def _local_catalog(db, store):
             parent = key
         scopes[parent]["workspace"] = ws
     catalog = [{"name": name, "kind": "skill", "agent": "planner"} for name in adlc_policy.AVAILABLE_SKILLS]
+    catalog.extend(json.loads(row["v"]) for row in db.execute(
+        "SELECT v FROM saarang_kv WHERE k GLOB 'catalog_skill:*' ORDER BY k"))
     if os.getenv("SAARANG_GRAPHIFY_IMAGE", "").strip():
         catalog.append({"name": "graphify", "kind": "tool", "agent": "planner", "default": True})
     catalog.append({"name": "test_command", "kind": "script", "agent": "tester"})
@@ -62,9 +103,12 @@ def _effective_local(profile, repo):
     lineage = _lineage(profile["scopes"], repo["id"])
     assigned = [b for scope in lineage for b in profile["bindings"] if b["scope"] == scope]
     disabled = {b["name"] for b in assigned if not b["enabled"]}
-    skills = sorted({b["name"] for b in assigned if b["name"] in adlc_policy.AVAILABLE_SKILLS} - disabled)
+    skill_names = {item["name"] for item in profile["catalog"] if item["kind"] == "skill"}
+    skills = sorted({b["name"] for b in assigned if b["name"] in skill_names} - disabled)
+    instructions = {item["name"]: item["instructions"] for item in profile["catalog"]
+                    if item["name"] in skills and "instructions" in item}
     commands = [b["command"] for b in assigned if b["name"] == "test_command"]
-    return {"skills": skills, "graphify": "graphify" not in disabled,
+    return {"skills": skills, "instructions": instructions, "graphify": "graphify" not in disabled,
             "test_command": commands[-1] if commands else repo["workspace"].get("test_command", "")}
 
 
@@ -124,6 +168,8 @@ def _check_change(data, payload):
     action = payload.get("action")
     if action not in ("assign", "deny", "reset"):
         raise ValueError("Choose assign, deny or reset")
+    if action == "assign" and agent == "delivery" and item["kind"] == "skill":
+        raise ValueError("Choose a planning, development, review or QA agent for a skill")
     if action == "assign" and data["mode"] == "planner" and not item.get("versions"):
         raise ValueError("This capability has no active version")
     if data["mode"] == "planner" and name == "trace" and agent == "planner":
@@ -208,7 +254,7 @@ def _workspace_update(db, store, data, payload):
 
 
 def configure(store, planner_scope, principal, payload=None):
-    """Read or atomically mutate one assignment, rejecting stale edits."""
+    """Read or atomically mutate the catalog and assignments, rejecting stale edits."""
     editable = principal.can("manage_policy")
     if payload is not None and not editable:
         raise PermissionError("Only administrators can edit configurations")
@@ -228,10 +274,14 @@ def configure(store, planner_scope, principal, payload=None):
                                        options=options + " -c statement_timeout=3000 -c lock_timeout=2000")
             with conn as db:
                 if payload is not None:
-                    db.execute("LOCK TABLE agent_grants, agent_releases, planner_skills IN SHARE ROW EXCLUSIVE MODE")
+                    db.execute("""LOCK TABLE capabilities, agent_grants, agent_releases, planner_skills
+                                  IN SHARE ROW EXCLUSIVE MODE""")
                 data = _planner_catalog(db, planner_scope)
                 if payload is not None:
-                    _save_planner(db, data, payload)
+                    if payload.get("action") == "create_skill":
+                        _create_skill(db, data, payload)
+                    else:
+                        _save_planner(db, data, payload)
                     data = _planner_catalog(db, planner_scope)
         except (psycopg.Error, KeyError) as error:
             raise RuntimeError("Planner configuration unavailable") from error
@@ -239,13 +289,16 @@ def configure(store, planner_scope, principal, payload=None):
         with store.transaction() as db:
             data = _local_catalog(db, store)
             if payload is not None:
-                if payload.get("action") == "workspace":
+                name = payload.get("name")
+                if payload.get("action") == "create_skill":
+                    name = _create_skill(db, data, payload)
+                elif payload.get("action") == "workspace":
                     _workspace_update(db, store, data, payload)
                 else:
                     _save_local(db, data, payload)
                 event(db, None, "configuration_changed", {
-                    "actor": principal.subject, "scope": payload["scope"], "action": payload["action"],
-                    "capability": payload.get("name"), "agent": payload.get("agent"),
+                    "actor": principal.subject, "scope": payload.get("scope"), "action": payload["action"],
+                    "capability": name, "agent": payload.get("agent"),
                 })
                 data = _local_catalog(db, store)
     return {**data, "revision": digest(data), "editable": editable}
