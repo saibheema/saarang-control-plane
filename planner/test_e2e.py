@@ -19,6 +19,29 @@ from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 
 class Lifecycle(WorkflowFixture):
+    def test_configurables_write_versioned_grants_to_the_bound_lineage(self):
+        from saarang import auth, configurables
+
+        admin = auth.Principal("operator", "admin", "test")
+        data = configurables.configure(self.store, "repo", admin)
+        capability = next(item for item in data["catalog"] if item["name"] == "review_api")
+        assignment = {"scope": "project", "name": "review_api", "agent": "reviewer", "action": "assign",
+                      "version": capability["versions"][0], "stages": ["api"], "revision": data["revision"]}
+        saved = configurables.configure(self.store, "repo", admin, assignment)
+        resolved = policy.resolve(self.db, "repo", REPO, agent="reviewer")
+        self.assertEqual(resolved["grants"]["review_api"]["version"], assignment["version"])
+        self.assertIn({"capability": "review_api", "stage": "api"}, resolved["skills"])
+        with self.assertRaises(ValueError):
+            configurables.configure(self.store, "repo", admin, {
+                **assignment, "revision": saved["revision"], "scope": "unrelated",
+            })
+        configurables.configure(self.store, "repo", admin, {
+            **assignment, "revision": saved["revision"], "action": "reset",
+        })
+        resolved = policy.resolve(self.db, "repo", REPO, agent="reviewer")
+        self.assertEqual(resolved["skills"], [])
+        self.assertTrue(resolved["grants"]["review_api"]["enabled"])
+
     def test_event_stream_resumes_within_the_current_ticket(self):
         from saarang.server import create_server
         self.plan()

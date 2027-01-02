@@ -543,6 +543,45 @@ def _planner_checklist(spec, steps):
     return items
 
 
+def _planner_work(spec, steps):
+    """Expose the approved document and bounded findings, without raw prompts or step payloads."""
+    work = {key: spec[key] for key in ("goal", "problem", "solution") if isinstance(spec.get(key), str)}
+    if spec.get("source") == "github" and isinstance(spec.get("commit"), str):
+        work["commit"] = spec["commit"]
+    work["sources"] = sorted({path for task in spec.get("tasks") or [] if isinstance(task, dict)
+                              for path in [*(task.get("files") or []), *(task.get("read_files") or [])]
+                              if isinstance(path, str)})
+    for key, fields in (
+        ("requirements", ("id", "statement", "source")),
+        ("decisions", ("choice", "rationale", "source")),
+        ("tasks", ("id", "action", "files", "steps", "deliverable")),
+        ("acceptance", ("id", "given", "when", "expect", "test_file", "test_case")),
+    ):
+        work[key] = [{field: item.get(field) for field in fields} for item in spec.get(key) or []
+                     if isinstance(item, dict)]
+    findings = []
+    for step in steps:
+        stage = _STAGE_MAP.get(step.get("step"))
+        if stage not in ("Developer", "Code Review", "Tester"):
+            continue
+        details = step.get("details") or {}
+        for failure in (details.get("diagnostic") or {}).get("failures") or []:
+            if isinstance(failure, dict) and failure.get("kind"):
+                message = str(failure["kind"]).replace("_", " ")
+                if failure.get("line"):
+                    message += f" · line {failure['line']}"
+                findings.append({"stage": stage, "message": message})
+        for finding in details.get("findings") or []:
+            if isinstance(finding, dict):
+                message = finding.get("defect") or finding.get("message") or finding.get("description")
+                if isinstance(message, str):
+                    if finding.get("path") and finding.get("line"):
+                        message = f"{finding['path']}:{finding['line']} · {message}"
+                    findings.append({"stage": stage, "message": message})
+    work["findings"] = findings
+    return work
+
+
 def project_planner_run(row, steps, agent_config=None, *, repository='', linked_job=None):
     stages = _planner_stage_rows(steps)
     checklist = _planner_checklist_from_row(row, steps)
@@ -553,6 +592,7 @@ def project_planner_run(row, steps, agent_config=None, *, repository='', linked_
     run_state = row.get("status") or row.get("state") or "pending"
     run = {
         "source": "planner",
+        "work": _planner_work(row.get("spec") or {}, steps),
         "run_id": row.get("id") or row.get("run_id"),
         "job_id": (linked_job or {}).get("id") if linked_job else None,
         "ticket": ticket,

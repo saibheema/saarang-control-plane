@@ -335,6 +335,9 @@ export function HomePage({
                 Graphify indexed {indexedCount} {indexedCount === 1 ? 'repository' : 'repositories'}.
               </Text>
             )}
+            {selected?.test_command && <Text size="sm" color="secondary">
+              Workspace test command · <code>{selected.test_command}</code>
+            </Text>}
             {connectOpen && (
               <Card padding={3} elevation="none">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -394,7 +397,7 @@ export function HomePage({
               {task.trim() && (
                 <div className="saarang-toolbar-group">
                   <Badge variant={tierPreview.tier === 'T2' ? 'warning' : 'info'} label={`${explicitTier || tierPreview.tier} · ${tierPreview.label}`} />
-                  {tierPreview.skills.map((s) => (
+                  {Array.from(new Set([...tierPreview.skills, ...(selected?.skills || [])])).map((s) => (
                     <Badge key={s} variant="neutral" label={s} />
                   ))}
                 </div>

@@ -235,7 +235,11 @@ def classify_job(job, policy=None):
     files = list(dict.fromkeys(path for path in paths if isinstance(path, str) and path))
     tiers = (job.get("tier"), plan.get("tier"))
     explicit = "T2" if "T2" in tiers else next((tier for tier in tiers if tier in TIERS), None)
-    return classify_story(job.get("task"), files=files, policy=policy, explicit_tier=explicit)
+    result = classify_story(job.get("task"), files=files, policy=policy, explicit_tier=explicit)
+    for skill in job.get("assigned_skills") or []:
+        if skill in AVAILABLE_SKILLS and skill not in result["skills"]:
+            result["skills"].append(skill)
+    return result
 
 
 def fallback_chain(provider, model_size="medium", primary_model=None, policy=None):

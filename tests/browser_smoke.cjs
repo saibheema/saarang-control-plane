@@ -129,6 +129,20 @@ async function main() {
     await runRow.click();
     await page.locator(".adlc-stepper").waitFor();
     await page.locator(".checklist-matrix-table").waitFor();
+    await click("Agent Work");
+    await page.locator(".agent-work .work-table").waitFor();
+    if (!journal) {
+      const qa = page.locator(".work-table tbody tr");
+      assert.equal(await qa.count(), 5);
+      assert.equal(await qa.locator("td:last-child").filter({hasText: "Verified"}).count(), 5);
+      assert.ok(await qa.locator("td:nth-child(2)").filter({hasText: "Failed"}).count() > 0);
+    }
+    await click("Hawkeye");
+    await page.getByRole("link", {name: /Open Hawkeye repository/}).waitFor();
+    await click("Drawit");
+    await page.getByRole("link", {name: /Open Drawit repository/}).waitFor();
+    await click("Configurables");
+    await page.getByText(/Role-based access matrix pending/).waitFor();
     await page.reload();
     await click("Runs");
     await page.locator(".card").click();

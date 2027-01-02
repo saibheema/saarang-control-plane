@@ -18,6 +18,7 @@ import {
   formatTicketId,
   getStageMeta,
   jobSignoffStatus,
+  storySummary,
 } from '../adlc';
 import {
   apiRequest,
@@ -27,6 +28,7 @@ import {
   formatTimestamp,
 } from '../api';
 import { StageDot, StatusBadge } from '../components/StatusBadge';
+import { AgentWork, IntegrationPreview } from '../components/AgentWork';
 import type {
   ChecklistMatrix,
   DashboardRun,
@@ -473,8 +475,16 @@ export function JobDetailPage({
 
           <div className="saarang-header-row" style={{ alignItems: 'flex-start' }}>
             <div style={{ flex: '1 1 480px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <Heading level={1}>{job.task}</Heading>
-              {job.plan?.change && <Text color="secondary">{job.plan.change}</Text>}
+              <Heading level={1}>{storySummary(job.task)}</Heading>
+              {storySummary(job.task) !== job.task && (
+                <details className="job-requirement" key={`${job.id}-${job.revision}`}>
+                  <summary>Full requirement</summary>
+                  <p>{job.task}</p>
+                </details>
+              )}
+              {job.plan?.change && activeTab !== 'Agent Work' && (
+                <div className="job-change"><Text color="secondary">{job.plan.change}</Text></div>
+              )}
               {job.repository && job.plan?.commit && (
                 <Text size="sm" color="secondary">
                   <a href={`https://github.com/${job.repository}/commit/${job.plan.commit}`} target="_blank" rel="noreferrer">
@@ -969,43 +979,54 @@ export function JobDetailPage({
       {/* Main full-width tabbed workbench */}
       <Card padding={4} elevation="none">
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <TabList
-            value={activeTab}
-            onChange={(val) => onTabChange(val as JobTabId)}
-            hasDivider
-          >
-            <Tab
-              value="Checklist"
-              label="Sign-Off Checklist"
-              endContent={
-                checkSummary.total > 0 ? (
-                  <Badge
-                    variant={
-                      testerStatus === 'failed'
-                        ? 'error'
-                        : testerStatus === 'passed'
-                          ? 'success'
-                          : 'neutral'
-                    }
-                    label={`${checkSummary.passed}/${checkSummary.total}`}
-                  />
-                ) : undefined
-              }
-            />
-            <Tab value="Timeline" label="Timeline" />
-            <Tab
-              value="Diff"
-              label="Code Diff"
-              endContent={
-                diffFiles.length > 0 ? (
-                  <Badge variant="neutral" label={`${diffFiles.length}`} />
-                ) : undefined
-              }
-            />
-            <Tab value="Evidence" label="Evidence" />
-            <Tab value="History" label="Audit History" />
-            <Tab value="Dependency graph" label="Dependency Graph" />
-          </TabList>
+          <div className="job-tabs">
+            <TabList
+              value={activeTab}
+              onChange={(val) => onTabChange(val as JobTabId)}
+              hasDivider
+            >
+              <Tab
+                value="Checklist"
+                label="Sign-Off Checklist"
+                endContent={
+                  checkSummary.total > 0 ? (
+                    <Badge
+                      variant={
+                        testerStatus === 'failed'
+                          ? 'error'
+                          : testerStatus === 'passed'
+                            ? 'success'
+                            : 'neutral'
+                      }
+                      label={`${checkSummary.passed}/${checkSummary.total}`}
+                    />
+                  ) : undefined
+                }
+              />
+              <Tab value="Agent Work" label="Agent Work" />
+              <Tab value="Timeline" label="Timeline" />
+              <Tab
+                value="Diff"
+                label="Code Diff"
+                endContent={
+                  diffFiles.length > 0 ? (
+                    <Badge variant="neutral" label={`${diffFiles.length}`} />
+                  ) : undefined
+                }
+              />
+              <Tab value="Evidence" label="Evidence" />
+              <Tab value="History" label="Audit History" />
+              <Tab value="Dependency graph" label="Dependency Graph" />
+              <Tab value="Hawkeye" label="Hawkeye" />
+              <Tab value="Drawit" label="Drawit" />
+            </TabList>
+          </div>
+
+          {activeTab === 'Agent Work' && (
+            <AgentWork key={`${job.id}-${job.revision}`} job={job} run={runData} events={jobEvents}
+              onDiff={() => onTabChange('Diff')} />
+          )}
+          {(activeTab === 'Hawkeye' || activeTab === 'Drawit') && <IntegrationPreview name={activeTab} />}
 
           {activeTab === 'Checklist' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

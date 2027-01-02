@@ -24,7 +24,7 @@ from . import (
     __version__, adlc_policy, auth, digital_twin, governance, parallel,
     providers, refinery, skill_packs, telemetry, workspaces,
 )
-from . import cloud, dashboard, fixture, inbox, kube, linear, project, publish, workspace
+from . import cloud, configurables, dashboard, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
 ASSETS = {
@@ -731,6 +731,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"error": "Access denied"}, 403)
         if path == "/planner/graph":
             return self.planner_graph()
+        if path == "/configurables":
+            runner = self.server.runner
+            try:
+                return self.reply(configurables.configure(runner.store, runner.planner_scope, principal))
+            except PermissionError:
+                return self.reply({"error": "Configuration unavailable for this scope"}, 403)
+            except (sqlite3.Error, RuntimeError, ImportError, project.PlanningError):
+                return self.reply({"error": "Configuration storage unavailable"}, 503)
         if path == "/planner/events" and self.server.runner.planner_scope:
             return self.planner_events()
         if path == "/metrics":
@@ -1046,6 +1054,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"error": "Invalid or stale native operator action"}, 409)
                 except operator.storage_error:
                     return self.reply({"error": "Native operator storage unavailable"}, 503)
+            if self.path == "/configurables":
+                auth.require_permission(principal, "manage_policy")
+                runner = self.server.runner
+                return self.reply(configurables.configure(runner.store, runner.planner_scope, principal, payload))
             if self.path == "/agents/config":
                 auth.require_permission(principal, "manage_agents")
                 runner = self.server.runner
@@ -1282,6 +1294,8 @@ class Handler(BaseHTTPRequestHandler):
                 if jid is not None:
                     snap = runner.store.snapshot()
                     job = next((j for j in snap["jobs"] if j["id"] == int(jid)), None)
+                    if job and not payload.get("skills"):
+                        skills_list = list(dict.fromkeys([*skills_list, *job.get("assigned_skills", [])]))
                     diff_text = ((job or {}).get("evidence") or {}).get("diff") or ""
                 with telemetry.tracer.start_span("adlc.skills_run", skills=",".join(skills_list)):
                     results = skill_packs.run_declared_skills(skills_list, root=Path.cwd(), diff_text=diff_text)

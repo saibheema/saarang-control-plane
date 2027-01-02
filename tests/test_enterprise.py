@@ -136,6 +136,13 @@ class EnterpriseHttpAndRbacTests(unittest.TestCase):
         self.assertEqual(denied.exception.code, 403)
         denied.exception.close()
 
+        with self._req(server.origin + "/configurables", token=viewer_tok) as resp:
+            self.assertFalse(json.loads(resp.read())["editable"])
+        with self.assertRaises(HTTPError) as denied:
+            self._req(server.origin + "/configurables", token=viewer_tok, body={"action": "assign"})
+        self.assertEqual(denied.exception.code, 403)
+        denied.exception.close()
+
         # Admin enables 4-eyes and restricts allowed providers to copilot + gemini-4-* models
         with self._req(server.origin + "/policy/providers", token=admin_tok, body={
             "policy": {
