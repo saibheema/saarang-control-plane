@@ -15,6 +15,7 @@ STAGES = {
     "complete": ("delivery", "complete"),
     "publish_pending": ("delivery", "queued"),
     "publishing": ("delivery", "running"),
+    "release_waiting": ("delivery", "waiting"),
     "publication_pending": ("delivery", "waiting"),
     "blocked": ("planner", "blocked"),
     "failed": ("developer", "failed"),

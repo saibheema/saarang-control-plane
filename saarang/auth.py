@@ -25,6 +25,7 @@ ACTION_PERMISSIONS = {
     "publish": "approve_job",
     "continue_draft": "approve_job",
     "accept_story": "approve_job",
+    "release_story": "approve_job",
     "reject": "approve_job",
     "confirm_missing": "approve_job",
     "retire_branch": "approve_job",

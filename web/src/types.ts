@@ -67,6 +67,8 @@ export interface JobRecord {
   state: string;
   approval?: string;
   pr?: string | null;
+  pr_status?: string;
+  publication_error?: string | null;
   repository?: string;
   branch?: string;
   tier?: string;

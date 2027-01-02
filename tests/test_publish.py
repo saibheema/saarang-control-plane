@@ -10,6 +10,7 @@ from unittest.mock import patch
 from saarang import linear, publish, project
 from saarang.publish import api as github_api
 from saarang.store import Conflict, Store
+from saarang.store_common import event
 
 
 class Draft(unittest.TestCase):
@@ -58,6 +59,7 @@ class Draft(unittest.TestCase):
         self.pull = None
         self.ref = None
         self.response_lost = False
+        self.direct = False
         for replacement in (patch.object(linear, "read_current", return_value=self.ticket),
                             patch("saarang.project.context", return_value=("main", self.base, self.sources)),
                             patch.object(publish, "app_jwt", return_value="test-jwt"),
@@ -107,9 +109,9 @@ class Draft(unittest.TestCase):
             self.ref = {"ref": body["ref"], "object": {"type": "commit", "sha": body["sha"]}}
             return self.ref
         if path.endswith("/pulls"):
-            self.assertTrue(body["draft"])
-            self.pull = {"draft": True, "state": "open", "number": 1, "html_url": "https://github.com/owner/project/pull/1",
-                         "user": {"login": "saarang[bot]"}, "title": body["title"], "body": body["body"],
+            self.assertIs(body["draft"], not self.direct)
+            self.pull = {"draft": body["draft"], "state": "open", "number": 1, "html_url": "https://github.com/owner/project/pull/1",
+                         "user": {"login": "owner" if self.direct else "saarang[bot]"}, "title": body["title"], "body": body["body"],
                          "head": {"ref": body["head"], "sha": self.head, "repo": {"full_name": self.repository}},
                          "base": {"ref": "main", "sha": self.base, "repo": {"full_name": self.repository}}}
             if self.response_lost:
@@ -122,6 +124,125 @@ class Draft(unittest.TestCase):
         self.store.act(self.job, action, approval)
         self.store.run_claim(self.store.claim(self.generation, "repository"))
         return self.store.snapshot()["jobs"][0]
+
+    def direct_story(self):
+        self.direct = True
+        self.job = self.store.file_story("11111111-1111-4111-8111-111111111111", self.repository,
+                                         "Normalize labels", "Trim whitespace")
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET state='review',plan=?,evidence=? WHERE id=?",
+                       (json.dumps(self.plan), json.dumps(self.evidence), self.job))
+            event(db, self.job, "review", self.evidence)
+            db.execute("UPDATE jobs SET evidence=(SELECT detail FROM events WHERE job=? AND kind='review') WHERE id=?",
+                       (self.job, self.job))
+        self.check = {"head_sha": self.head, "status": "in_progress", "conclusion": None}
+        self.access = True
+
+        def cli(path, active, body=None, *, method="POST", use_read_file=True):
+            self.assertFalse(use_read_file)
+            self.assertTrue(active())
+            if path == "user":
+                return {"login": "owner"}
+            if path == "repos/owner/project":
+                return {"full_name": self.repository, "archived": False, "permissions": {"push": self.access},
+                        "allow_squash_merge": True}
+            if "/check-runs?" in path:
+                return {"total_count": 1, "check_runs": [self.check]}
+            if "/status?" in path:
+                return {"total_count": 0, "statuses": [], "sha": self.head}
+            if "/actions/runs?" in path:
+                return {"total_count": 1, "workflow_runs": [self.check]}
+            if path.endswith("/merge"):
+                self.assertEqual(method, "PUT")
+                self.assertEqual(body, {"sha": self.head, "merge_method": "squash"})
+                self.writes.append(path)
+                return {"merged": True, "sha": "e"*40}
+            result = self.provider("test-key", path, body)
+            if path.endswith(("/pulls", "/pulls/1")):
+                result.update(mergeable=True, mergeable_state="clean")
+            return result
+
+        mock = patch.object(project, "github_request", side_effect=cli)
+        mock.start()
+        self.addCleanup(mock.stop)
+        return self.store.snapshot()["jobs"][0]
+
+    def tick_release(self):
+        self.store.run_claim(self.store.claim(self.generation, "repository"))
+        return self.store.snapshot()["jobs"][0]
+
+    def test_story_approval_creates_one_pr_and_merges_only_after_ci(self):
+        job = self.direct_story()
+        self.store.act(self.job, "release_story", job["approval"])
+        self.assertEqual(self.writes, [])
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "release_story", job["approval"])
+        linked = self.tick_release()
+        self.assertEqual(linked["pr"], "https://github.com/owner/project/pull/1")
+        self.assertEqual(linked["state"], "release_waiting")
+        self.assertEqual(self.tick_release()["state"], "release_waiting")
+        self.assertNotIn("repos/owner/project/pulls/1/merge", self.writes)
+        self.check.update(status="completed", conclusion="success")
+        with patch("saarang.store.time.time", return_value=10**10):
+            merged = self.tick_release()
+        self.assertEqual(merged["state"], "complete")
+        self.assertEqual(merged["pr_status"], "merged")
+        self.assertEqual(self.store.story_patch(self.job, merged["approval"]), self.evidence["diff"])
+        self.assertEqual(self.writes.count("repos/owner/project/pulls"), 1)
+        self.assertEqual(self.writes.count("repos/owner/project/pulls/1/merge"), 1)
+        self.assertIsNone(self.store.claim(self.generation, "repository"))
+
+    def test_lost_story_pr_response_is_reconciled_without_a_second_write(self):
+        job = self.direct_story()
+        self.response_lost = True
+        self.store.act(self.job, "release_story", job["approval"])
+        pending = self.tick_release()
+        self.assertEqual(pending["state"], "publication_pending")
+        self.store.act(self.job, "release_story", pending["approval"])
+        self.assertEqual(self.tick_release()["pr"], self.pull["html_url"])
+        self.assertEqual(self.writes.count("repos/owner/project/pulls"), 1)
+
+    def test_story_release_preserves_pr_when_checks_or_access_block_merge(self):
+        for case in ("failed", "permissions", "changed head", "off"):
+            with self.subTest(case=case):
+                self.setUp()
+                job = self.direct_story()
+                self.store.act(self.job, "release_story", job["approval"])
+                pr = self.tick_release()["pr"]
+                self.check.update(status="completed", conclusion="success")
+                if case == "failed":
+                    self.check["conclusion"] = "failure"
+                if case == "permissions":
+                    self.access = False
+                if case == "changed head":
+                    self.pull["head"]["sha"] = "1"*40
+                if case == "off":
+                    self.store.power("off")
+                    self.generation = self.store.power("on")
+                    self.assertIsNone(self.store.claim(self.generation, "repository"))
+                    blocked = self.store.snapshot()["jobs"][0]
+                else:
+                    blocked = self.tick_release()
+                self.assertEqual(blocked["state"], "publication_pending")
+                self.assertEqual(blocked["pr"], pr)
+                self.assertNotIn("repos/owner/project/pulls/1/merge", self.writes)
+
+    def test_already_accepted_story_links_only_the_explicitly_approved_pr(self):
+        job = self.direct_story()
+        self.store.act(self.job, "accept_story", job["approval"])
+        accepted = self.store.snapshot()["jobs"][0]
+        self.ref = {"ref": "refs/heads/reviewed", "object": {"type": "commit", "sha": self.head}}
+        self.pull = {"draft": False, "state": "open", "number": 1, "html_url": "https://github.com/owner/project/pull/1",
+                     "user": {"login": "owner"}, "head": {"ref": "reviewed", "sha": self.head, "repo": {"full_name": self.repository}},
+                     "base": {"ref": "main", "sha": self.base, "repo": {"full_name": self.repository}}}
+        with self.assertRaises(Conflict):
+            self.store.act(self.job, "release_story", accepted["approval"], self.pull["html_url"] + "@" + self.base)
+        self.store.act(self.job, "release_story", accepted["approval"], self.pull["html_url"] + "@" + self.head)
+        self.assertEqual(self.tick_release()["pr"], self.pull["html_url"])
+        self.assertEqual(self.writes, [])
+        self.check.update(status="completed", conclusion="success")
+        self.assertEqual(self.tick_release()["state"], "complete")
+        self.assertEqual(self.writes, ["repos/owner/project/pulls/1/merge"])
 
     def test_app_identity_checked_before_issuing_installation_token(self):
         with patch.object(publish, "api", return_value={"id": 1, "slug": "other"}) as api:

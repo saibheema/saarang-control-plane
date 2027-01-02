@@ -31,7 +31,8 @@ _TERMINAL_DOWNSTREAM_NA = {"blocked", "rejected", "failed", "interrupted", "stop
 def _job_overall_status(state):
     if state in ("planning", "building", "publishing"):
         return "running"
-    if state in ("design", "review", "blocked", "publication_pending", "held", "queued", "approved", "publish_pending"):
+    if state in ("design", "review", "blocked", "publication_pending", "held", "queued", "approved",
+                 "publish_pending", "release_waiting"):
         return "waiting"
     if state in _DELIVERED:
         return "passed"
@@ -188,7 +189,7 @@ def _sqlite_checklist(job, job_events, agent_config=None):
         "label": "Draft PR / acceptance",
         "status": "passed" if state in _DELIVERED and verified else (
             "running" if state == "publishing" else (
-                "waiting" if state in ("review", "publish_pending", "publication_pending", "held") else "pending"
+                "waiting" if state in ("review", "publish_pending", "publication_pending", "release_waiting", "held") else "pending"
             )
         ),
         "role": "delivery",

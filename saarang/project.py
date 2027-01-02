@@ -252,23 +252,23 @@ def github(path, active):
     return github_request(path, active)
 
 
-def github_request(path, active, body=None):
+def github_request(path, active, body=None, *, method="POST", use_read_file=True):
     """Use the host's GitHub CLI. A separate read-only credential is never used for writes."""
     gh = runtime.executable("gh")
     if not gh:
         raise PlanningError("Install GitHub CLI to access the configured repository")
     environment = runtime.environment("GH_CONFIG_DIR", "GH_TOKEN")
     environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
-    if body is None and os.environ.get("SAARANG_GITHUB_READ_FILE"):
+    if body is None and use_read_file and os.environ.get("SAARANG_GITHUB_READ_FILE"):
         environment["GH_TOKEN"] = Path(os.environ["SAARANG_GITHUB_READ_FILE"]).read_text().strip()
     command = [gh, "api", path]
     if body is not None:
-        command.extend(["--method", "POST", "--input", "-"])
+        command.extend(["--method", method, "--input", "-"])
     with tempfile.TemporaryDirectory() as directory:
         result = run(command, active, 30 if body is not None else 15, cwd=directory, env=environment,
                      payload=json.dumps(body) if body is not None else None)
     if result.returncode:
-        raise PlanningError("GitHub read failed. Check sign-in and repository access.")
+        raise PlanningError("GitHub request failed. Check sign-in and repository access.")
     return read_json(result.stdout)
 
 

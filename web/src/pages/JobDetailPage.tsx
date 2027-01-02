@@ -118,6 +118,7 @@ export function JobDetailPage({
   const [steerText, setSteerText] = useState('');
   const [saveToPlaybook, setSaveToPlaybook] = useState(false);
   const [approvalDirections, setApprovalDirections] = useState('');
+  const [existingPull, setExistingPull] = useState('');
   const [refineryResult, setRefineryResult] = useState<Record<string, unknown> | null>(null);
   const [planChangeText, setPlanChangeText] = useState(job.plan?.change || '');
   const [planFilesText, setPlanFilesText] = useState((job.plan?.files || []).join(', '));
@@ -132,6 +133,7 @@ export function JobDetailPage({
 
   useEffect(() => {
     setReplanText(job.task);
+    setExistingPull('');
     setPlanChangeText(job.plan?.change || '');
     setPlanFilesText((job.plan?.files || []).join(', '));
     setPlanChecksText((job.plan?.checks || []).join('\n'));
@@ -423,8 +425,9 @@ export function JobDetailPage({
     !job.plan?.judge?.toLowerCase().includes('blocked');
   const canCreateDraft = job.state === 'review' && Boolean(job.approval) && !job.story;
   const canAcceptStory = job.state === 'review' && Boolean(job.approval) && Boolean(job.story);
+  const canLinkStory = job.state === 'complete' && Boolean(job.approval) && Boolean(job.story) && !job.pr;
   const canPublish =
-    ['publish_pending', 'publication_pending'].includes(job.state) && Boolean(job.approval);
+    !job.story && ['publish_pending', 'publication_pending'].includes(job.state) && Boolean(job.approval);
   const canHandBack = job.state === 'held' && Boolean(job.approval);
   const canTakeOver = !['complete', 'draft', 'held'].includes(job.state) && Boolean(job.approval);
   const canRetry = (['failed', 'rejected', 'interrupted'].includes(job.state) || (job.story && job.state === 'blocked'))
@@ -458,7 +461,11 @@ export function JobDetailPage({
               <Text color="secondary" size="sm">
                 Rev {job.revision} · Attempt {job.attempt}
               </Text>
-              {job.pr && <Badge variant="success" label={job.pr} />}
+              {job.pr && (
+                <a href={job.pr} target="_blank" rel="noopener noreferrer">
+                  GitHub PR #{job.pr.split('/').pop()}{job.pr_status === 'merged' ? ' · Merged' : ' · Open'}
+                </a>
+              )}
               {copiedNotice && <Badge variant="info" label={copiedNotice} />}
             </div>
           </div>
@@ -490,11 +497,11 @@ export function JobDetailPage({
               )}
               {canAcceptStory && (
                 <Button
-                  label="Accept story"
+                  label="Approve & publish PR"
                   variant="primary"
                   size="sm"
-                  isLoading={busyAction === 'accept_story'}
-                  onClick={() => runAction('accept_story')}
+                  isLoading={busyAction === 'release_story'}
+                  onClick={() => runAction('release_story')}
                 />
               )}
               {canPublish && (
@@ -504,6 +511,15 @@ export function JobDetailPage({
                   size="sm"
                   isLoading={busyAction === 'publish'}
                   onClick={() => runAction('publish')}
+                />
+              )}
+              {job.story && job.state === 'publication_pending' && (
+                <Button
+                  label="Recheck GitHub release"
+                  variant="primary"
+                  size="sm"
+                  isLoading={busyAction === 'release_story'}
+                  onClick={() => runAction('release_story')}
                 />
               )}
               {canRetry && (
@@ -533,7 +549,7 @@ export function JobDetailPage({
                   onClick={() => runAction('takeover')}
                 />
               )}
-              {(job.evidence?.diff || (job.story && job.state === 'complete')) && (
+              {((job.evidence?.diff && !job.story) || (job.story && job.state === 'complete')) && (
                 <Button label="Download patch" variant="secondary" size="sm" onClick={handleDownloadPatch} />
               )}
               <Button
@@ -617,6 +633,33 @@ export function JobDetailPage({
           )}
 
           {/* Prominent Human-in-the-Loop Decision & Directions Card */}
+          {job.story && job.publication_error && (
+            <Banner status="warning" title="GitHub release needs attention" description={job.publication_error} />
+          )}
+          {job.story && job.state === 'release_waiting' && (
+            <Text>Waiting for GitHub checks before merging the approved PR.</Text>
+          )}
+          {canLinkStory && (
+            <Card padding={4}>
+              <div className="saarang-toolbar-group">
+                <input
+                  className="saarang-search-input"
+                  aria-label="Existing GitHub PR URL and head SHA"
+                  placeholder="https://github.com/owner/repo/pull/123@<full head SHA>"
+                  value={existingPull}
+                  onChange={(event) => setExistingPull(event.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <Button
+                  label="Approve existing PR for merge"
+                  isDisabled={!existingPull.trim()}
+                  isLoading={busyAction === 'release_story'}
+                  onClick={() => runAction('release_story', existingPull.trim())}
+                />
+              </div>
+              <Text size="sm">Review the entire PR before approving its exact head, including any additional files.</Text>
+            </Card>
+          )}
           {(canApprove || canCreateDraft || canAcceptStory || Boolean(job.plan?.question)) && (
             <Card padding={4} elevation="none">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -629,7 +672,9 @@ export function JobDetailPage({
                           ? 'Architect needs clarification before continuing'
                           : canApprove
                             ? 'Plan Gate — Review scope & approve to start Implementer'
-                            : 'Release Gate — Deterministic checks ready for final sign-off'}
+                            : canAcceptStory
+                              ? 'Release Gate — Create a GitHub PR and merge when checks and permissions allow'
+                              : 'Release Gate — Deterministic checks ready for final sign-off'}
                       </strong>
                     </Text>
                   </div>
@@ -707,11 +752,11 @@ export function JobDetailPage({
                         )}
                         {canAcceptStory && (
                           <Button
-                            label="Accept story"
+                            label="Approve & publish PR"
                             size="sm"
                             variant="primary"
-                            isLoading={busyAction === 'accept_story'}
-                            onClick={() => runAction('accept_story', undefined, approvalDirections.trim() || undefined)}
+                            isLoading={busyAction === 'release_story'}
+                            onClick={() => runAction('release_story', undefined, approvalDirections.trim() || undefined)}
                           />
                         )}
                       </div>

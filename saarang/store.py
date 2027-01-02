@@ -30,6 +30,7 @@ from .store_common import (
 )
 from .store_linear import LinearStoreMixin
 from .store_publish import PublishStoreMixin
+from .story_release import StoryReleaseMixin
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
@@ -67,6 +68,9 @@ CREATE TABLE IF NOT EXISTS stories (
 );
 CREATE TABLE IF NOT EXISTS story_exports (
     job INTEGER PRIMARY KEY REFERENCES stories(job), patch TEXT, digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS story_releases (
+    job INTEGER PRIMARY KEY REFERENCES stories(job), grant TEXT NOT NULL, next_check REAL NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS deliveries (
     source TEXT NOT NULL, delivery TEXT NOT NULL, job INTEGER REFERENCES jobs(id),
@@ -173,7 +177,7 @@ def boot_id():
     return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
-class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
+class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMixin):
     def __init__(self, path, cloud_enabled=False):
         limit = os.environ.get("SAARANG_MAX_MODEL_CALLS", "12")
         if not re.fullmatch(r"[1-9][0-9]{0,2}", limit):
@@ -501,7 +505,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
         db.execute("""UPDATE jobs SET previous='design' WHERE (ticket LIKE 'linear:%' OR ticket LIKE 'story:%')
                       AND state IN ('held','interrupted') AND previous='approved'""")
         for row in db.execute("""SELECT id,state FROM jobs WHERE (ticket LIKE 'linear:%' OR ticket LIKE 'story:%')
-                                 AND state IN ('approved','publish_pending') AND claim IS NULL"""):
+                                 AND state IN ('approved','publish_pending','release_waiting') AND claim IS NULL"""):
             state = "design" if row["state"] == "approved" else "publication_pending"
             db.execute("UPDATE jobs SET state=?,nonce=? WHERE id=?", (state, uuid.uuid4().hex, row["id"]))
             event(db, row["id"], state, {"error": "Runner stopped. Review before continuing."})
@@ -578,15 +582,17 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 return None
             if db.execute("SELECT 1 FROM docker_workers").fetchone():
                 return None
-            row = db.execute("""SELECT * FROM jobs WHERE state IN ('approved','queued','publish_pending')
+            row = db.execute("""SELECT * FROM jobs WHERE (state IN ('approved','queued','publish_pending')
+                                OR (state='release_waiting' AND id IN (SELECT job FROM story_releases WHERE next_check<=?)))
                                 AND (ticket LIKE 'linear:%' OR ticket LIKE 'story:%') = ?
                                 AND (state='queued' OR (ticket NOT LIKE 'linear:%' AND ticket NOT LIKE 'story:%')
                                      OR COALESCE(json_extract(plan, '$.image'), '') <> '')
                                 AND (? OR id NOT IN (SELECT job FROM cloud_jobs))
-                                ORDER BY state,id LIMIT 1""", (queue == "repository", self.cloud_enabled)).fetchone()
+                                ORDER BY state,id LIMIT 1""", (time.time(), queue == "repository", self.cloud_enabled)).fetchone()
             if not row:
                 return None
-            state = {"queued": "planning", "publish_pending": "publishing"}.get(row["state"], "building")
+            state = {"queued": "planning", "publish_pending": "publishing", "release_waiting": "publishing"}.get(
+                row["state"], "building")
             token = uuid.uuid4().hex
             db.execute("""UPDATE jobs SET state=?,claim=?,generation=?,expires=?,executing=0,
                           attempt=attempt+? WHERE id=?""",
@@ -753,7 +759,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             if row["ticket"].startswith(("linear:", "story:")):
                 with self.transaction() as db:
                     imported = self.repository_input(db, row)
-                    if row["state"] == "publishing":
+                    if row["state"] == "publishing" and row["ticket"].startswith("linear:"):
                         intent = self.queued_intent(db, row, json.loads(row["plan"]), json.loads(row["evidence"]))
                 if not imported:
                     raise Conflict("Missing Linear revision metadata")
@@ -782,7 +788,10 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                         return False
                     if current != ticket:
                         raise Conflict("Issue changed or is no longer eligible. Refresh the Linear preview.")
-                if row["state"] == "publishing":
+                if row["state"] == "publishing" and not tracker:
+                    result = self.publish_story(row, imported, active)
+                    state = "release_waiting"
+                elif row["state"] == "publishing":
                     result = self._publish(row, ticket, imported["repository"], active, intent)
                     state = "draft"
                 elif row["state"] == "planning":
@@ -832,6 +841,9 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 event(db, row["id"], "superseded", row["revision"])
                 return False
             if row["state"] == "publishing":
+                if row["ticket"].startswith("story:"):
+                    self.record_story_release(db, row, result)
+                    return True
                 if state == "draft":
                     db.execute("INSERT INTO publications VALUES (?,?,?)",
                                (row["id"], result["digest"], result["pr"]))
@@ -857,7 +869,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             job = self._approval_job(db, row)
             auth.enforce_job_approval(principal, author["subject"] if author else None, job, self._provider_policy(db))
 
-        gate = authorize if action in ("approve", "publish", "continue_draft", "accept_story") else None
+        gate = authorize if action in ("approve", "publish", "continue_draft", "accept_story", "release_story") else None
         self.act(job_id, action, expected, task, authorize=gate)
         if directions and str(directions).strip():
             self.record_run_note(job_id, "steered", "operator", "accepted",
@@ -865,6 +877,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                                   "guidance": str(directions).strip()[:2000]})
 
     def act(self, job_id, action, expected, task=None, *, authorize=None):
+        if action == "release_story":
+            return self.approve_story_release(job_id, expected, task, authorize)
         if action in ("refresh_pr", "refresh_ci"):
             return self.refresh_pr(job_id, expected, check_ci=action == "refresh_ci")
         if action in ("confirm_missing", "retire_branch"):
@@ -1178,6 +1192,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     job["executor"] = "repository"
                     job["repository"] = self.repository_input(db, row)["repository"]
                     job["story"] = True
+                    if row["pr"]:
+                        job["pr_status"] = "merged" if row["state"] == "complete" else "open"
                 if row["ticket"].startswith("linear:"):
                     job["executor"] = "repository"
                 if job["executor"] == "repository":
@@ -1227,7 +1243,11 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     if receipt.get("error"):
                         job["publication_error"] = receipt["error"]
                     job["base_changed"] = bool(receipt.get("base_changed"))
-                if row["state"] == "publication_pending":
+                if row["state"] == "publication_pending" and job.get("story"):
+                    last = db.execute("SELECT detail FROM events WHERE job=? AND kind='publication_pending' "
+                                      "ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+                    job["publication_error"] = event_fields(last["detail"]).get("error") if last else None
+                elif row["state"] == "publication_pending":
                     intent = db.execute("SELECT branch,head,pr_sent,app_id FROM draft_intents WHERE job=?",
                                         (row["id"],)).fetchone()
                     job["draft_branch"] = intent["branch"] if intent else None
