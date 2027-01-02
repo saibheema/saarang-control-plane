@@ -98,16 +98,19 @@ def fetch_github_issues(repository, state="open", label=None, limit=20):
 
 def format_pr_signoff_markdown(job, run_projection, conflict_report=None):
     """Format the 6-Agent ADLC Sign-Off Matrix + conflict advisory as a GitHub PR comment."""
+    from . import adlc_policy
+
     matrix = (run_projection or {}).get("checklist_matrix") or {}
     agents = matrix.get("agents") or list(ADLC_DISPLAY.keys())
-    summary = (run_projection or {}).get("checklist_summary") or {"passed": 0, "total": 0, "failed": 0}
-    tier = (job.get("plan") or {}).get("tier") or "T1"
+    summary = (run_projection or {}).get("check_summary") or {}
+    tier = (run_projection or {}).get("tier") or adlc_policy.classify_job(job)["tier"]
     header = "| Check | " + " | ".join(ADLC_DISPLAY.get(a, a) for a in agents) + " |"
     sep = "| --- | " + " | ".join("---" for _ in agents) + " |"
     lines = [
         f"## Saarang ADLC Sign-Off — Run #{job.get('id')} (`{job.get('ticket') or 'RUN'}` · Tier `{tier}`)",
         "",
-        f"**Deterministic checks**: `{summary.get('passed', 0)}/{summary.get('total', 0)}` passed",
+        f"**Deterministic checks**: `{summary.get('passed', 0)}/{summary.get('total', 0)}` passed"
+        f" · {summary.get('failed', 0)} failed · {summary.get('pending', 0)} pending",
         "",
         header,
         sep,

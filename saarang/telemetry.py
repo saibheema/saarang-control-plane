@@ -180,8 +180,10 @@ tracer = SpanTracer()
 
 def compute_analytics(jobs, events):
     """Compute ADLC stage latency waterfall, first-pass rate, and cost-per-verified-run."""
+    from . import dashboard
+
     total = len(jobs)
-    verified = [j for j in jobs if j.get("state") in ("complete", "draft", "published")]
+    verified = [run for run in dashboard.project(jobs, events)["runs"] if run["status"] == "passed"]
     first_pass = [j for j in verified if int(j.get("attempt") or 1) <= 1]
     by_job = {}
     for ev in events:

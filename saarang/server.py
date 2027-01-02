@@ -430,22 +430,14 @@ class Runner:
                 self.store.track_worker(name, False)
                 self.fault = None
         elif route == "/story" and (self.factory or self.planner_scope):
-            job_id = self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"])
-            if principal is not None:
-                self.store.record_job_author(job_id, principal.subject)
+            self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"],
+                                  author=principal.subject if principal else None)
         elif route == "/file":
             job_id = self.store.file(payload["task"], ticket=payload.get("ticket"),
                                      revision=payload.get("revision", 1), delivery=payload.get("delivery"),
-                                     executor=payload.get("executor", "local"))
-            if principal is not None:
-                self.store.record_job_author(job_id, principal.subject)
-            self.store.set_job_target(
-                job_id,
-                repository=payload.get("repository") or "",
-                branch=payload.get("branch") or "",
-                tier=payload.get("tier"),
-                directions=payload.get("directions") or "",
-            )
+                                     executor=payload.get("executor", "local"),
+                                     author=principal.subject if principal else None,
+                                     target={key: payload.get(key) for key in ("repository", "branch", "tier", "directions")})
             self.live_hub.publish("stage_log", {
                 "job_id": job_id,
                 "stage": "intake",
@@ -475,16 +467,9 @@ class Runner:
             if self.stopping:
                 raise ValueError("Stop is pending")
             action = payload["action"]
-            if action in ("approve", "publish", "continue_draft", "accept_story"):
-                policy = self.store.provider_policy()
-                auth.enforce_four_eyes(principal, self.store.job_author(payload["id"]), policy["require_four_eyes"])
-            if payload.get("directions") and str(payload["directions"]).strip():
-                self.store.record_run_note(
-                    payload["id"], "steered", "operator", "accepted",
-                    {"actor": principal.subject if principal else "operator", "guidance": str(payload["directions"]).strip()[:2000]},
-                )
             current = next((j for j in self.store.snapshot()["jobs"] if j["id"] == payload["id"]), None)
-            self.store.act(payload["id"], action, payload["approval"], payload.get("task"))
+            self.store.act_as(principal, payload["id"], action, payload["approval"], payload.get("task"),
+                              directions=payload.get("directions"))
             self.live_hub.publish("stage_log", {
                 "job_id": payload["id"],
                 "stage": "gate",
@@ -951,8 +936,8 @@ class Handler(BaseHTTPRequestHandler):
                 task = f"{title}\n\n{body}".strip() if body else title
                 ticket = f"GH-{number}" if number else None
                 tier = adlc_policy.classify_story(task)["tier"]
-                job_id = runner.store.file(task, ticket=ticket, source="github")
-                runner.store.set_job_target(job_id, repository=repo_name, tier=tier)
+                job_id = runner.store.file(task, ticket=ticket, source="github",
+                                           target={"repository": repo_name, "tier": tier})
                 runner.live_hub.publish("stage_log", {
                     "job_id": job_id, "stage": "webhook",
                     "message": f"Webhook created Run #{job_id} ({ticket}) on {repo_name} [{tier}]",
@@ -1204,11 +1189,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not job:
                     raise ValueError(f"Run #{jid} not found")
                 proj = runner.runs_dashboard(snap["jobs"], snap["events"])
-                run_proj = next((r for r in proj["runs"] if r.get("job_id") == jid), None)
+                run_proj = next((r for r in proj["runs"]
+                                 if r.get("job_id") == jid and r.get("revision") == job["revision"]), None)
+                if not run_proj:
+                    raise Conflict("No sign-off evidence for the current revision")
                 conflicts = parallel.analyze_branch_conflicts(job, snap["jobs"])
                 markdown = workspaces.format_pr_signoff_markdown(job, run_proj, conflicts)
                 posted = False
                 if payload.get("post") and job.get("pr"):
+                    if run_proj["status"] != "passed":
+                        raise Conflict("Cannot post a sign-off without verified checks and approvals")
                     proc = subprocess.run(
                         ["gh", "pr", "comment", str(job["pr"]), "--body", markdown],
                         capture_output=True, text=True, timeout=20,
@@ -1230,9 +1220,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError(f"Run #{jid} not found")
                 proj = runner.runs_dashboard(snap["jobs"], snap["events"])
                 run_proj = next((r for r in proj["runs"] if r.get("job_id") == jid), None)
-                checks = (run_proj or {}).get("checklist_summary") or {"passed": 0, "total": 0, "failed": 0}
-                plan_files = ((job.get("plan") or {}).get("files")) or []
-                tier = adlc_policy.classify_story(job["task"], files=plan_files)
+                checks = (run_proj or {}).get("check_summary") or {"passed": 0, "total": 0, "failed": 0}
+                tier = adlc_policy.classify_job(job)
                 comparison = {
                     "job_id": jid,
                     "ticket": job.get("ticket"),

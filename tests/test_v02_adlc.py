@@ -51,6 +51,16 @@ class AdlcPolicyAndRoutingTests(unittest.TestCase):
         )
         self.assertEqual(t3["tier"], "T3")
 
+    def test_high_risk_paths_and_plan_tier_cannot_be_downgraded(self):
+        for job in (
+            {"task": "Rotate JWT signing secret", "tier": "T0"},
+            {"task": "Update helper", "tier": "T1", "plan": {"files": ["app.py"], "scope": ["infra/gate.yaml"]}},
+            {"task": "Update helper", "tier": "T1", "plan": {"tier": "T2"}},
+        ):
+            with self.subTest(job=job):
+                run = server.dashboard.project([{"id": 1, "state": "design", **job}], [])["runs"][0]
+                self.assertEqual(run["tier"], "T2")
+
     def test_fallback_chain_deduplicates_primary_first(self):
         chain = adlc_policy.fallback_chain("copilot", "expert", primary_model="gemini-4-neon")
         self.assertEqual(chain[0], "gemini-4-neon")
@@ -132,6 +142,19 @@ class WorkspacesSkillPacksAndMcpTests(unittest.TestCase):
         leaked = skill_packs.run_cve_security_scan(diff_text="+KEY='AKIA1234567890ABCDEF'\n")
         self.assertFalse(leaked["passed"])
         self.assertTrue(any(f["rule"] == "aws_key" for f in leaked["findings"]))
+
+    def test_mcp_cannot_approve_t2_without_a_distinct_identity(self):
+        from saarang import fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mcp = SaarangMCPServer(Path(tmp) / "mcp.sqlite")
+            job = mcp._call_tool("saarang_create_run", {"task": fixture.TASK, "tier": "T2"})
+            fixture.advance(mcp.store, mcp.store.power("on"))
+            result = mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "saarang_approve_plan", "arguments": {"job_id": job["job_id"]},
+            }})
+            self.assertTrue(result["result"]["isError"])
+            self.assertEqual(mcp.store.snapshot()["jobs"][0]["state"], "design")
 
     def test_mcp_server_stdio_tools_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,12 +241,14 @@ class V02ServerHttpIntegrationTests(unittest.TestCase):
         st, pr_md = self._req("POST", "/pr/signoff-comment", {"id": jid, "post": False})
         self.assertEqual(st, 200)
         self.assertIn("Saarang ADLC Sign-Off", pr_md["markdown"])
+        self.assertIn("Tier `T2`", pr_md["markdown"])
 
         # Advance job to failed so we verify bounded CI self-heal (2 allowed, 3rd rejected with 409)
         with self.srv.runner.store.transaction() as db:
             db.execute("UPDATE jobs SET state='failed' WHERE id=?", (jid,))
         st, _ = self._req("POST", "/ci/heal", {"id": jid, "failure_log": "AssertionError line 10"})
         self.assertEqual(st, 200)
+        self.assertEqual(self.srv.runner.store.snapshot()["jobs"][0]["state"], "design")
         with self.srv.runner.store.transaction() as db:
             db.execute("UPDATE jobs SET state='failed' WHERE id=?", (jid,))
         st, _ = self._req("POST", "/ci/heal", {"id": jid, "failure_log": "AssertionError line 12"})

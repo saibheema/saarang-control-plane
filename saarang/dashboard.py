@@ -23,7 +23,7 @@ _STAGE_MAP = {
 }
 
 _STAGE_CHECKLIST_IDS = {"PLAN", "APPROVE", "DEV", "REVIEW", "DELIVERY"}
-_TERMINAL_ALL_PASSED = {"complete", "completed", "draft"}
+_DELIVERED = {"complete", "completed", "draft"}
 _TERMINAL_ALL_PENDING = {"queued"}
 _TERMINAL_DOWNSTREAM_NA = {"blocked", "rejected", "failed", "interrupted", "stopped"}
 
@@ -33,74 +33,33 @@ def _job_overall_status(state):
         return "running"
     if state in ("design", "review", "blocked", "publication_pending", "held", "queued", "approved", "publish_pending"):
         return "waiting"
-    if state in ("complete", "draft"):
+    if state in _DELIVERED:
         return "passed"
     if state in ("failed", "rejected", "interrupted"):
         return "failed"
     return "pending"
 
 
-def _sqlite_stages(job, job_events):
-    state = job["state"]
-    plan = job.get("plan") or {}
-    plan_question = (
-        isinstance(plan, dict)
-        and bool(plan.get("question"))
-        and not (plan.get("change") or plan.get("files") or plan.get("file")
-                 or plan.get("checks") or plan.get("expected_checks"))
-    )
-    has_plan = bool(plan) and not plan_question
-    has_evidence = bool(job.get("evidence"))
-    passed_evidence = has_evidence and bool(job["evidence"].get("passed"))
-    approved = any(e.get("kind") == "approved" for e in job_events)
-    review_ok = bool((job.get("evidence") or {}).get("review"))
-    delivered = state in ("complete", "draft")
-    failed = state in ("failed", "rejected", "interrupted")
+def _tester_status(job, checks):
+    evidence = job.get("evidence") or {}
+    exit_code = (evidence.get("after") or {}).get("exit", 0)
+    if checks["failed"] or evidence.get("passed") is False or exit_code != 0:
+        return "failed"
+    if evidence.get("passed") is True and checks["total"] and not checks["pending"]:
+        return "passed"
+    return "running" if job["state"] == "building" else "pending"
 
-    def status_for(name):
-        if name == "Planner":
-            if state == "planning":
-                return "running"
-            if plan_question and state == "blocked":
-                return "waiting"
-            if has_plan:
-                return "passed"
-            return "failed" if failed else "pending"
-        if name == "Plan Review":
-            if plan_question and state == "blocked":
-                return "pending"
-            if state in ("design", "blocked"):
-                return "waiting"
-            if approved or has_evidence or delivered:
-                return "passed"
-            return "pending"
-        if name == "Developer":
-            if state == "building":
-                return "running"
-            if has_evidence or delivered:
-                return "passed"
-            return "failed" if (failed and approved) else "pending"
-        if name == "Code Review":
-            if review_ok or delivered or (passed_evidence and state == "review"):
-                return "passed"
-            return "failed" if (failed and has_evidence and not passed_evidence) else "pending"
-        if name == "Tester":
-            if passed_evidence or delivered:
-                return "passed"
-            if has_evidence and not passed_evidence:
-                return "failed"
-            return "running" if state == "building" else "pending"
-        if name == "Delivery":
-            if delivered:
-                return "passed"
-            if state in ("review", "publish_pending", "publication_pending", "held"):
-                return "waiting"
-            if state == "publishing":
-                return "running"
-            return "pending"
-        return "pending"
 
-    return [{"name": name, "status": status_for(name), "elapsed_ms": None} for name in STAGES]
+def _sqlite_stages(job, checklist):
+    statuses = {item["id"]: item["status"] for item in checklist}
+    tester = _tester_status(job, _checklist_summary(_matrix_check_items(checklist)))
+    return [
+        {"name": name, "status": status, "elapsed_ms": None}
+        for name, status in zip(STAGES, (
+            statuses["PLAN"], statuses["APPROVE"], statuses["DEV"], statuses["REVIEW"],
+            tester, statuses["DELIVERY"],
+        ))
+    ]
 
 
 def _sqlite_checklist(job, job_events, agent_config=None):
@@ -113,19 +72,22 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     def role_model(role):
         return f"{cfg[role]['provider']}/{cfg[role]['model']}" if role in cfg else ""
 
-    def check_passed(value):
+    def check_status(value):
         if isinstance(value, dict):
-            if "passed" in value:
-                return bool(value.get("passed"))
-            if "ok" in value:
-                return bool(value.get("ok"))
-            if "status" in value:
-                return _normalize_matrix_status(value.get("status")) == "passed"
-        if isinstance(value, str):
-            return _normalize_matrix_status(value) == "passed"
-        return bool(value)
+            value = value.get("passed", value.get("ok", value.get("status")))
+        return _normalize_matrix_status(value)
 
     # 1. Planner work
+    plan_question = bool(plan.get("question")) and not any(
+        plan.get(key) for key in ("change", "files", "file", "checks", "expected_checks")
+    )
+    plan_status = "passed" if plan and not plan_question else "pending"
+    if state == "planning":
+        plan_status = "running"
+    elif plan_question and state == "blocked":
+        plan_status = "waiting"
+    elif plan_status == "pending" and state in ("failed", "rejected", "interrupted"):
+        plan_status = "failed"
     target_files = plan.get("files") or ([plan["file"]] if plan.get("file") else [])
     plan_label = plan.get("change") or "Implementation plan & scope"
     plan_detail = (", ".join(target_files) if target_files else "scope pending")
@@ -134,19 +96,18 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     items.append({
         "id": "PLAN",
         "label": plan_label,
-        "status": "passed" if plan else ("running" if state == "planning" else ("failed" if state in ("failed", "rejected") else "pending")),
+        "status": plan_status,
         "role": "planner",
         "reason": plan_detail,
     })
 
     # 2. Plan Review / Human approval gate
-    approved = (any(e.get("kind") == "approved" for e in job_events)
-                or bool(evidence)
-                or state in ("approved", "building", "review", "publish_pending", "publishing", "draft", "complete"))
+    approved = any(e.get("kind") == "approved" for e in job_events) and state not in ("design", "blocked", "queued")
+    awaiting_approval = state in ("design", "blocked") and not plan_question
     items.append({
         "id": "APPROVE",
         "label": "Human plan approval",
-        "status": "passed" if approved else ("waiting" if state in ("design", "blocked") else "pending"),
+        "status": "passed" if approved else ("waiting" if awaiting_approval else "pending"),
         "role": "owner",
         "reason": "approved" if approved else ("clarification_required" if state == "blocked" else "awaiting_approval"),
     })
@@ -161,22 +122,24 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     items.append({
         "id": "DEV",
         "label": "Candidate implementation",
-        "status": "passed" if evidence else ("running" if state == "building" else ("failed" if state == "failed" and approved else "pending")),
+        "status": "running" if state == "building" else ("passed" if evidence else (
+            "failed" if state in ("failed", "rejected", "interrupted") and approved else "pending"
+        )),
         "role": "developer",
         "reason": dev_detail,
     })
 
     # 4. Code Reviewer work
     review_text = evidence.get("review") or evidence.get("critic") or ""
-    review_passed = bool(evidence.get("passed")) and bool(review_text)
+    review_passed = evidence.get("passed") is True and bool(review_text)
     review_detail = review_text or ("awaiting candidate" if not evidence else "pending review")
     if role_model("reviewer"):
         review_detail = f"{role_model('reviewer')} · {review_detail}"
     items.append({
         "id": "REVIEW",
         "label": "Independent code review",
-        "status": "passed" if (review_passed or state in ("complete", "draft")) else (
-            "failed" if (evidence and not evidence.get("passed")) else "pending"
+        "status": "passed" if review_passed else (
+            "failed" if evidence.get("passed") is False else "pending"
         ),
         "role": "reviewer",
         "reason": review_detail,
@@ -186,7 +149,8 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     after_checks = (evidence.get("after") or {}).get("checks")
     before_checks = (evidence.get("before") or {}).get("checks")
     if isinstance(after_checks, dict):
-        check_names = list(plan.get("expected_checks") or plan.get("checks") or after_checks.keys())
+        check_names = list(plan.get("expected_checks") or plan.get("checks") or [])
+        check_names.extend(name for name in after_checks if name not in check_names)
     else:
         check_names = list(plan.get("expected_checks") or plan.get("checks") or [])
         if isinstance(after_checks, list) and len(after_checks) > len(check_names):
@@ -202,12 +166,10 @@ def _sqlite_checklist(job, job_events, agent_config=None):
         before_val = (before_checks.get(name) if isinstance(before_checks, dict)
                       else (before_checks[pos] if isinstance(before_checks, list) and pos < len(before_checks) else None))
         if after_val is not None:
-            after_passed = check_passed(after_val)
-            before_passed = check_passed(before_val) if before_val is not None else None
-            status = "passed" if after_passed else "failed"
-            before_note = "baseline failed → candidate passed" if (before_passed is False and after_passed is True) else (
-                "candidate verified" if after_passed else "candidate failed"
-            )
+            status = check_status(after_val)
+            before_note = {"passed": "candidate verified", "failed": "candidate failed"}.get(status, status)
+            if status == "passed" and check_status(before_val) == "failed":
+                before_note = "baseline failed → candidate passed"
             reason = f"{role_model('tester')} · {before_note}" if role_model("tester") else before_note
         elif before_val is not None:
             status = "pending"
@@ -219,11 +181,15 @@ def _sqlite_checklist(job, job_events, agent_config=None):
 
     # 6. Delivery / PR work
     delivery_detail = job.get("pr") or ("demo draft recorded" if state == "draft" else state)
+    verified = (_tester_status(job, _checklist_summary(_matrix_check_items(items))) == "passed"
+                and all(item["status"] == "passed" for item in items))
     items.append({
         "id": "DELIVERY",
         "label": "Draft PR / acceptance",
-        "status": "passed" if state in ("complete", "draft") else (
-            "running" if state == "publishing" else ("waiting" if state in ("review", "publish_pending", "publication_pending") else "pending")
+        "status": "passed" if state in _DELIVERED and verified else (
+            "running" if state == "publishing" else (
+                "waiting" if state in ("review", "publish_pending", "publication_pending", "held") else "pending"
+            )
         ),
         "role": "delivery",
         "reason": delivery_detail,
@@ -245,9 +211,9 @@ def _checklist_summary(items):
 
 
 def _normalize_matrix_status(value):
-    if value in (True, "passed", "reviewed"):
+    if value is True or value in ("passed", "reviewed"):
         return "passed"
-    if value in (False, "failed", "blocked", "flagged", "stopped"):
+    if value is False or value in ("failed", "blocked", "flagged", "stopped"):
         return "failed"
     if value in ("running",):
         return "running"
@@ -332,9 +298,7 @@ def _build_checklist_matrix(parent_id, label, stage_rows, checklist_items, run_s
         if name in stage_statuses:
             stage_statuses[name] = _normalize_matrix_status(row.get("status"))
 
-    if state in _TERMINAL_ALL_PASSED:
-        stage_statuses = {name: "passed" for name in STAGES}
-    elif state in _TERMINAL_ALL_PENDING:
+    if state in _TERMINAL_ALL_PENDING:
         stage_statuses = {name: "pending" for name in STAGES}
     elif state in _TERMINAL_DOWNSTREAM_NA:
         last_started = -1
@@ -345,26 +309,25 @@ def _build_checklist_matrix(parent_id, label, stage_rows, checklist_items, run_s
             if idx > last_started and stage_statuses.get(stage_name) == "pending":
                 stage_statuses[stage_name] = "na"
 
-    parent_cells = _matrix_cells(dict(stage_statuses))
+    checks = _checklist_summary(checklist_items or [])
+    if checks["failed"]:
+        stage_statuses.update(Tester="failed", Delivery="na")
+    elif (checks["pending"] or not checks["total"]) and stage_statuses["Tester"] == "passed":
+        stage_statuses.update(Tester="pending", Delivery="pending")
+    if stage_statuses["Tester"] == "failed":
+        stage_statuses["Delivery"] = "na"
+    elif stage_statuses["Delivery"] == "passed" and any(stage_statuses[s] != "passed" for s in STAGES[:-1]):
+        stage_statuses["Delivery"] = "pending"
+
+    parent_cells = _matrix_cells(stage_statuses)
     children = []
-    has_failed_check = False
     for item in checklist_items or []:
         child_statuses = dict(stage_statuses)
         child_label = str(item.get("label") or item.get("id") or "check")
-        if state in _TERMINAL_ALL_PASSED:
-            child_statuses = {name: "passed" for name in STAGES}
-        elif state in _TERMINAL_ALL_PENDING:
-            child_statuses = {name: "pending" for name in STAGES}
-        else:
+        if state not in _TERMINAL_ALL_PENDING:
             check_status = _normalize_matrix_status(item.get("status"))
-            if check_status == "passed":
-                child_statuses["Tester"] = "passed"
-            elif check_status == "failed":
-                child_statuses["Tester"] = "failed"
-                child_statuses["Delivery"] = "na"
-                has_failed_check = True
-            elif child_statuses.get("Tester") != "na":
-                child_statuses["Tester"] = "pending"
+            if check_status in ("passed", "failed") or child_statuses["Tester"] != "na":
+                child_statuses["Tester"] = check_status
 
         children.append({
             "id": str(item.get("id") or ""),
@@ -376,12 +339,6 @@ def _build_checklist_matrix(parent_id, label, stage_rows, checklist_items, run_s
             ),
         })
 
-    if has_failed_check:
-        parent_cells["Delivery"] = {
-            "status": "na",
-            "comment": _fresh_matrix_comment("na", stage="Delivery"),
-        }
-
     return {
         "agents": list(STAGES),
         "rows": [{
@@ -391,6 +348,30 @@ def _build_checklist_matrix(parent_id, label, stage_rows, checklist_items, run_s
             "children": children,
         }],
     }
+
+
+def _signoff(run, parent_id):
+    """Keep the run, stage summary and exported cells consistent with the check evidence."""
+    checklist = run.get("checklist") or []
+    checks = _matrix_check_items(checklist)
+    run["check_summary"] = _checklist_summary(checks)
+    run["checklist_summary"] = _checklist_summary(checklist)
+    run["checklist_matrix"] = _build_checklist_matrix(
+        parent_id=parent_id, label=run.get("task") or run.get("ticket") or "",
+        stage_rows=run.get("stages") or [], checklist_items=checks,
+        run_state=run.get("state") or run.get("status"),
+    )
+    cells = run["checklist_matrix"]["rows"][0]["cells"]
+    for stage in run.get("stages") or []:
+        if stage["name"] in ("Tester", "Delivery"):
+            stage["status"] = cells[stage["name"]]["status"]
+    if run["status"] == "passed":
+        statuses = {cell["status"] for cell in cells.values()}
+        if "failed" in statuses:
+            run["status"] = "failed"
+        elif statuses != {"passed"}:
+            run["status"] = "waiting"
+    return run
 
 
 def _planner_checklist_from_row(row, steps):
@@ -419,11 +400,11 @@ def _planner_overall_status(row, stages):
     state = row.get("status") or row.get("state")
     if row.get("paused"):
         return "paused"
-    if state in ("approved", "complete", "passed", "merged"):
+    if state in ("complete", "completed", "passed", "merged"):
         return "passed"
     if state in ("failed", "blocked", "stopped", "rejected"):
         return "failed"
-    if state in ("waiting", "draft", "clarify"):
+    if state in ("waiting", "draft", "clarify", "approved"):
         return "waiting"
     if any(s["status"] == "running" for s in stages):
         return "running"
@@ -524,7 +505,7 @@ def _planner_checklist(spec, steps):
         elif cid in review_dispositions:
             entry = review_dispositions[cid]
             disp = entry.get("disposition", "pending")
-            status = "passed" if disp == "reviewed" else ("failed" if disp == "flagged" else "pending")
+            status = "failed" if disp == "flagged" else "pending"
             role = entry.get("owner", "reviewer")
             reason = entry.get("reason", disp)
         else:
@@ -560,17 +541,9 @@ def project_planner_run(row, steps, agent_config=None, *, repository='', linked_
         "updated_at": row.get("updated_at"),
         "stages": stages,
         "checklist": checklist,
-        "checklist_summary": _checklist_summary(checklist),
         "agent_work": _planner_agent_work(steps),
     }
-    run["checklist_matrix"] = _build_checklist_matrix(
-        parent_id=ticket,
-        label=task,
-        stage_rows=stages,
-        checklist_items=_matrix_check_items(checklist),
-        run_state=run_state,
-    )
-    return run
+    return _signoff(run, ticket)
 
 
 def read_planner_runs(scope, jobs):
@@ -621,15 +594,8 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
     runs = []
     for incoming in (planner_runs or []):
         run = dict(incoming)
-        if "checklist_matrix" not in run:
-            run["checklist_matrix"] = _build_checklist_matrix(
-                parent_id=run.get("request_id") or run.get("ticket") or run.get("run_id"),
-                label=run.get("task") or run.get("ticket") or "",
-                stage_rows=run.get("stages") or [],
-                checklist_items=_matrix_check_items(run.get("checklist") or []),
-                run_state=run.get("state") or run.get("status"),
-            )
-        runs.append(run)
+        run["stages"] = [dict(stage) for stage in run.get("stages") or []]
+        runs.append(_signoff(run, run.get("request_id") or run.get("ticket") or run.get("run_id")))
 
     represented = {
         (r.get("job_id"), r.get("revision", 1))
@@ -658,16 +624,8 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
             if e.get("revision") in (None, revision)
         ]
         run_id = next((e.get("run_id") for e in job_events if e.get("run_id")), f"job-{job_id}-r{revision}")
-        stages = _sqlite_stages(job_row, job_events)
         checklist = _sqlite_checklist(job_row, job_events, agent_config=agent_config)
-
-        checklist_matrix = _build_checklist_matrix(
-            parent_id=f"REQ-{job_id}",
-            label=job_row.get("task") or job_row.get("ticket") or "",
-            stage_rows=stages,
-            checklist_items=_matrix_check_items(checklist),
-            run_state=state,
-        )
+        stages = _sqlite_stages(job_row, checklist)
 
         agent_work = [
             {
@@ -685,16 +643,10 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
 
         from . import adlc_policy, parallel
 
-        plan_obj = job_row.get("plan") or {}
-        plan_files = list(plan_obj.get("files") or plan_obj.get("scope") or ([plan_obj["file"]] if plan_obj.get("file") else []))
-        tier_info = adlc_policy.classify_story(
-            job_row.get("task") or "",
-            files=plan_files,
-            explicit_tier=job_row.get("tier") or plan_obj.get("tier"),
-        )
+        tier_info = adlc_policy.classify_job(job_row)
         conflict_info = parallel.analyze_branch_conflicts(job_row, jobs)
 
-        runs.append({
+        run = {
             "source": "journal",
             "run_id": run_id,
             "job_id": job_id,
@@ -718,10 +670,9 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
             "updated_at": updated_iso,
             "stages": stages,
             "checklist": checklist,
-            "checklist_summary": _checklist_summary(checklist),
-            "checklist_matrix": checklist_matrix,
             "agent_work": agent_work,
-        })
+        }
+        runs.append(_signoff(run, f"REQ-{job_id}"))
 
     summary = {"total": len(runs), "running": 0, "waiting": 0, "passed": 0, "failed": 0, "paused": 0}
     for run in runs:

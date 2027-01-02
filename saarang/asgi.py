@@ -2,7 +2,8 @@
 import os
 import time
 
-from . import auth, dashboard, governance, providers, telemetry
+from . import adlc_policy, auth, dashboard, governance, providers, telemetry
+from .store_common import Conflict
 
 
 def create_asgi_app(store=None, *, token=None, rate_limit=None, planner_scope=None):
@@ -183,26 +184,36 @@ def create_asgi_app(store=None, *, token=None, rate_limit=None, planner_scope=No
         if not isinstance(body, dict) or not body.get("task"):
             raise HTTPException(status_code=400, detail="Provide task")
         ticket = body.get("ticket") or f"api:{int(time.time() * 1000)}"
-        if hasattr(store, "file_job"):
-            job_id = store.file_job(ticket, body["task"], repository=body.get("repository", ""), actor=principal.subject)
+        tier = body.get("tier")
+        if tier is not None and tier not in adlc_policy.TIERS:
+            raise HTTPException(status_code=400, detail="Invalid risk tier")
+        if hasattr(store, "transition"):
+            job_id = store.file_job(ticket, body["task"], repository=body.get("repository", ""),
+                                    actor=principal.subject, tier=tier)
         else:
-            job_id = store.file(body["task"], ticket=ticket)
-            store.record_job_author(job_id, principal.subject)
+            job_id = store.file(body["task"], ticket=ticket, author=principal.subject,
+                                target={"repository": body.get("repository"), "tier": tier})
         return {"job_id": job_id, "filed_by": principal.subject}
 
     @app.post("/jobs/{job_id}/approve")
     def approve_job(job_id: int, request: Request):
         principal = _principal(request, "approve_job")
-        policy = store.provider_policy()
         try:
-            auth.enforce_four_eyes(principal, store.job_author(job_id), policy["require_four_eyes"])
+            if hasattr(store, "transition"):
+                if not store.transition(job_id, next_state="approved", actor=principal.subject, principal=principal):
+                    raise HTTPException(status_code=404, detail="Job not found")
+            else:
+                job = next((j for j in store.snapshot()["jobs"] if j["id"] == job_id), None)
+                if not job:
+                    raise HTTPException(status_code=404, detail="Job not found")
+                if job["state"] != "design":
+                    raise HTTPException(status_code=409, detail="Job is not awaiting plan approval")
+                store.act_as(principal, job_id, "approve", job["approval"])
         except PermissionError as error:
             telemetry.metrics.inc_auth_failure()
             raise HTTPException(status_code=403, detail=str(error)) from error
-        if hasattr(store, "transition"):
-            ok = store.transition(job_id, next_state="approved", actor=principal.subject)
-            if not ok:
-                raise HTTPException(status_code=404, detail="Job not found")
+        except Conflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         return {"job_id": job_id, "status": "approved", "approved_by": principal.subject}
 
     return app

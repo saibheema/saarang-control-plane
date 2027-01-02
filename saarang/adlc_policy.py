@@ -185,15 +185,15 @@ def classify_story(task, files=None, policy=None, explicit_tier=None):
         any(f.startswith(prefix) or f"/{prefix}" in f for prefix in protected) for f in files
     )
     reasons = []
-    if explicit_tier in TIERS:
-        tier = explicit_tier
-        reasons.append(f"explicit:{explicit_tier}")
-    elif touches_protected or _HIGH_RISK_RE.search(task or ""):
+    if touches_protected or _HIGH_RISK_RE.search(task or ""):
         tier = "T2"
         if touches_protected:
             reasons.append("protected_path")
         if _HIGH_RISK_RE.search(task or ""):
             reasons.append("security_or_schema_keyword")
+    elif explicit_tier in TIERS:
+        tier = explicit_tier
+        reasons.append(f"explicit:{explicit_tier}")
     elif len(files) >= 5 or _MULTI_MODULE_RE.search(task or ""):
         tier = "T3"
         reasons.append("multi_module_parallelizable")
@@ -220,6 +220,22 @@ def classify_story(task, files=None, policy=None, explicit_tier=None):
         "reasons": reasons,
         "deterministic_gates": dict(pol.get("deterministic_gates") or DEFAULT_POLICY["deterministic_gates"]),
     }
+
+
+def classify_job(job, policy=None):
+    """Resolve the same risk profile for approvals, dashboard rows and exports."""
+    plan = job.get("plan") or {}
+    paths = [plan.get("file")]
+    for key in ("files", "scope"):
+        value = plan.get(key)
+        if isinstance(value, str):
+            paths.append(value)
+        elif isinstance(value, (list, tuple)):
+            paths.extend(value)
+    files = list(dict.fromkeys(path for path in paths if isinstance(path, str) and path))
+    tiers = (job.get("tier"), plan.get("tier"))
+    explicit = "T2" if "T2" in tiers else next((tier for tier in tiers if tier in TIERS), None)
+    return classify_story(job.get("task"), files=files, policy=policy, explicit_tier=explicit)
 
 
 def fallback_chain(provider, model_size="medium", primary_model=None, policy=None):

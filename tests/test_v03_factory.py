@@ -87,6 +87,28 @@ class V03ServerIntegrationTests(unittest.TestCase):
         with urlrequest.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
+    def test_failed_draft_is_visible_in_preview_but_cannot_be_posted(self):
+        from unittest.mock import patch
+
+        _, snapshot = self._req("POST", "/file", {"task": "Check behavior", "tier": "T2"})
+        job_id = snapshot["jobs"][0]["id"]
+        with self.srv.runner.store.transaction() as db:
+            db.execute("UPDATE jobs SET state='draft', pr=?, plan=?, evidence=? WHERE id=?", (
+                "demo-pr/1", json.dumps({"checks": ["smoke"]}),
+                json.dumps({"passed": False, "after": {"checks": {"smoke": False}}}), job_id,
+            ))
+        _, preview = self._req("POST", "/pr/signoff-comment", {"id": job_id, "post": False})
+        self.assertIn("Tier `T2`", preview["markdown"])
+        self.assertIn("`0/1` passed", preview["markdown"])
+        self.assertIn("`failed`", preview["markdown"])
+        _, analytics = self._req("GET", "/analytics")
+        self.assertEqual(analytics["verified_runs"], 0)
+        with patch("saarang.server.subprocess.run") as send, self.assertRaises(urlerror.HTTPError) as denied:
+            self._req("POST", "/pr/signoff-comment", {"id": job_id, "post": True})
+        self.assertEqual(denied.exception.code, 409)
+        denied.exception.close()
+        send.assert_not_called()
+
     def test_repo_aware_story_directions_refinery_playbooks_twins_and_webhooks(self):
         # 1. File run with explicit repository, branch, tier, and initial directions
         st, snap = self._req("POST", "/file", {

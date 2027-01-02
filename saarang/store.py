@@ -301,11 +301,15 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
         return normalized
 
     def provider_policy(self):
+        with self.transaction() as db:
+            return self._provider_policy(db)
+
+    @staticmethod
+    def _provider_policy(db):
         from . import governance
 
-        with self.transaction() as db:
-            row = db.execute("SELECT settings FROM provider_policies WHERE id=1").fetchone()
-            saved = project.read_json(row["settings"]) if row else None
+        row = db.execute("SELECT settings FROM provider_policies WHERE id=1").fetchone()
+        saved = project.read_json(row["settings"]) if row else None
         return governance.effective_policy(saved)
 
     def save_provider_policy(self, raw, *, actor="operator"):
@@ -325,7 +329,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
         if not subject:
             return
         with self.transaction() as db:
-            db.execute("INSERT OR REPLACE INTO job_authors VALUES(?, ?)", (job_id, str(subject)))
+            db.execute("INSERT OR IGNORE INTO job_authors VALUES(?, ?)", (job_id, str(subject)))
 
     def job_author(self, job_id):
         with self.transaction() as db:
@@ -386,9 +390,10 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             event(db, None, "Workspace saved", {"repository": values["repository"], "cloud": values["cloud"]})
             return generation + 1
 
-    def file(self, task, ticket=None, revision=1, delivery=None, source="demo", executor="local"):
+    def file(self, task, ticket=None, revision=1, delivery=None, source="demo", executor="local",
+             *, author=None, target=None):
         with self.dispatch_lock:
-            return self._file(task, ticket, revision, delivery, source, executor)
+            return self._file(task, ticket, revision, delivery, source, executor, author=author, target=target)
 
     @staticmethod
     def story_task(title, description):
@@ -399,20 +404,21 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
         intake_review.require_safe(title, description)
         return title.strip() + "\n\n" + description.strip()
 
-    def file_story(self, delivery, repository, title, description):
+    def file_story(self, delivery, repository, title, description, *, author=None):
         if not repository or repository != linear.configured_repository():
             raise Conflict("Select the configured repository")
         if not isinstance(delivery, str) or str(uuid.UUID(delivery, version=4)) != delivery:
             raise ValueError("Invalid story ID")
         with self.dispatch_lock, self.transaction() as db:
-            job = self._file(self.story_task(title, description), delivery, 1, delivery, "story", "local", db)
+            job = self._file(self.story_task(title, description), delivery, 1, delivery, "story", "local", db,
+                             author=author)
             db.execute("INSERT OR IGNORE INTO stories VALUES (?,?)", (job, repository))
             if db.execute("SELECT repository FROM stories WHERE job=?", (job,)).fetchone()[0] != repository:
                 raise Conflict("This story belongs to another repository")
             return job
 
 
-    def _file(self, task, ticket, revision, delivery, source, executor, transaction=None):
+    def _file(self, task, ticket, revision, delivery, source, executor, transaction=None, *, author=None, target=None):
         task = task.strip()
         if ticket is not None and (not isinstance(ticket, str) or not ticket.strip()):
             raise ValueError("Invalid ticket identifier")
@@ -463,6 +469,12 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     event(db, job, "revised", {"task": task, "revision": revision})
                 elif revision == current["revision"] and task != current["task"]:
                     raise Conflict("Different task for the same revision")
+            # A replay must never replace the author or lower the risk of the same revision.
+            if not current or revision > current["revision"]:
+                if author:
+                    db.execute("INSERT OR REPLACE INTO job_authors VALUES(?, ?)", (job, author))
+                if target:
+                    self._set_job_target(db, job, **target)
             if delivery:
                 db.execute("INSERT INTO deliveries VALUES (?,?,?,?)", (source, delivery, job, fingerprint))
             return job
@@ -824,7 +836,26 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             event(db, row["id"], state, result)
             return True
 
-    def act(self, job_id, action, expected, task=None):
+    def _approval_job(self, db, row):
+        return {"task": row["task"], "plan": json.loads(row["plan"] or "null"), **self._job_meta(db, row["id"])}
+
+    def act_as(self, principal, job_id, action, expected, task=None, *, directions=None):
+        """Check public approvals against the journal revision being acted on."""
+        from . import auth
+
+        def authorize(db, row):
+            author = db.execute("SELECT subject FROM job_authors WHERE job=?", (job_id,)).fetchone()
+            job = self._approval_job(db, row)
+            auth.enforce_job_approval(principal, author["subject"] if author else None, job, self._provider_policy(db))
+
+        gate = authorize if action in ("approve", "publish", "continue_draft", "accept_story") else None
+        self.act(job_id, action, expected, task, authorize=gate)
+        if directions and str(directions).strip():
+            self.record_run_note(job_id, "steered", "operator", "accepted",
+                                 {"actor": principal.subject if principal else "operator",
+                                  "guidance": str(directions).strip()[:2000]})
+
+    def act(self, job_id, action, expected, task=None, *, authorize=None):
         if action in ("refresh_pr", "refresh_ci"):
             return self.refresh_pr(job_id, expected, check_ci=action == "refresh_ci")
         if action in ("confirm_missing", "retire_branch"):
@@ -841,6 +872,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 row = find(db, job_id)
                 if approval(row, machine["generation"]) != expected:
                     raise Conflict("Job changed. Refresh before acting.")
+                if authorize:
+                    authorize(db, row)
                 if row["ticket"].startswith("story:") and (action, row["state"]) not in (
                         ("approve", "design"), ("accept_story", "review")):
                     raise Conflict("Check the story state before approving")
@@ -886,7 +919,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 if not active():
                     raise Conflict("Approval expired or stopped")
         with self.dispatch_lock:
-            return self._act(job_id, action, expected, task, generation, app_id, patch, continuation)
+            return self._act(job_id, action, expected, task, generation, app_id, patch, continuation,
+                             authorize=authorize)
 
     def story_patch(self, job_id, expected):
         with self.transaction() as db:
@@ -973,7 +1007,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                   {"branch": intent["branch"],
                   "expected_head": intent["head"], "remote_head": head, "draft_requested": bool(intent["pr_sent"])})
 
-    def _act(self, job_id, action, expected, task, generation=None, app_id=None, patch=None, continuation=None):
+    def _act(self, job_id, action, expected, task, generation=None, app_id=None, patch=None, continuation=None,
+             *, authorize=None):
         with self.transaction() as db:
             machine = self._machine(db)
             row = find(db, job_id)
@@ -982,6 +1017,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 raise Conflict("Runner stopped during approval")
             if expected != approval(row, machine["generation"]):
                 raise Conflict("Job changed. Refresh before acting.")
+            if authorize:
+                authorize(db, row)
             state = row["state"]
             if row["ticket"].startswith("story:") and action in ("approve", "accept_story"):
                 if generation is None or (action == "approve" and state != "design"):
@@ -1205,19 +1242,12 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     job["cloud"] = dict(dispatch)
                 for key in ("plan", "evidence"):
                     job[key] = json.loads(row[key]) if row[key] else None
-                meta_row = db.execute(
-                    "SELECT v FROM saarang_kv WHERE k=?", (f"job_meta:{row['id']}",)
-                ).fetchone() if db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='saarang_kv'"
-                ).fetchone() else None
-                if meta_row:
-                    meta = json.loads(meta_row["v"])
-                    if meta.get("repository") and not job.get("repository"):
-                        job["repository"] = meta["repository"]
-                    if meta.get("branch"):
-                        job["branch"] = meta["branch"]
-                    if meta.get("tier"):
-                        job["tier"] = meta["tier"]
+                meta = self._job_meta(db, row["id"])
+                if meta.get("repository") and not job.get("repository"):
+                    job["repository"] = meta["repository"]
+                for key in ("branch", "tier"):
+                    if meta.get(key):
+                        job[key] = meta[key]
                 jobs.append(job)
             after = 0
             matched = None
@@ -1268,7 +1298,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 plan["checks"] = [str(c).strip() for c in updates["checks"] if str(c).strip()]
             if "test_command" in updates and isinstance(updates["test_command"], str):
                 plan["test_command"] = updates["test_command"].strip()
-            if "tier" in updates and updates["tier"] in ("T0", "T1", "T2", "T3"):
+            if "tier" in updates and updates["tier"] in ("T0", "T1", "T2", "T3") and plan.get("tier") != "T2":
                 plan["tier"] = updates["tier"]
             db.execute("UPDATE jobs SET plan=?, nonce=? WHERE id=?",
                        (encode(plan), uuid.uuid4().hex, row["id"]))
@@ -1277,6 +1307,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
 
     def ci_heal_job(self, job_id, expected, failure_log, max_attempts=2):
         """Trigger a bounded self-healing CI iteration (strictly capped at max_attempts)."""
+        from . import auth
+
         log_text = str(failure_log or "").strip()
         if not log_text:
             raise ValueError("Provide the CI failure log to heal")
@@ -1295,9 +1327,12 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                 raise Conflict(f"CI self-heal limit reached ({cap}/{cap} attempts); human intervention required")
             plan = json.loads(row["plan"]) if row["plan"] else {}
             plan["ci_failure_context"] = log_text[:4000]
+            # A retry changes the plan. A webhook or operator cannot grant a new independent approval.
+            independent = auth.requires_independent_approval(self._approval_job(db, row), self._provider_policy(db))
+            state = "design" if independent else "approved"
             db.execute(
-                "UPDATE jobs SET state='approved', attempt=attempt+1, plan=?, nonce=? WHERE id=?",
-                (encode(plan), uuid.uuid4().hex, row["id"]),
+                "UPDATE jobs SET state=?, attempt=attempt+1, plan=?, nonce=? WHERE id=?",
+                (state, encode(plan), uuid.uuid4().hex, row["id"]),
             )
             event(db, row["id"], "ci_heal", {
                 "attempt": prior + 1, "max_attempts": cap, "failure_excerpt": log_text[:500],
@@ -1335,8 +1370,19 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('workspaces_v02', ?)", (encode(items),))
             return items
 
-    def set_job_target(self, job_id, *, repository="", branch="", tier=None, directions=""):
+    @staticmethod
+    def _job_meta(db, job_id):
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='saarang_kv'").fetchone():
+            return {}
+        row = db.execute("SELECT v FROM saarang_kv WHERE k=?", (f"job_meta:{job_id}",)).fetchone()
+        return json.loads(row["v"]) if row else {}
+
+    def set_job_target(self, job_id, **target):
         """Attach target repository, branch, explicit risk tier, and initial directions to a run."""
+        with self.transaction() as db:
+            self._set_job_target(db, int(job_id), **target)
+
+    def _set_job_target(self, db, job_id, *, repository="", branch="", tier=None, directions=""):
         meta = {}
         if repository:
             meta["repository"] = str(repository).strip()
@@ -1344,12 +1390,17 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             meta["branch"] = str(branch).strip()
         if tier in ("T0", "T1", "T2", "T3"):
             meta["tier"] = tier
-        with self.transaction() as db:
+        if meta:
             self._ensure_kv_table(db)
-            if meta:
-                db.execute("INSERT OR REPLACE INTO saarang_kv VALUES(?, ?)", (f"job_meta:{int(job_id)}", encode(meta)))
-            if directions and str(directions).strip():
-                event(db, int(job_id), "steered", {"stage": "operator", "status": "accepted", "guidance": str(directions).strip()[:2000]})
+            previous = self._job_meta(db, job_id)
+            if previous.get("tier") == "T2":
+                meta["tier"] = "T2"
+            updated = {**previous, **meta}
+            if updated != previous:
+                db.execute("INSERT OR REPLACE INTO saarang_kv VALUES(?, ?)", (f"job_meta:{job_id}", encode(updated)))
+                db.execute("UPDATE jobs SET nonce=? WHERE id=?", (uuid.uuid4().hex, job_id))
+        if directions and str(directions).strip():
+            event(db, job_id, "steered", {"stage": "operator", "status": "accepted", "guidance": str(directions).strip()[:2000]})
 
     def list_playbooks(self):
         with self.transaction() as db:

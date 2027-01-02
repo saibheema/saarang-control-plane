@@ -230,6 +230,57 @@ class EnterpriseHttpAndRbacTests(unittest.TestCase):
             self.assertIn("entry_hash", csv_text)
             self.assertIn("policy_changed", csv_text)
 
+    def test_t2_requires_independent_approval_at_both_gates(self):
+        secret = "test-enterprise-jwt-secret-1234567890"
+        server, _ = self._start_server({"SAARANG_JWT_SECRET": secret, "SAARANG_REQUIRE_FOUR_EYES": "0"})
+        author = auth.issue_hs256_jwt("alice", "approver", secret)
+        reviewer = auth.issue_hs256_jwt("bob", "approver", secret)
+        with self._req(server.origin + "/file", token=author, body={"task": fixture.TASK, "tier": "T2"}) as resp:
+            snap = json.load(resp)
+        self.assertFalse(snap["provider_policy"]["require_four_eyes"])
+        self.assertEqual(snap["runs_dashboard"]["runs"][0]["tier"], "T2")
+        store = server.runner.store
+        generation = store.power("on")
+        for state in ("design", "review"):
+            self.assertTrue(fixture.advance(store, generation))
+            job = store.snapshot()["jobs"][0]
+            self.assertEqual(job["state"], state)
+            action = {"id": job["id"], "action": "approve", "approval": job["approval"]}
+            with self.assertRaises(HTTPError) as denied:
+                self._req(server.origin + "/act", token=author, body=action)
+            self.assertEqual(denied.exception.code, 403)
+            denied.exception.close()
+            self.assertEqual(store.snapshot()["jobs"][0]["state"], state)
+            with self._req(server.origin + "/act", token=reviewer, body=action) as resp:
+                self.assertEqual(json.load(resp)["jobs"][0]["state"], "approved" if state == "design" else "draft")
+
+    def test_tier_change_invalidates_approval_and_duplicate_filing_keeps_author(self):
+        secret = "test-enterprise-jwt-secret-1234567890"
+        server, _ = self._start_server({"SAARANG_JWT_SECRET": secret, "SAARANG_REQUIRE_FOUR_EYES": "0"})
+        author = auth.issue_hs256_jwt("alice", "approver", secret)
+        reviewer = auth.issue_hs256_jwt("bob", "approver", secret)
+        payload = {"task": fixture.TASK, "ticket": "tier-replay", "tier": "T2"}
+        with self._req(server.origin + "/file", token=author, body=payload):
+            pass
+        store = server.runner.store
+        fixture.advance(store, store.power("on"))
+        job = store.snapshot()["jobs"][0]
+        with self._req(server.origin + "/file", token=reviewer, body={**payload, "tier": "T1"}):
+            pass
+        self.assertEqual(store.job_author(job["id"]), "alice")
+        self.assertEqual(store.snapshot()["jobs"][0]["tier"], "T2")
+        with self._req(server.origin + "/plan/edit", token=author, body={
+            "id": job["id"], "approval": job["approval"], "updates": {"tier": "T0"}
+        }) as resp:
+            updated = json.load(resp)
+        self.assertEqual(updated["runs_dashboard"]["runs"][0]["tier"], "T2")
+        with self.assertRaises(HTTPError) as stale:
+            self._req(server.origin + "/act", token=reviewer, body={
+                "id": job["id"], "approval": job["approval"], "action": "approve"
+            })
+        self.assertEqual(stale.exception.code, 409)
+        stale.exception.close()
+
     def test_rate_limit_returns_429(self):
         server, _ = self._start_server({"SAARANG_RATE_LIMIT": "2"})
         with self._req(server.origin + "/snapshot", token=server.token):
@@ -282,6 +333,28 @@ class PostgresHaAndAsgiTests(unittest.TestCase):
         providers.set_runtime_agent_config({})
         with psycopg.connect(self.dsn, autocommit=True) as db:
             db.execute(f"DROP SCHEMA IF EXISTS {self.schema} CASCADE")
+
+    def test_asgi_tier_policy_is_enforced_on_persisted_job(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("Requires FastAPI")
+        from saarang.asgi import create_asgi_app
+        from saarang.pg_store import PostgresStore
+
+        secret = "enterprise-test-signing-key-for-asgi"
+        with patch.dict(os.environ, {"SAARANG_JWT_SECRET": secret, "SAARANG_REQUIRE_FOUR_EYES": "0"}):
+            pg = PostgresStore(self.scoped_dsn)
+            client = TestClient(create_asgi_app(pg))
+            author = {"Authorization": "Bearer " + auth.issue_hs256_jwt("alice", "approver", secret)}
+            reviewer = {"Authorization": "Bearer " + auth.issue_hs256_jwt("bob", "approver", secret)}
+            body = {"ticket": "HA-T2", "task": "Change a label", "tier": "T2"}
+            job_id = client.post("/jobs", json=body, headers=author).json()["job_id"]
+            path = f"/jobs/{job_id}/approve"
+            self.assertEqual(client.post(path, headers=author).status_code, 403)
+            self.assertEqual(pg.list_jobs()[0]["state"], "queued")
+            self.assertEqual(client.post(path, headers=reviewer).status_code, 200)
+            self.assertEqual(pg.list_jobs()[0]["state"], "approved")
 
     def test_postgres_skip_locked_concurrent_claims_and_asgi_app(self):
         from saarang.pg_store import PostgresStore

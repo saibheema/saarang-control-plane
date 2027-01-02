@@ -199,5 +199,17 @@ def enforce_four_eyes(principal, filed_by, require_four_eyes):
         return
     if principal is None:
         raise PermissionError("Authentication required for approval")
-    if filed_by and principal.subject == filed_by:
+    if not filed_by:
+        raise PermissionError("A recorded job author is required for independent approval")
+    if principal.subject == filed_by:
         raise PermissionError("Separation of duties: job author cannot approve their own run")
+
+
+def requires_independent_approval(job, policy):
+    from . import adlc_policy
+
+    return policy["require_four_eyes"] or adlc_policy.classify_job(job)["require_four_eyes"]
+
+
+def enforce_job_approval(principal, filed_by, job, policy):
+    enforce_four_eyes(principal, filed_by, requires_independent_approval(job, policy))
