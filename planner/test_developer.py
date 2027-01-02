@@ -278,6 +278,43 @@ class Builder(unittest.TestCase):
         with self.assertRaises(ValueError):
             Build.validate_units(self.task, self.task["checks"], edits)
 
+    def test_review_delta_allows_enclosing_function_and_blocks_unrelated_function(self):
+        from planner import build as build_mod
+
+        prior_code = (
+            "def keep_me():\n"
+            "    return 1\n\n"
+            "def fix_me(x):\n"
+            "    if x > 0:\n"
+            "        return x\n"
+            "    return 0\n"
+        )
+        handoff = {**self.task, "write_paths": ["app.py"], "checks": [{"id": "A1", "test_file": "test.py", "test_case": "test_a"}]}
+        source = {"app.py": prior_code, "test.py": "def test_a(): pass\n"}
+        prior = dict(source)
+        feedback = {"review_locations": [("app.py", 5)], "findings": [{"check_id": "A1", "path": "app.py", "line": 5}]}
+        merged = build_mod.review_delta(
+            handoff,
+            source,
+            prior,
+            build_mod.Candidate(edits={"app.py": [{"before": "    if x > 0:\n        return x\n    return 0",
+                                                   "after": "    if x > 0:\n        return x + 1\n    return -1"}]}),
+            feedback,
+        )
+        self.assertIn("return -1", merged.edits["app.py"][0].after)
+        with self.assertRaisesRegex(PermissionError, "unflagged source line"):
+            build_mod.review_delta(
+                handoff,
+                source,
+                prior,
+                build_mod.Candidate(edits={"app.py": [
+                    {"before": "    return 1", "after": "    return 99"},
+                    {"before": "    if x > 0:\n        return x\n    return 0",
+                     "after": "    if x > 0:\n        return x + 1\n    return -1"},
+                ]}),
+                feedback,
+            )
+
     def test_metric_threshold_and_missing_measurement(self):
         target = spec.Metric(name="errors", unit="count", operator="<=", target=0)
         grants = {"grants": {"dev_test": {"kind": "tool", "enabled": True, "version": 1,
