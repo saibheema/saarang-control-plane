@@ -821,9 +821,16 @@ class Build:
                                           "fragments. Keep all passing methods and helpers intact. Only correct a "
                                           "failed check's own test when its expectation contradicts the contract.")
                             step.details["correction_step"] = previous.get("review_step", previous.get("step_id"))
+                            review_note = (
+                                " You MUST include an edit inside the enclosing function/block for EVERY "
+                                "(path, line) listed in failed_candidate.review_locations — do not omit any "
+                                "cited finding or file, and do not modify unrelated functions."
+                                if "review_step" in previous else ""
+                            )
                             delta = model.structured(Candidate, skill + "\nThis is a targeted correction. "
                                                      "Follow output_contract for retained tests and edit only "
-                                                     "the failing behavior in source.", context, effort=route["effort"])
+                                                     "the failing behavior in source." + review_note,
+                                                     context, effort=route["effort"])
                             if "review_step" in previous:
                                 response = review_delta(handoff, source, prior, delta, previous)
                             else:
