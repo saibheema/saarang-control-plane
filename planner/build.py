@@ -470,7 +470,11 @@ class Build:
         self.job = job
         self.current_job = current_job
         self.checksum = checksum
-        self.deadline = time.monotonic() + 900
+        try:
+            timeout = int(os.getenv("SAARANG_BUILD_TIMEOUT_SECONDS", "900") or "900")
+        except ValueError:
+            timeout = 900
+        self.deadline = time.monotonic() + max(60, min(timeout, 7200))
         row = db.execute("""
             SELECT * FROM planner_runs WHERE scope=%s AND request_id=%s AND revision=%s
             AND mode='plan' AND spec_hash=%s AND approved_by IS NOT NULL
