@@ -640,7 +640,7 @@ def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None):
                   '{"question":"one clarification"}. Otherwise return '
                   '{"change":"specific change proposal","files":["existing path"],'
                   '"checks":["concrete acceptance test"]}. Do not invent paths. '
-                  "Address each applicable prior review finding with an explicit check. "
+                  "Address each applicable prior review finding with an explicit check and describe the fix. "
                   "Cover every required check by name and do not claim a test has run.\n" + json.dumps(request))
         result, usage = ask("planner", prompt, active, lock_fd, reserve)
         if not isinstance(result, dict):

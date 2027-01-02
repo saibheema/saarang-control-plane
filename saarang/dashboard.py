@@ -43,10 +43,14 @@ def _job_overall_status(state):
 def _tester_status(job, checks):
     evidence = job.get("evidence") or {}
     exit_code = (evidence.get("after") or {}).get("exit", 0)
-    if checks["failed"] or evidence.get("passed") is False or exit_code != 0:
+    if checks["failed"] or exit_code != 0:
         return "failed"
-    if evidence.get("passed") is True and checks["total"] and not checks["pending"]:
+    # A judge can reject a candidate after the test runner succeeded.
+    reviewed = bool(evidence.get("review")) and (evidence.get("after") or {}).get("exit") == 0
+    if (evidence.get("passed") is True or reviewed) and checks["total"] and not checks["pending"]:
         return "passed"
+    if evidence.get("passed") is False:
+        return "failed"
     return "running" if job["state"] == "building" else "pending"
 
 

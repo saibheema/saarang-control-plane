@@ -756,13 +756,17 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     feedback = None
                     if row["state"] == "planning" and row["attempt"] > 1:
                         previous = db.execute(
-                            "SELECT detail FROM events WHERE job=? AND revision=? AND attempt=? AND kind='blocked'",
+                            "SELECT kind,detail FROM events WHERE job=? AND revision=? AND attempt=? "
+                            "AND kind IN ('blocked','failed') ORDER BY id DESC LIMIT 1",
                             (row["id"], row["revision"], row["attempt"] - 1),
                         ).fetchone()
                         if previous:
                             prior = event_fields(previous["detail"])
                             assessment = prior.get("assessment") or {}
-                            if assessment.get("passed") is False and assessment.get("judge"):
+                            if previous["kind"] == "failed" and prior.get("passed") is False and prior.get("review"):
+                                feedback = {"commit": prior["base"], "critic": prior.get("critic"),
+                                            "judge": prior["review"]}
+                            elif assessment.get("passed") is False and assessment.get("judge"):
                                 feedback = {"commit": prior["commit"], "critic": assessment.get("critic"),
                                             "judge": assessment["judge"]}
                     if row["state"] == "publishing":

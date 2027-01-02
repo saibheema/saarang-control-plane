@@ -107,6 +107,16 @@ class DashboardMatrixTests(unittest.TestCase):
         self.assertEqual(row["children"][0]["cells"]["Tester"]["status"], "failed")
         self.assertEqual(row["cells"]["Delivery"]["status"], "na")
 
+    def test_rejected_candidate_keeps_passing_checks_but_blocks_delivery(self):
+        job = {"id": 1, "task": "Check labels", "state": "failed", "plan": {"expected_checks": ["label"]},
+               "evidence": {"passed": False, "review": "Missing edge case", "after": {"exit": 0, "checks": {"label": True}}}}
+        run = dashboard.project([job], [{"job": 1, "kind": "approved"}])["runs"][0]
+        cells = run["checklist_matrix"]["rows"][0]["cells"]
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(cells["Tester"]["status"], "passed")
+        self.assertEqual(cells["Code Review"]["status"], "failed")
+        self.assertEqual(cells["Delivery"]["status"], "na")
+
     def test_generation_timeout_is_a_failed_developer_step(self):
         job = {"id": 1, "task": "Check labels", "state": "failed", "attempt": 2,
                "plan": {"expected_checks": ["label"]}, "evidence": {"error": "Developer timed out"}}
