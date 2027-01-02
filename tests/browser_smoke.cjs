@@ -9,6 +9,7 @@ const assert = require("node:assert/strict");
 const python = process.env.SAARANG_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const compose = process.argv[2] === "--compose";
 const journal = compose ? null : process.argv[2];
+const requireDrawit = Boolean(journal) && process.env.SAARANG_TEST_DRAWIT === "1";
 const root = mkdtempSync(join(tmpdir(), "saarang smoke "));
 const db = journal || join(root, "workflow.sqlite");
 const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, SystemRoot: process.env.SystemRoot,
@@ -37,6 +38,16 @@ async function main() {
     const click = name => page.getByRole("button", {name, exact: true})
       .or(page.getByRole("tab", {name, exact: true}))
       .or(page.getByRole("radio", {name, exact: true})).first().click();
+    let plannerDashboard;
+    if (requireDrawit) {
+      page.on("response", response => {
+        const path = new URL(response.url()).pathname;
+        if (response.ok() && (path === "/snapshot" || path === "/runs/dashboard")) {
+          plannerDashboard = response.json().then(body =>
+            path === "/snapshot" ? body.runs_dashboard : body).catch(() => null);
+        }
+      });
+    }
     await page.goto(line.toString().trim());
 
     await page.getByText(/Engine · Idle/).waitFor();
@@ -127,6 +138,11 @@ async function main() {
       await dialog.waitFor({state: "hidden"});
       assert.ok(await runRow.isVisible());
     }
+    let selectedRunId;
+    if (requireDrawit) {
+      selectedRunId = (await runRow.innerText()).match(/Run #(\d+)/)?.[1];
+      assert.ok(selectedRunId, "Missing selected run ID");
+    }
     await runRow.click();
     await page.locator(".adlc-stepper").waitFor();
     await page.locator(".checklist-matrix-table").waitFor();
@@ -148,7 +164,73 @@ async function main() {
     await click("Hawkeye");
     await page.getByRole("link", {name: /Open Hawkeye repository/}).waitFor();
     await click("Drawit");
-    await page.getByRole("link", {name: /Open Drawit repository/}).waitFor();
+    const missingDiagram = page.getByText(/diagram (?:has )?not (?:been )?generated(?: yet)?/i);
+    const diagram = page.getByRole("img", {name: /drawit|diagram/i});
+    if (requireDrawit) {
+      await diagram.waitFor({state: "visible"});
+    } else if (journal) {
+      await missingDiagram.or(diagram).first().waitFor({state: "visible"});
+    }
+    if (requireDrawit || (journal && await diagram.isVisible())) {
+      assert.ok(await diagram.evaluate(async image => {
+        if (!(image instanceof HTMLImageElement)) return false;
+        await image.decode();
+        return image.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+          && image.getBoundingClientRect().width > 0 && image.getBoundingClientRect().height > 0;
+      }));
+      assert.ok(!await missingDiagram.isVisible());
+      if (requireDrawit) {
+        const dashboard = await plannerDashboard;
+        assert.ok(dashboard?.runs?.length, "Missing planner dashboard response");
+        const selectedRun = dashboard.runs.find(run => String(run.job_id) === selectedRunId);
+        assert.ok(selectedRun, "Selected run missing from planner dashboard");
+        assert.ok(selectedRun.drawit?.tasks?.length, "Missing selected run Drawit projection");
+        const svg = await diagram.evaluate(image => {
+          const source = image.currentSrc;
+          if (!source.startsWith("data:image/svg+xml;charset=utf-8,")) return null;
+          return decodeURIComponent(source.slice(source.indexOf(",") + 1));
+        });
+        assert.ok(svg, "Missing decoded SVG source");
+        function* objects(value) {
+          if (!value || typeof value !== "object") return;
+          if (!Array.isArray(value)) yield value;
+          for (const child of Object.values(value)) yield* objects(child);
+        }
+        const views = selectedRun.drawit.tasks.map(group => group.current).filter(item =>
+          item?.status === "ready" && item.svg === svg && item.reviewer);
+        assert.ok(views.length, "Displayed SVG must match the selected planner run");
+        const query = `
+import json, os, sys
+import psycopg
+
+run_id, candidate = sys.argv[1:]
+with psycopg.connect(os.environ["SAARANG_PLANNER_DB"]) as db:
+    rows = db.execute(
+        "SELECT details FROM planner_steps WHERE run_id=%s AND step='review' ORDER BY id DESC",
+        (run_id,),
+    ).fetchall()
+review = next(row[0] for row in rows if row[0].get("candidate") == candidate)
+print(json.dumps(review))
+`;
+        const view = views[0];
+        assert.match(view.diff_digest, /^[a-f0-9]{64}$/);
+        const review = JSON.parse(execFileSync(python,
+          ["-c", query, String(view.run_id), view.candidate], {env}));
+        const pending = [...objects(review)].filter(item => item.status === "pending"
+          && item.run_id === String(view.run_id) && item.candidate === view.candidate
+          && item.reviewer === review.model && item.evidence === view.evidence);
+        assert.equal(pending.length, 1, "Expected one matching reviewer diagram");
+        assert.equal(view.reviewer, review.model);
+        assert.equal(view.diff_digest, pending[0].diff_digest);
+      }
+    } else {
+      await missingDiagram.waitFor({state: "visible"});
+      assert.ok(!await diagram.isVisible());
+    }
+    const diagramState = journal && await diagram.isVisible() ? diagram : missingDiagram;
+    const diagramContainer = diagramState.locator("..");
+    assert.equal(await diagramContainer.locator("script, iframe, object, embed, svg, [srcdoc], [onload], [onerror]").count(), 0);
+    assert.doesNotMatch(await diagramContainer.innerText(), /<(?:script|html|iframe|svg)\b/i);
     await click("Configurables");
     await page.getByText(/Role-based access matrix pending/).waitFor();
     await click("New skill");

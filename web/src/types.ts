@@ -73,6 +73,19 @@ export interface Verification {
   output?: string;
 }
 
+export interface DrawitArtifact {
+  run_id: string;
+  revision: number;
+  attempt: number;
+  candidate: string;
+  reviewer: string;
+  created: number;
+  sources: string[];
+  status: 'ready' | 'failed';
+  svg?: string;
+  reason?: string;
+}
+
 export interface JobRecord {
   id: number;
   ticket: string;
@@ -91,6 +104,7 @@ export interface JobRecord {
   executor?: string;
   plan?: JobPlan | null;
   evidence?: JobEvidence | null;
+  drawit?: DrawitArtifact[];
 }
 
 export interface AgentRoleConfig {
