@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -62,7 +62,7 @@ export function HomePage({
   const [directions, setDirections] = useState('');
   const [executor, setExecutor] = useState('local');
   const [targetRepo, setTargetRepo] = useState(defaultRepository || data.repository || '');
-  const [targetBranch, setTargetBranch] = useState('main');
+  const [branchOverride, setBranchOverride] = useState('');
   const [explicitTier, setExplicitTier] = useState('');
   const [connectOpen, setConnectOpen] = useState(false);
   const [newOrg, setNewOrg] = useState('');
@@ -77,7 +77,15 @@ export function HomePage({
   const isStoryMode = Boolean(data.factory || data.planner_scope);
   const sampleTask = data.sample || QUICK_PROMPTS[0];
   const workspaces = data.workspaces || [];
+  const selected = workspaces.find((ws) => ws.repository.toLowerCase() === targetRepo.toLowerCase());
+  const targetBranch = branchOverride || selected?.default_branch || 'main';
+  const indexedCount = workspaces.filter((ws) => ws.graphify).length;
   const tierPreview = useMemo(() => previewTier(task), [task]);
+
+  useEffect(() => {
+    setTargetRepo(defaultRepository || data.repository || '');
+    setBranchOverride('');
+  }, [defaultRepository, data.repository]);
 
   async function handleConnectRepo() {
     if (!newRepo.trim()) return;
@@ -239,7 +247,7 @@ export function HomePage({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <Heading level={1}>Start an ADLC pipeline run</Heading>
-          <Badge variant="info" label={targetRepo || data.repository || 'Local Sandbox'} />
+          <Badge variant="info" label={targetRepo || 'Local Sandbox'} />
         </div>
         <Text color="secondary">
           Pick your target repository, describe the story, and add any upfront directions — Saarang classifies risk tier, runs up to 3 stories in parallel, and gates delivery on deterministic checks.
@@ -265,15 +273,19 @@ export function HomePage({
                 aria-label="Target repository"
                 className="saarang-select"
                 style={{ flex: '1 1 240px' }}
-                value={targetRepo}
-                onChange={(e) => setTargetRepo(e.target.value)}
+                value={selected?.repository || targetRepo}
+                onChange={(e) => {
+                  setTargetRepo(e.target.value);
+                  setBranchOverride('');
+                }}
               >
-                <option value="">
-                  {data.repository ? `${data.repository} (default)` : 'Local Sandbox (no remote repo)'}
-                </option>
+                <option value="">Local Sandbox (sample task)</option>
+                {data.repository && !workspaces.some((ws) => ws.repository.toLowerCase() === data.repository?.toLowerCase()) && (
+                  <option value={data.repository}>{data.repository} (default)</option>
+                )}
                 {workspaces.map((ws) => (
                   <option key={ws.id} value={ws.repository}>
-                    {ws.lineage.join(' / ')}
+                    {ws.repository}{ws.graphify ? ' · Graphify' : ''}
                   </option>
                 ))}
               </select>
@@ -283,7 +295,7 @@ export function HomePage({
                 className="saarang-search-input"
                 style={{ width: 120 }}
                 value={targetBranch}
-                onChange={(e) => setTargetBranch(e.target.value)}
+                onChange={(e) => setBranchOverride(e.target.value)}
                 placeholder="main"
               />
 
@@ -313,6 +325,16 @@ export function HomePage({
               )}
             </div>
 
+            {selected?.graphify ? (
+              <Text size="sm" color="secondary">
+                Graphify · {selected.graphify.commit.slice(0, 12)} · {selected.graphify.nodes.toLocaleString()} nodes ·
+                {' '}Indexed {new Date(selected.graphify.indexed_at * 1000).toLocaleString()}
+              </Text>
+            ) : indexedCount > 0 && (
+              <Text size="sm" color="secondary">
+                Graphify indexed {indexedCount} {indexedCount === 1 ? 'repository' : 'repositories'}.
+              </Text>
+            )}
             {connectOpen && (
               <Card padding={3} elevation="none">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -418,7 +440,11 @@ export function HomePage({
               <Button
                 label="Use sample task"
                 variant="secondary"
-                onClick={() => setTask(sampleTask)}
+                onClick={() => {
+                  setTargetRepo('');
+                  setBranchOverride('');
+                  setTask(sampleTask);
+                }}
               />
               <Button label="View pipelines" variant="ghost" onClick={() => onNavigate('Pipelines')} />
             </div>

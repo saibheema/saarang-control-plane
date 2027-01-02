@@ -218,7 +218,7 @@ export function JobDetailPage({
     setBusyAction(action);
     try {
       await onAction(job.id, action, job.approval, taskOverride, directions);
-      if (action === 'replan') setReplanOpen(false);
+      if (action === 'replan' || action === 'revise') setReplanOpen(false);
       if (directions) setApprovalDirections('');
     } finally {
       setBusyAction(null);
@@ -427,7 +427,10 @@ export function JobDetailPage({
     ['publish_pending', 'publication_pending'].includes(job.state) && Boolean(job.approval);
   const canHandBack = job.state === 'held' && Boolean(job.approval);
   const canTakeOver = !['complete', 'draft', 'held'].includes(job.state) && Boolean(job.approval);
-  const canRetry = ['failed', 'rejected', 'interrupted'].includes(job.state) && Boolean(job.approval);
+  const canRetry = (['failed', 'rejected', 'interrupted'].includes(job.state) || (job.story && job.state === 'blocked'))
+    && Boolean(job.approval);
+  const retryAction = job.state === 'interrupted' ? 'resume' : 'retry';
+  const replanAction = job.state === 'blocked' || replanText.trim() !== job.task.trim() ? 'revise' : 'replan';
 
   const visibleDiffFiles = selectedDiffPath
     ? diffFiles.filter((f) => f.path === selectedDiffPath)
@@ -505,11 +508,11 @@ export function JobDetailPage({
               )}
               {canRetry && (
                 <Button
-                  label="Retry"
+                  label={retryAction === 'resume' ? 'Resume' : 'Retry'}
                   variant="primary"
                   size="sm"
-                  isLoading={busyAction === 'retry'}
-                  onClick={() => runAction('retry')}
+                  isLoading={busyAction === retryAction}
+                  onClick={() => runAction(retryAction)}
                 />
               )}
               {canHandBack && (
@@ -651,8 +654,8 @@ export function JobDetailPage({
                         label="Answer & Replan"
                         size="sm"
                         variant="primary"
-                        isLoading={busyAction === 'replan'}
-                        onClick={() => runAction('replan', replanText)}
+                        isLoading={busyAction === replanAction}
+                        onClick={() => runAction(replanAction, replanText)}
                       />
                     </div>
                   </>
@@ -893,8 +896,8 @@ export function JobDetailPage({
                   label="Replan"
                   size="sm"
                   variant="primary"
-                  isLoading={busyAction === 'replan'}
-                  onClick={() => runAction('replan', replanText)}
+                  isLoading={busyAction === replanAction}
+                  onClick={() => runAction(replanAction, replanText)}
                 />
               </div>
             </div>
