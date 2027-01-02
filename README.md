@@ -85,14 +85,63 @@ Org (acme)                        ← Compliance floor: allowed providers, 4-eye
 
 ---
 
-## Key Capabilities (v0.2)
+## Key Capabilities (v0.3 Software Factory)
 
-- **Meta Astryx ADLC Control Plane UI** — Built with React 19, TypeScript, and [Meta Astryx](https://github.com/facebook/astryx) (`@astryxdesign/core`, MIT), compiled into a zero-dependency offline bundle (`saarang/ui/astryx/`) served directly by Python (`python -m saarang serve`). Features Light/Dark/System themes, `⌘K` Command Palette, clickable 6-stage ADLC stepper, deterministic check filters, interactive Plan Gate editor, live Steering, inline `<CodeDiff>` comments, and Unified/Split diff views.
+- **Meta Astryx ADLC Control Plane UI** — Built with React 19, TypeScript, and [Meta Astryx](https://github.com/facebook/astryx) (`@astryxdesign/core`, MIT), compiled into a zero-dependency offline bundle (`saarang/ui/astryx/`) served directly by Python (`python -m saarang serve`). Features Light/Dark/System themes, `⌘K` Command Palette, clickable 6-stage ADLC stepper, live SSE console, prominent Human Decision & Directions cards, and Unified/Split `<CodeDiff>` views.
 - **Adaptive Risk-Tiered Pipelines (`T0–T3`) & `saarang.yaml`** — Classifies stories into `T0` (Fast-Track), `T1` (Standard), `T2` (High-Risk / 4-Eyes / Security), or `T3` (Parallel Fan-Out), selects the right model tier (`small | medium | large | expert`) with ordered automatic fallback across **Copilot CLI**, **Codex CLI**, and **Claude Code**, and declares deterministic skill packs (`cve_security`, `ui_testing`, `runtime_inspection`). Deterministic verification checks are never bypassed.
-- **Parallel Execution (Up to 3 Stories) & Same-Repo Branch Conflict Advisory** — Executes up to 3 stories concurrently (`SAARANG_MAX_PARALLEL_RUNS`, capped at 3). After every run, automatically scans other active branches on the same repository for file/merge-tree overlaps and produces a human-ready PR advisory with recommended merge order and exact `git rebase` instructions.
+- **Parallel Execution (Up to 3 Stories) + Autonomous Refinery Merge Queue** — Executes up to 3 stories concurrently (`SAARANG_MAX_PARALLEL_RUNS`, capped at 3). After every run, automatically scans overlapping same-repo branches and runs **Refinery** (`POST /refinery/run`) to verify speculative clean merges — automatically falling back to a human clean-merge PR guide with merge order and `git rebase` instructions whenever textual conflicts exist.
+- **Digital Twin Sidecar Harness (`saarang.yaml` `services:`)** — Declare ephemeral sidecar twins (`postgres`, `redis`, `mock_http`, or custom images) to generate internet-isolated (`internal: true`) Docker Compose integration environments (`GET /twins`, `POST /twins/validate`).
+- **Closed-Loop Institutional Playbooks** — Inline `<CodeDiff>` comments, PR review comments, and operator directions automatically distill into deduplicated, scope-inherited Playbook rules (`Org / Division / Project / Repo`) viewable and toggleable under **System → Playbooks & Twins**.
+- **Zero-Touch GitHub Webhooks + Live SSE Streaming** — Configure `POST /webhooks/github` (with HMAC-SHA256 `SAARANG_GITHUB_WEBHOOK_SECRET`) to auto-launch runs on `saarang:run`-labeled issues, auto-heal failing CI runs (capped at 2 attempts), and learn Playbook rules from human PR comments — while streaming live stage logs to the UI over `GET /events/stream`.
 - **Native MCP Server (`python -m saarang mcp`)** — Zero-dependency stdio JSON-RPC 2.0 MCP server so engineers can launch, monitor, steer, approve, and conflict-check ADLC runs straight from VS Code, Copilot CLI, Claude Code, or Cursor.
-- **Flexible Workspaces, GitHub Issues Intake & Observability** — Register multi-repo workspaces with optional hierarchy (`Org → [Division] → [Project] → Repo`), import GitHub Issues, stream live SSE stage logs (`/events/stream`), inspect OpenTelemetry-compatible spans + stage latency waterfall + cost-per-verified-PR (`/analytics`), and export tamper-evident hash-chained audit trails (`/audit/export`).
-- **Deterministic Sandbox Verification & Enterprise Governance** — Ephemeral, network-disabled Docker containers with blind expected outputs outside model prompts, HS256 JWT / OIDC JWKS auth, 4-role RBAC, 4-eyes separation of duties, bounded CI self-healing (capped at 2 attempts), and PostgreSQL `SKIP LOCKED` HA queuing.
+- **Enterprise Governance & Observability** — HS256 JWT / OIDC JWKS auth, 4-role RBAC, 4-eyes separation of duties, OpenTelemetry-compatible spans + stage latency waterfall + cost-per-verified-PR (`/analytics`), Prometheus `/metrics`, tamper-evident hash-chained audit export (`/audit/export`), and PostgreSQL `SKIP LOCKED` HA queuing.
+
+---
+
+## Using the Control Plane Day-to-Day
+
+### 1. Creating a Story & Choosing Which Repository to Work On
+Open **New Run** in the sidebar (or click **New run** in the top bar):
+1. **Pick a Target Repository** from registered workspaces (`Org / [Division] / [Project] / Repo`), use **Local Sandbox**, or click **`+ Connect repo`** inline to register any `owner/repo` with optional `Org`, `Division`, `Project`, and base branch (`main`).
+2. **Select Risk Tier** (`Auto` detects `T0–T3` live as you type and previews required `skills[]`, or override explicitly).
+3. **Describe the Story** and optionally add upfront **Directions / Constraints for Agents** (e.g., *"Keep zero external dependencies; follow existing auth.py error style"*), then press `⌘Enter` or click **Create run**.
+
+### 2. Approving Gates & Giving Live Directions
+Click any run in **Pipelines** (or **Approvals**):
+- **Action Required Card** (top of Run Detail):
+  - At **Plan Gate**: review scoped files & checks, optionally type extra directions in the inline box, and click **Approve & start build** (or **Approve with directions** / **Edit plan & checks**).
+  - At **Needs Clarification**: answer the Architect's question directly in the inline card and click **Answer & Replan**.
+  - At **Release Gate**: inspect the 6-Agent Sign-Off Matrix & `<CodeDiff>` and click **Record draft & finish** / **Accept story**.
+- **Always-On Directions Bar**: type a 1-line direction anytime to steer active/queued agents without restarting the run — check **Save to Playbook** to make the rule permanent for future runs on that repo.
+- **Inline `<CodeDiff>` Comments**: leave line-level feedback right inside the **Code Diff** tab (automatically distilled into **System → Playbooks & Twins**).
+
+### 3. Configuring `saarang.yaml` & GitHub Webhooks
+Check a `saarang.yaml` file into your repository root (see [`saarang.yaml`](saarang.yaml)):
+
+```yaml
+version: "0.3"
+max_parallel_runs: 3
+protected_paths: ["auth/", "migrations/", ".github/workflows/", "infra/"]
+budgets: { max_usd_per_run: 5.0, max_usd_per_day: 50.0, max_ci_heal_attempts: 2 }
+deterministic_gates: { unit_tests: true, independent_acceptance: true, security_scan: true, lint: true, max_diff_lines: 1500 }
+services: [postgres, mock_http]
+```
+
+Point a GitHub repository webhook to `POST /webhooks/github` (set `SAARANG_GITHUB_WEBHOOK_SECRET` for HMAC-SHA256 verification) subscribing to **Issues**, **Check runs / Workflow runs**, and **Pull request review comments**.
+
+### 4. Key Control Plane Endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /events/stream` | Authenticated live SSE stream of ADLC stage logs, conflicts & steering |
+| `GET /runs/dashboard`, `GET /analytics` | Runs dashboard projection, stage latency waterfall, cost/PR & OTel spans |
+| `GET /policy/adlc`, `GET /twins` | Active `saarang.yaml` policy, tier profiles & Digital Twin compose manifest |
+| `GET /workspaces`, `POST /workspaces` | Register/list multi-repo workspaces (`Org → [Division] → [Project] → Repo`) |
+| `POST /file`, `POST /act`, `POST /plan/edit` | Create repo-targeted runs, approve with directions, or edit Plan Gate scope |
+| `POST /steer`, `POST /consult`, `POST /diff/comment` | Live operator steering, Architect Q&A & line-level diff review comments |
+| `POST /refinery/run`, `GET /runs/conflicts` | Speculative merge queue & same-repo branch conflict clean-merge guide |
+| `GET/POST /playbooks`, `POST /ci/heal` | Institutional Playbook rules & bounded CI self-healing (max 2 attempts) |
+| `POST /webhooks/github`, `POST /runs/compare` | Zero-touch GitHub webhook daemon & Multi-Model Compare Arena |
 
 ---
 

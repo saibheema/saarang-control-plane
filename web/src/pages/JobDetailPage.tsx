@@ -31,6 +31,7 @@ import type {
   DashboardRun,
   JobRecord,
   JobTabId,
+  LiveLogEntry,
   SnapshotData,
 } from '../types';
 
@@ -84,6 +85,7 @@ export function JobDetailPage({
   data,
   job,
   initialRun,
+  liveLogs = [],
   activeTab,
   onTabChange,
   onBack,
@@ -92,10 +94,11 @@ export function JobDetailPage({
   data: SnapshotData;
   job: JobRecord;
   initialRun?: DashboardRun | null;
+  liveLogs?: LiveLogEntry[];
   activeTab: JobTabId;
   onTabChange: (tab: JobTabId) => void;
   onBack: () => void;
-  onAction: (jobId: number, action: string, approval: string, task?: string) => Promise<void>;
+  onAction: (jobId: number, action: string, approval: string, task?: string, directions?: string) => Promise<void>;
 }) {
   const [runData, setRunData] = useState<DashboardRun | null>(
     initialRun && initialRun.job_id === job.id ? initialRun : null,
@@ -111,6 +114,9 @@ export function JobDetailPage({
   const [replanText, setReplanText] = useState(job.task);
   const [activeTool, setActiveTool] = useState<'none' | 'steer' | 'plan' | 'compare' | 'heal'>('none');
   const [steerText, setSteerText] = useState('');
+  const [saveToPlaybook, setSaveToPlaybook] = useState(false);
+  const [approvalDirections, setApprovalDirections] = useState('');
+  const [refineryResult, setRefineryResult] = useState<Record<string, unknown> | null>(null);
   const [planChangeText, setPlanChangeText] = useState(job.plan?.change || '');
   const [planFilesText, setPlanFilesText] = useState((job.plan?.files || []).join(', '));
   const [planChecksText, setPlanChecksText] = useState((job.plan?.checks || []).join('\n'));
@@ -206,12 +212,13 @@ export function JobDetailPage({
     }
   }, [job.evidence?.diff, job.plan?.file]);
 
-  async function runAction(action: string, taskOverride?: string) {
+  async function runAction(action: string, taskOverride?: string, directions?: string) {
     if (!job.approval || busyAction) return;
     setBusyAction(action);
     try {
-      await onAction(job.id, action, job.approval, taskOverride);
+      await onAction(job.id, action, job.approval, taskOverride, directions);
       if (action === 'replan') setReplanOpen(false);
+      if (directions) setApprovalDirections('');
     } finally {
       setBusyAction(null);
     }
@@ -270,9 +277,32 @@ export function JobDetailPage({
     setBusyAction('steer');
     try {
       await apiRequest('/steer', { body: { id: job.id, guidance: steerText.trim() } });
+      if (saveToPlaybook) {
+        await apiRequest('/playbooks', {
+          body: {
+            action: 'add',
+            source_kind: 'operator_direction',
+            rule: steerText.trim(),
+            repository: job.repository || '',
+            scope: 'repo',
+          },
+        });
+      }
       setSteerText('');
+      setSaveToPlaybook(false);
       setActiveTool('none');
-      flashCopy('Steering recorded');
+      flashCopy(saveToPlaybook ? 'Directions sent & saved to Playbook' : 'Directions sent to agents');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRunRefinery() {
+    setBusyAction('refinery');
+    try {
+      const res = await apiRequest<Record<string, unknown>>('/refinery/run', { body: { id: job.id } });
+      setRefineryResult(res);
+      flashCopy(res.clean_merge ? 'Refinery: clean merge verified' : 'Refinery: human rebase guide ready');
     } finally {
       setBusyAction(null);
     }
@@ -544,24 +574,181 @@ export function JobDetailPage({
                 )
                 .join(' ')}
               endContent={
-                <Button
-                  label="Copy merge guide"
-                  size="sm"
-                  variant="secondary"
-                  onClick={async () => {
-                    const md = runData.branch_conflicts?.pr_comment_markdown || '';
-                    try {
-                      await navigator.clipboard.writeText(md);
-                      flashCopy('Merge guide copied');
-                    } catch {
-                      downloadTextFile(`saarang-run-${job.id}-merge-guide.md`, md, 'text/markdown');
-                      flashCopy('Merge guide downloaded');
-                    }
-                  }}
-                />
+                <div className="saarang-toolbar-group">
+                  <Button
+                    label="Run Refinery Auto-Merge"
+                    size="sm"
+                    variant="primary"
+                    isLoading={busyAction === 'refinery'}
+                    onClick={handleRunRefinery}
+                  />
+                  <Button
+                    label="Copy merge guide"
+                    size="sm"
+                    variant="secondary"
+                    onClick={async () => {
+                      const md = runData.branch_conflicts?.pr_comment_markdown || '';
+                      try {
+                        await navigator.clipboard.writeText(md);
+                        flashCopy('Merge guide copied');
+                      } catch {
+                        downloadTextFile(`saarang-run-${job.id}-merge-guide.md`, md, 'text/markdown');
+                        flashCopy('Merge guide downloaded');
+                      }
+                    }}
+                  />
+                </div>
               }
             />
           )}
+
+          {refineryResult && (
+            <Banner
+              status={refineryResult.clean_merge ? 'success' : 'warning'}
+              title={`Refinery Merge Queue: ${String(refineryResult.status || '')}`}
+              description={String(refineryResult.summary || '')}
+            />
+          )}
+
+          {/* Prominent Human-in-the-Loop Decision & Directions Card */}
+          {(canApprove || canCreateDraft || canAcceptStory || Boolean(job.plan?.question)) && (
+            <Card padding={4} elevation="none">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div className="saarang-header-row">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Badge variant="warning" label="Action Required" />
+                    <Text size="sm">
+                      <strong>
+                        {job.plan?.question
+                          ? 'Architect needs clarification before continuing'
+                          : canApprove
+                            ? 'Plan Gate — Review scope & approve to start Implementer'
+                            : 'Release Gate — Deterministic checks ready for final sign-off'}
+                      </strong>
+                    </Text>
+                  </div>
+                  {(job.repository || runData?.repository) && (
+                    <Badge variant="neutral" label={job.repository || runData?.repository || ''} />
+                  )}
+                </div>
+
+                {job.plan?.question ? (
+                  <>
+                    <Text color="secondary" size="sm">{job.plan.question}</Text>
+                    <textarea
+                      aria-label="Clarification answer and updated story"
+                      className="saarang-textarea"
+                      rows={2}
+                      value={replanText}
+                      onChange={(e) => setReplanText(e.target.value)}
+                      placeholder="Answer the Architect's question or clarify acceptance criteria…"
+                    />
+                    <div className="saarang-toolbar-group" style={{ justifyContent: 'flex-end' }}>
+                      <Button
+                        label="Answer & Replan"
+                        size="sm"
+                        variant="primary"
+                        isLoading={busyAction === 'replan'}
+                        onClick={() => runAction('replan', replanText)}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <input
+                      aria-label="Optional directions with approval"
+                      className="saarang-search-input"
+                      style={{ width: '100%' }}
+                      value={approvalDirections}
+                      onChange={(e) => setApprovalDirections(e.target.value)}
+                      placeholder="Optional directions for agents before continuing (e.g., keep diff minimal, add edge-case test for empty input)…"
+                    />
+                    <div className="saarang-toolbar-group" style={{ justifyContent: 'space-between' }}>
+                      <div className="saarang-toolbar-group">
+                        {canApprove && (
+                          <Button
+                            label="Edit plan & checks"
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setActiveTool((t) => (t === 'plan' ? 'none' : 'plan'))}
+                          />
+                        )}
+                        <Button
+                          label="Reject"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => runAction('reject', undefined, approvalDirections.trim() || undefined)}
+                        />
+                      </div>
+                      <div className="saarang-toolbar-group">
+                        {canApprove && (
+                          <Button
+                            label={approvalDirections.trim() ? 'Approve with directions' : 'Approve & start build'}
+                            size="sm"
+                            variant="primary"
+                            isLoading={busyAction === 'approve'}
+                            onClick={() => runAction('approve', undefined, approvalDirections.trim() || undefined)}
+                          />
+                        )}
+                        {canCreateDraft && (
+                          <Button
+                            label="Record draft & finish"
+                            size="sm"
+                            variant="primary"
+                            isLoading={busyAction === 'approve'}
+                            onClick={() => runAction('approve', undefined, approvalDirections.trim() || undefined)}
+                          />
+                        )}
+                        {canAcceptStory && (
+                          <Button
+                            label="Accept story"
+                            size="sm"
+                            variant="primary"
+                            isLoading={busyAction === 'accept_story'}
+                            onClick={() => runAction('accept_story', undefined, approvalDirections.trim() || undefined)}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </Card>
+          )}
+
+          {/* Always-handy 1-line Directions Bar for guiding agents anytime */}
+          <div className="saarang-toolbar-group" style={{ flexWrap: 'wrap' }}>
+            <input
+              aria-label="Send directions to agents"
+              className="saarang-search-input"
+              style={{ flex: 1, minWidth: 260 }}
+              placeholder="Give live directions to agents for this run (steers next step without restarting)…"
+              value={steerText}
+              onChange={(e) => setSteerText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && steerText.trim()) {
+                  e.preventDefault();
+                  handleSteerSubmit();
+                }
+              }}
+            />
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12 }}>
+              <input
+                type="checkbox"
+                checked={saveToPlaybook}
+                onChange={(e) => setSaveToPlaybook(e.target.checked)}
+              />
+              Save to Playbook
+            </label>
+            <Button
+              label="Send directions"
+              size="sm"
+              variant="secondary"
+              isDisabled={!steerText.trim()}
+              isLoading={busyAction === 'steer'}
+              onClick={handleSteerSubmit}
+            />
+          </div>
 
           {activeTool === 'steer' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -963,6 +1150,20 @@ export function JobDetailPage({
                       </div>
                     ))}
                   </div>
+                </details>
+              )}
+
+              {liveLogs.length > 0 && (
+                <details open>
+                  <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                    Live SSE Stage Console ({liveLogs.length})
+                  </summary>
+                  <pre className="saarang-pre" style={{ marginTop: 8, maxHeight: 180 }}>
+                    {liveLogs
+                      .slice(0, 25)
+                      .map((l) => `[${l.ts}] [${l.stage}] ${l.message}`)
+                      .join('\n')}
+                  </pre>
                 </details>
               )}
             </div>

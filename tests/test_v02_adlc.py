@@ -21,7 +21,7 @@ from saarang.mcp_server import SaarangMCPServer
 
 class AdlcPolicyAndRoutingTests(unittest.TestCase):
     def test_version_is_0_2_0(self):
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
 
     def test_load_policy_clamps_parallel_runs_to_3(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,7 +137,7 @@ class WorkspacesSkillPacksAndMcpTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             mcp = SaarangMCPServer(Path(tmp) / "mcp.sqlite")
             init = mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-            self.assertEqual(init["result"]["serverInfo"]["version"], "0.2.0")
+            self.assertEqual(init["result"]["serverInfo"]["version"], "0.3.0")
             listed = mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             names = {t["name"] for t in listed["result"]["tools"]}
             self.assertIn("saarang_create_run", names)
@@ -186,7 +186,7 @@ class V02ServerHttpIntegrationTests(unittest.TestCase):
     def test_v02_endpoints_end_to_end(self):
         st, pol = self._req("GET", "/policy/adlc")
         self.assertEqual(st, 200)
-        self.assertEqual(pol["version"], "0.2.0")
+        self.assertEqual(pol["version"], "0.3.0")
         self.assertEqual(pol["parallel_pool"]["max_workers"], 3)
 
         st, ws = self._req("POST", "/workspaces", {"org": "acme", "project": "core", "repository": "acme/web"})

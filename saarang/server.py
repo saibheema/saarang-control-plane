@@ -1,5 +1,7 @@
 """Shared factory API and web UI, also available as an offline local demo."""
 from . import runtime
+import hashlib
+import hmac
 import json
 import os
 import queue
@@ -17,7 +19,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import __version__, adlc_policy, auth, governance, parallel, providers, skill_packs, telemetry, workspaces
+from . import (
+    __version__, adlc_policy, auth, digital_twin, governance, parallel,
+    providers, refinery, skill_packs, telemetry, workspaces,
+)
 from . import cloud, dashboard, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
@@ -434,6 +439,18 @@ class Runner:
                                      executor=payload.get("executor", "local"))
             if principal is not None:
                 self.store.record_job_author(job_id, principal.subject)
+            self.store.set_job_target(
+                job_id,
+                repository=payload.get("repository") or "",
+                branch=payload.get("branch") or "",
+                tier=payload.get("tier"),
+                directions=payload.get("directions") or "",
+            )
+            self.live_hub.publish("stage_log", {
+                "job_id": job_id,
+                "stage": "intake",
+                "message": f"Created Run #{job_id} ({payload.get('repository') or 'Local Sandbox'})",
+            })
         elif route == "/settings":
             if not self.desktop:
                 raise Conflict("Update the factory deployment to change its settings" if self.factory
@@ -461,8 +478,18 @@ class Runner:
             if action in ("approve", "publish", "continue_draft", "accept_story"):
                 policy = self.store.provider_policy()
                 auth.enforce_four_eyes(principal, self.store.job_author(payload["id"]), policy["require_four_eyes"])
+            if payload.get("directions") and str(payload["directions"]).strip():
+                self.store.record_run_note(
+                    payload["id"], "steered", "operator", "accepted",
+                    {"actor": principal.subject if principal else "operator", "guidance": str(payload["directions"]).strip()[:2000]},
+                )
             current = next((j for j in self.store.snapshot()["jobs"] if j["id"] == payload["id"]), None)
             self.store.act(payload["id"], action, payload["approval"], payload.get("task"))
+            self.live_hub.publish("stage_log", {
+                "job_id": payload["id"],
+                "stage": "gate",
+                "message": f"Action '{action}' applied to Run #{payload['id']}",
+            })
             if current and current["state"] in ("planning", "building") and action in ("takeover", "interrupt"):
                 if not self.idle.wait(15):
                     raise Conflict("Worker shutdown is still pending")
@@ -558,6 +585,7 @@ class Runner:
         data["version"] = __version__
         data["parallel_pool"] = self.run_pool.status()
         data["workspaces"] = self.store.list_workspaces()
+        data["playbooks"] = self.store.list_playbooks()
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
@@ -761,6 +789,11 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path == "/workspaces":
             return self.reply({"workspaces": self.server.runner.store.list_workspaces()})
+        if path == "/playbooks":
+            return self.reply({"playbooks": self.server.runner.store.list_playbooks()})
+        if path == "/twins":
+            pol = adlc_policy.load_policy()
+            return self.reply(digital_twin.validate_twins(pol.get("services") or []))
         if path == "/github/issues":
             params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
             repo = (params.get("repo") or [linear.configured_repository() or ""])[0]
@@ -879,6 +912,92 @@ class Handler(BaseHTTPRequestHandler):
             if not started:
                 self.reply({"error": "Event stream unavailable"}, 503)
 
+    def handle_github_webhook(self):
+        """Zero-touch GitHub webhook receiver (issues labeled saarang:run, CI failures, PR review comments)."""
+        if self.headers.get_content_type() != "application/json":
+            return self.reply({"error": "Expected application/json"}, 400)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 65536:
+                raise ValueError("Invalid webhook payload size")
+            raw = self.rfile.read(size)
+            secret = os.getenv("SAARANG_GITHUB_WEBHOOK_SECRET", "").strip()
+            if secret:
+                sig = self.headers.get("X-Hub-Signature-256", "")
+                expected = "sha256=" + hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+                if not hmac.compare_digest(sig, expected):
+                    telemetry.metrics.inc_auth_failure()
+                    return self.reply({"error": "Invalid webhook signature"}, 403)
+            else:
+                if self.authenticate() is None:
+                    return self.reply({"error": "Access denied"}, 403)
+            payload = json.loads(raw.decode("utf-8"))
+        except Exception as error:
+            return self.reply({"error": str(error)}, 400)
+
+        event_type = (self.headers.get("X-GitHub-Event") or payload.get("event") or "").strip().lower()
+        runner = self.server.runner
+        repo_name = ((payload.get("repository") or {}).get("full_name") or "").strip()
+
+        with telemetry.tracer.start_span("webhook.github", event=event_type, repository=repo_name):
+            if event_type == "issues" and payload.get("action") in ("labeled", "opened"):
+                issue = payload.get("issue") or {}
+                labels = {lbl.get("name", "").lower() for lbl in (issue.get("labels") or [])}
+                if not (labels & {"saarang:run", "adlc:run", "saarang"}):
+                    return self.reply({"accepted": False, "reason": "No saarang:run label"})
+                title = str(issue.get("title") or "").strip()
+                body = str(issue.get("body") or "").strip()
+                number = issue.get("number")
+                task = f"{title}\n\n{body}".strip() if body else title
+                ticket = f"GH-{number}" if number else None
+                tier = adlc_policy.classify_story(task)["tier"]
+                job_id = runner.store.file(task, ticket=ticket, source="github")
+                runner.store.set_job_target(job_id, repository=repo_name, tier=tier)
+                runner.live_hub.publish("stage_log", {
+                    "job_id": job_id, "stage": "webhook",
+                    "message": f"Webhook created Run #{job_id} ({ticket}) on {repo_name} [{tier}]",
+                })
+                runner.wake.set()
+                return self.reply({"accepted": True, "action": "created_run", "job_id": job_id, "tier": tier})
+
+            if event_type in ("check_run", "workflow_run"):
+                obj = payload.get(event_type) or {}
+                conclusion = (obj.get("conclusion") or "").lower()
+                if conclusion != "failure":
+                    return self.reply({"accepted": False, "reason": f"Ignored conclusion: {conclusion}"})
+                job_id = payload.get("job_id")
+                if not job_id:
+                    snap = runner.store.snapshot()
+                    match = next((j for j in snap["jobs"] if j.get("repository") == repo_name and j["state"] in ("draft", "failed")), None)
+                    job_id = match["id"] if match else None
+                if not job_id:
+                    return self.reply({"accepted": False, "reason": "No matching run for CI failure"})
+                pol = adlc_policy.load_policy()
+                cap = int((pol.get("budgets") or {}).get("max_ci_heal_attempts", 2))
+                log_excerpt = f"GitHub {event_type} '{obj.get('name', 'ci')}' failed: {obj.get('html_url', '')}"
+                try:
+                    runner.store.ci_heal_job(int(job_id), None, log_excerpt, max_attempts=cap)
+                    runner.wake.set()
+                    return self.reply({"accepted": True, "action": "ci_heal_triggered", "job_id": int(job_id)})
+                except Conflict as err:
+                    return self.reply({"accepted": False, "reason": str(err)}, 409)
+
+            if event_type == "pull_request_review_comment" and payload.get("action") == "created":
+                comment = payload.get("comment") or {}
+                body = str(comment.get("body") or "").strip()
+                path = str(comment.get("path") or "").strip()
+                actor = ((comment.get("user") or {}).get("login") or "reviewer")
+                if body:
+                    _, saved = runner.store.add_playbook_rule(
+                        "pr_review_comment", body, repository=repo_name, scope="repo", file_hint=path, actor=actor,
+                    )
+                    runner.live_hub.publish("stage_log", {
+                        "stage": "playbook", "message": f"Learned PR playbook rule for {repo_name}: {saved['rule'][:80]}",
+                    })
+                    return self.reply({"accepted": True, "action": "playbook_learned", "rule": saved})
+
+        return self.reply({"accepted": False, "reason": f"Unhandled GitHub event: {event_type}"})
+
     def do_POST(self):
         started = time.monotonic()
         self._started = started
@@ -886,6 +1005,8 @@ class Handler(BaseHTTPRequestHandler):
         sync_epoch = self.server.runner.store.sync_epoch
         if not self._check_rate_limit():
             return
+        if self.path == "/webhooks/github":
+            return self.handle_github_webhook()
         principal = self.authenticate()
         if principal is None or self.headers.get_content_type() != "application/json":
             return self.reply({"error": "Access denied"}, 403)
@@ -1008,8 +1129,61 @@ class Handler(BaseHTTPRequestHandler):
                         jid, "diff_comment", "reviewer", "noted",
                         {"actor": principal.subject, "file": file_path, "line": line_num, "body": comment_body[:2000]},
                     )
+                    snap = runner.store.snapshot()
+                    job_obj = next((j for j in snap["jobs"] if j["id"] == jid), None)
+                    if payload.get("learn", True):
+                        runner.store.add_playbook_rule(
+                            "diff_comment",
+                            comment_body,
+                            repository=(job_obj or {}).get("repository") or "",
+                            scope="repo",
+                            file_hint=file_path,
+                            actor=principal.subject,
+                        )
                 runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "code_reviewer", "message": f"Diff comment on {file_path}:{line_num}"})
                 return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/refinery/run":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                snap = runner.store.snapshot()
+                job = next((j for j in snap["jobs"] if j["id"] == jid), None)
+                if not job:
+                    raise ValueError(f"Run #{jid} not found")
+                with telemetry.tracer.start_span("adlc.refinery", job_id=jid):
+                    result = refinery.run_refinery(job, snap["jobs"])
+                runner.store.record_run_note(
+                    jid, "refinery", "delivery", "passed" if result["clean_merge"] else "waiting",
+                    {"status": result["status"], "combined_branch": result.get("combined_branch"), "summary": result["summary"]},
+                )
+                runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "refinery", "message": result["summary"]})
+                return self.reply({**result, "snapshot": runner.snapshot(principal=principal)})
+            if self.path == "/twins/validate":
+                auth.require_permission(principal, "read")
+                services = payload.get("services")
+                if services is None:
+                    services = adlc_policy.load_policy().get("services") or []
+                return self.reply(digital_twin.validate_twins(services, run_id=str(payload.get("run_id") or "preview")))
+            if self.path == "/playbooks":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                action = str(payload.get("action") or "add").strip().lower()
+                if action == "toggle":
+                    items = runner.store.toggle_playbook_rule(str(payload["id"]), bool(payload.get("enabled", True)))
+                    return self.reply({"playbooks": items, "snapshot": runner.snapshot(principal=principal)})
+                if action == "delete":
+                    items = runner.store.delete_playbook_rule(str(payload["id"]))
+                    return self.reply({"playbooks": items, "snapshot": runner.snapshot(principal=principal)})
+                items, saved = runner.store.add_playbook_rule(
+                    str(payload.get("source_kind") or "manual"),
+                    str(payload.get("rule") or ""),
+                    repository=str(payload.get("repository") or ""),
+                    scope=str(payload.get("scope") or "repo"),
+                    file_hint=str(payload.get("file_hint") or ""),
+                    actor=principal.subject,
+                )
+                runner.live_hub.publish("stage_log", {"stage": "playbook", "message": f"Saved playbook rule ({saved['scope']})"})
+                return self.reply({"rule": saved, "playbooks": items, "snapshot": runner.snapshot(principal=principal)})
             if self.path == "/ci/heal":
                 auth.require_permission(principal, "operate_job")
                 runner = self.server.runner
