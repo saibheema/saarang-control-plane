@@ -477,21 +477,29 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
       const token = sessionStorage.getItem("session");
       const h = {Authorization: "Bearer " + token, "Content-Type": "application/json"};
       const snap = await (await fetch("/snapshot", {headers: h})).json();
-      const check = await (await fetch("/github-access", {
+      const check = await (await fetch("/repository/check", {
         method: "POST", headers: h, body: JSON.stringify({repository: "owner/project"})
       })).json();
       const save = await fetch("/settings", {
         method: "POST", headers: h,
-        body: JSON.stringify({repository: "owner/project", linear_team_id: "11111111-1111-4111-8111-111111111111",
-                              cloud: true, settings_version: snap.settings_version})
+        body: JSON.stringify({
+          settings: {repository: "owner/project", team: "11111111-1111-4111-8111-111111111111", cloud: true,
+                     files: "", protected: "", command: "", image: "", cases: ""},
+          generation: snap.generation
+        })
       });
       const stale = await fetch("/settings", {
         method: "POST", headers: h,
-        body: JSON.stringify({repository: "owner/stale", settings_version: snap.settings_version})
+        body: JSON.stringify({
+          settings: {repository: "owner/stale", team: "", cloud: false,
+                     files: "", protected: "", command: "", image: "", cases: ""},
+          generation: snap.generation
+        })
       });
       return {check, saveStatus: save.status, staleStatus: stale.status};
     });
     assert.equal(settingsRes.check.repository, "owner/project");
+    assert.equal(settingsRes.check.branch, "main");
     assert.equal(settingsRes.saveStatus, 200);
     assert.equal(settingsRes.staleStatus, 409);
     assert.deepEqual(errors, []);
