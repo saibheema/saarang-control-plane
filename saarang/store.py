@@ -598,7 +598,9 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                           attempt=attempt+? WHERE id=?""",
                        (state, token, generation, now+20,
                         int(state == "planning"), row["id"]))
-            event(db, row["id"], state)
+            # A CI poll is a read of an existing PR, not a new publication.
+            if row["state"] != "release_waiting":
+                event(db, row["id"], state)
             return token
 
     def run_claim(self, token):

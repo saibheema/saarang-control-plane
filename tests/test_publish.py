@@ -181,6 +181,7 @@ class Draft(unittest.TestCase):
         self.assertEqual(linked["pr"], "https://github.com/owner/project/pull/1")
         self.assertEqual(linked["state"], "release_waiting")
         self.assertEqual(self.tick_release()["state"], "release_waiting")
+        self.assertEqual(sum(e["kind"] == "publishing" for e in self.store.snapshot()["events"]), 1)
         self.assertNotIn("repos/owner/project/pulls/1/merge", self.writes)
         self.check.update(status="completed", conclusion="success")
         with patch("saarang.store.time.time", return_value=10**10):

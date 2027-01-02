@@ -10,7 +10,7 @@ import { Tooltip } from '@astryxdesign/core/Tooltip';
 import { ADLC_STAGES, formatAdlcState, formatTicketId, getStageMeta } from '../adlc';
 import { apiRequest, downloadTextFile, fetchDashboard, formatTimestamp } from '../api';
 import { StageDot, StatusBadge } from '../components/StatusBadge';
-import type { DashboardPayload, DashboardRun, SnapshotData } from '../types';
+import type { DashboardPayload, DashboardRun, JobRecord, SnapshotData } from '../types';
 
 function storySummary(task: string): string {
   const title = task.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() || 'Untitled story';
@@ -20,6 +20,40 @@ function storySummary(task: string): string {
 
 function runLabel(run: DashboardRun): string {
   return run.job_id != null ? `Run #${run.job_id}` : run.run_id.slice(0, 8);
+}
+
+const publishedPrStates = new Set([
+  'release_waiting',
+  'publishing',
+  'publication_pending',
+  'draft',
+  'complete',
+  'published',
+]);
+
+function isDemoTicket(ticket: unknown): boolean {
+  if (typeof ticket !== 'string') return false;
+  const identifier = ticket.trim().replace(/^(?:(?:local|story):\s*)+/i, '');
+  return /^demo(?::|-\d+$)/i.test(identifier);
+}
+
+function publishedPullRequest(job: JobRecord | undefined, ticket: DashboardRun['ticket']) {
+  if (!job || !publishedPrStates.has(job.state)) return null;
+  if (job.state === 'draft' && (isDemoTicket(ticket) || ('ticket' in job && isDemoTicket(job.ticket)))) {
+    return null;
+  }
+  if (typeof job.pr !== 'string' || typeof job.repository !== 'string' || !job.repository.trim()) {
+    return null;
+  }
+
+  // Match the original URL before any URL parser can normalize unsafe path segments or ports.
+  const match = /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\/([A-Za-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/.exec(job.pr);
+  if (!match || match[0] !== job.pr) return null;
+  const [, owner, repository, number] = match;
+  if (repository === '.' || repository === '..' || owner.includes('--')) return null;
+  if (`${owner}/${repository}`.toLowerCase() !== job.repository.toLowerCase()) return null;
+
+  return { href: job.pr, number };
 }
 
 export function DashboardPage({
@@ -216,6 +250,7 @@ export function DashboardPage({
                 const summaryCheck = run.check_summary || { total: 0, passed: 0, failed: 0 };
                 const checkStatus = run.stages?.find((stage) => stage.name === 'Tester')?.status || 'pending';
                 const jobObj = run.job_id != null ? data.jobs.find((j) => j.id === run.job_id) : undefined;
+                const pullRequest = publishedPullRequest(jobObj, run.ticket);
                 const canQuickApprove =
                   jobObj && jobObj.state === 'design' && Boolean(jobObj.approval);
                 const stages =
@@ -258,6 +293,24 @@ export function DashboardPage({
                         {formatTicketId(run.ticket, run.job_id ?? undefined)} · r{run.revision ?? 1}
                         {run.branch_conflicts?.has_conflicts ? ' · ⚠ Conflict' : ''}
                       </span>
+                      {pullRequest && (
+                        <a
+                          href={pullRequest.href}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            minHeight: 24,
+                            whiteSpace: 'nowrap',
+                            textDecoration: 'underline',
+                            outlineOffset: 2,
+                          }}
+                        >
+                          GitHub PR #{pullRequest.number}
+                        </a>
+                      )}
                     </td>
                     <td className="run-task-cell">
                       <div style={{ overflowWrap: 'anywhere' }}>{storySummary(run.task)}</div>
