@@ -426,6 +426,7 @@ export function JobDetailPage({
   const canCreateDraft = job.state === 'review' && Boolean(job.approval) && !job.story;
   const canAcceptStory = job.state === 'review' && Boolean(job.approval) && Boolean(job.story);
   const canLinkStory = job.state === 'complete' && Boolean(job.approval) && Boolean(job.story) && !job.pr;
+  const githubPR = job.pr?.match(/^https:\/\/github\.com\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/i);
   const canPublish =
     !job.story && ['publish_pending', 'publication_pending'].includes(job.state) && Boolean(job.approval);
   const canHandBack = job.state === 'held' && Boolean(job.approval);
@@ -461,11 +462,11 @@ export function JobDetailPage({
               <Text color="secondary" size="sm">
                 Rev {job.revision} · Attempt {job.attempt}
               </Text>
-              {job.pr && (
+              {job.pr && githubPR && githubPR[1].toLowerCase() === job.repository?.toLowerCase() ? (
                 <a href={job.pr} target="_blank" rel="noopener noreferrer">
-                  GitHub PR #{job.pr.split('/').pop()}{job.pr_status === 'merged' ? ' · Merged' : ' · Open'}
+                  GitHub PR #{githubPR[2]}{job.pr_status === 'merged' ? ' · Merged' : ' · Open'}
                 </a>
-              )}
+              ) : job.pr && <Badge variant="success" label={job.pr} />}
               {copiedNotice && <Badge variant="info" label={copiedNotice} />}
             </div>
           </div>
