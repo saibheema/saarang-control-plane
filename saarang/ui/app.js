@@ -5,7 +5,7 @@ const search = document.querySelector("#search");
 const error = document.querySelector("#error");
 let secret = location.hash.slice(1) || sessionStorage.getItem("session");
 if (location.hash) {
-  history.replaceState(null, "", "/");
+  history.replaceState(null, "", location.pathname || "/");
 }
 let data = {jobs: [], events: []};
 let page = "Home";

@@ -1,0 +1,982 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
+import { BreadcrumbItem, Breadcrumbs } from '@astryxdesign/core/Breadcrumbs';
+import { Button } from '@astryxdesign/core/Button';
+import { Card } from '@astryxdesign/core/Card';
+import { CodeDiff, splitUnifiedDiff } from '@astryxdesign/core/CodeDiff';
+import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { Heading } from '@astryxdesign/core/Heading';
+import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
+import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
+import { Tab, TabList } from '@astryxdesign/core/TabList';
+import { Text } from '@astryxdesign/core/Text';
+import {
+  ADLC_STAGES,
+  classifyCheckRow,
+  formatAdlcState,
+  formatTicketId,
+  getStageMeta,
+} from '../adlc';
+import {
+  apiRequest,
+  buildJobExport,
+  downloadTextFile,
+  fetchDashboard,
+  formatTimestamp,
+} from '../api';
+import { StageDot, StatusBadge } from '../components/StatusBadge';
+import type {
+  ChecklistMatrix,
+  DashboardRun,
+  JobRecord,
+  JobTabId,
+  SnapshotData,
+} from '../types';
+
+function buildMarkdownSignoff(job: JobRecord, matrix: ChecklistMatrix): string {
+  const agents = matrix.agents;
+  const header = `| Check | Kind | ${agents.map((a) => getStageMeta(a).label).join(' | ')} |`;
+  const sep = `| --- | --- | ${agents.map(() => '---').join(' | ')} |`;
+  const lines: string[] = [
+    `### ADLC Sign-Off Checklist — Run #${job.id} (${formatTicketId(job.ticket, job.id)})`,
+    `> ${job.task}`,
+    '',
+    header,
+    sep,
+  ];
+  for (const row of matrix.rows) {
+    const kind = classifyCheckRow(row.id, row.label, false);
+    lines.push(
+      `| **${row.id}** ${row.label} | ${kind} | ${agents
+        .map((a) => {
+          const c = row.cells[a] || { status: 'pending', comment: '' };
+          return `\`${c.status}\` ${c.comment}`;
+        })
+        .join(' | ')} |`,
+    );
+    for (const child of row.children || []) {
+      const cKind = classifyCheckRow(child.id, child.label, true);
+      lines.push(
+        `| ↳ ${child.id} ${child.label} | ${cKind} | ${agents
+          .map((a) => {
+            const c = child.cells[a] || { status: 'pending', comment: '' };
+            return `\`${c.status}\` ${c.comment}`;
+          })
+          .join(' | ')} |`,
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+function countDiffLines(patch: string): { add: number; del: number } {
+  let add = 0;
+  let del = 0;
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) add += 1;
+    else if (line.startsWith('-') && !line.startsWith('---')) del += 1;
+  }
+  return { add, del };
+}
+
+export function JobDetailPage({
+  data,
+  job,
+  initialRun,
+  activeTab,
+  onTabChange,
+  onBack,
+  onAction,
+}: {
+  data: SnapshotData;
+  job: JobRecord;
+  initialRun?: DashboardRun | null;
+  activeTab: JobTabId;
+  onTabChange: (tab: JobTabId) => void;
+  onBack: () => void;
+  onAction: (jobId: number, action: string, approval: string, task?: string) => Promise<void>;
+}) {
+  const [runData, setRunData] = useState<DashboardRun | null>(
+    initialRun && initialRun.job_id === job.id ? initialRun : null,
+  );
+  const [loadingRun, setLoadingRun] = useState(!(initialRun && initialRun.job_id === job.id));
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [focusedStage, setFocusedStage] = useState<string | null>(null);
+  const [matrixFilter, setMatrixFilter] = useState<'all' | 'attention' | 'deterministic'>('all');
+  const [copiedNotice, setCopiedNotice] = useState<string | null>(null);
+  const [diffMode, setDiffMode] = useState<'unified' | 'split'>('unified');
+  const [selectedDiffPath, setSelectedDiffPath] = useState<string | null>(null);
+  const [replanOpen, setReplanOpen] = useState(false);
+  const [replanText, setReplanText] = useState(job.task);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [graphData, setGraphData] = useState<Record<string, unknown> | null>(null);
+
+  useEffect(() => {
+    setReplanText(job.task);
+    setFocusedStage(null);
+    setSelectedDiffPath(null);
+  }, [job.id, job.task]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !replanOpen) {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+          onBack();
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onBack, replanOpen]);
+
+  useEffect(() => {
+    let alive = true;
+    if (initialRun && initialRun.job_id === job.id) {
+      setRunData(initialRun);
+      setLoadingRun(false);
+    } else {
+      setLoadingRun(true);
+    }
+    fetchDashboard({ limit: 100 })
+      .then((res) => {
+        if (!alive) return;
+        const match = (res.runs || []).find((r) => r.job_id === job.id);
+        setRunData(match || null);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setLoadingRun(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [job.id, job.state, job.revision, data.generation, data.events.length, initialRun]);
+
+  useEffect(() => {
+    if (activeTab !== 'Dependency graph' || !data.planner_scope) return;
+    let alive = true;
+    const latestRunId = data.events.find((e) => e.job === job.id && e.revision === job.revision)?.run_id || '';
+    if (!latestRunId) return;
+    apiRequest<Record<string, unknown>>(
+      `/planner/graph?job=${job.id}&revision=${job.revision}&run_id=${encodeURIComponent(latestRunId)}`,
+    )
+      .then((res) => {
+        if (alive) setGraphData(res);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, job.id, job.revision, data.planner_scope, data.events]);
+
+  const jobEvents = useMemo(
+    () => data.events.filter((e) => e.job === job.id),
+    [data.events, job.id],
+  );
+  const plannerTrace = useMemo(
+    () => (data.planner_timelines?.[String(job.id)] || []).slice().reverse(),
+    [data.planner_timelines, job.id],
+  );
+
+  const diffFiles = useMemo(() => {
+    const raw = job.evidence?.diff;
+    if (!raw || !raw.trim()) return [];
+    try {
+      const split = splitUnifiedDiff(raw);
+      return split.length > 0 ? split : [{ path: job.plan?.file || 'changes.diff', patch: raw }];
+    } catch {
+      return [{ path: job.plan?.file || 'changes.diff', patch: raw }];
+    }
+  }, [job.evidence?.diff, job.plan?.file]);
+
+  async function runAction(action: string, taskOverride?: string) {
+    if (!job.approval || busyAction) return;
+    setBusyAction(action);
+    try {
+      await onAction(job.id, action, job.approval, taskOverride);
+      if (action === 'replan') setReplanOpen(false);
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  function flashCopy(label: string) {
+    setCopiedNotice(label);
+    window.setTimeout(() => setCopiedNotice(null), 2200);
+  }
+
+  function handleExportJson() {
+    const doc = buildJobExport(data, job);
+    downloadTextFile(`saarang-run-${job.id}-r${job.revision}.json`, JSON.stringify(doc, null, 2));
+  }
+
+  async function handleCopyMarkdown() {
+    if (!matrix) return;
+    const md = buildMarkdownSignoff(job, matrix);
+    try {
+      await navigator.clipboard.writeText(md);
+      flashCopy('Sign-off Markdown copied');
+    } catch {
+      downloadTextFile(`saarang-run-${job.id}-signoff.md`, md, 'text/markdown');
+      flashCopy('Sign-off Markdown downloaded');
+    }
+  }
+
+  async function handleCopyPatch() {
+    const raw = job.evidence?.diff;
+    if (!raw) return;
+    try {
+      await navigator.clipboard.writeText(raw);
+      flashCopy('Patch copied');
+    } catch {
+      downloadTextFile(`saarang-run-${job.id}.patch`, raw, 'text/plain');
+      flashCopy('Patch downloaded');
+    }
+  }
+
+  async function handleDownloadPatch() {
+    if (job.evidence?.diff && !job.story) {
+      downloadTextFile(`saarang-run-${job.id}.patch`, job.evidence.diff, 'text/plain');
+      return;
+    }
+    if (!job.approval) return;
+    const res = await apiRequest<{ patch: string }>('/story/patch', {
+      body: { id: job.id, approval: job.approval },
+    });
+    if (res?.patch) {
+      downloadTextFile(`saarang-run-${job.id}.patch`, res.patch, 'text/plain');
+    }
+  }
+
+  const matrix: ChecklistMatrix | undefined = runData?.checklist_matrix;
+  const allAgents = matrix?.agents || ADLC_STAGES.map((s) => s.key);
+  const visibleAgents = focusedStage ? allAgents.filter((a) => a === focusedStage) : allAgents;
+
+  const filteredMatrixRows = useMemo(() => {
+    if (!matrix) return [];
+    return matrix.rows
+      .map((row) => {
+        const children = (row.children || []).filter((child) => {
+          if (matrixFilter === 'deterministic') {
+            return classifyCheckRow(child.id, child.label, true) === 'Deterministic';
+          }
+          if (matrixFilter === 'attention') {
+            return allAgents.some((a) =>
+              ['failed', 'waiting', 'pending'].includes(child.cells[a]?.status || 'pending'),
+            );
+          }
+          return true;
+        });
+        const parentMatches =
+          matrixFilter === 'all' ||
+          (matrixFilter === 'deterministic' &&
+            (classifyCheckRow(row.id, row.label, false) === 'Deterministic' || children.length > 0)) ||
+          (matrixFilter === 'attention' &&
+            (children.length > 0 ||
+              allAgents.some((a) =>
+                ['failed', 'waiting', 'pending'].includes(row.cells[a]?.status || 'pending'),
+              )));
+        return parentMatches ? { ...row, children } : null;
+      })
+      .filter((r): r is ChecklistMatrix['rows'][number] => r !== null);
+  }, [matrix, matrixFilter, allAgents]);
+
+  const checkSummary = runData?.checklist_summary || { total: 0, passed: 0, failed: 0, pending: 0 };
+  const canApprove =
+    job.state === 'design' &&
+    Boolean(job.approval) &&
+    !job.plan?.judge?.toLowerCase().includes('blocked');
+  const canCreateDraft = job.state === 'review' && Boolean(job.approval) && !job.story;
+  const canAcceptStory = job.state === 'review' && Boolean(job.approval) && Boolean(job.story);
+  const canPublish =
+    ['publish_pending', 'publication_pending'].includes(job.state) && Boolean(job.approval);
+  const canHandBack = job.state === 'held' && Boolean(job.approval);
+  const canTakeOver = !['complete', 'draft', 'held'].includes(job.state) && Boolean(job.approval);
+  const canRetry = ['failed', 'rejected', 'interrupted'].includes(job.state) && Boolean(job.approval);
+
+  const visibleDiffFiles = selectedDiffPath
+    ? diffFiles.filter((f) => f.path === selectedDiffPath)
+    : diffFiles;
+
+  return (
+    <div className="saarang-page">
+      {/* Compact full-width ADLC Run Header */}
+      <Card padding={4} elevation="low">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="saarang-header-row">
+            <Breadcrumbs>
+              <BreadcrumbItem onClick={onBack}>Pipelines</BreadcrumbItem>
+              <BreadcrumbItem isCurrent>{`Run #${job.id}`}</BreadcrumbItem>
+            </Breadcrumbs>
+            <div className="saarang-toolbar-group">
+              <Badge variant="neutral" label={formatTicketId(job.ticket, job.id)} />
+              <StatusBadge status={job.state} />
+              <Text color="secondary" size="sm">
+                Rev {job.revision} · Attempt {job.attempt}
+              </Text>
+              {job.pr && <Badge variant="success" label={job.pr} />}
+              {copiedNotice && <Badge variant="info" label={copiedNotice} />}
+            </div>
+          </div>
+
+          <div className="saarang-header-row" style={{ alignItems: 'flex-start' }}>
+            <div style={{ flex: '1 1 480px', display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <Heading level={1}>{job.task}</Heading>
+              {job.plan?.change && <Text color="secondary">{job.plan.change}</Text>}
+            </div>
+
+            <div className="saarang-toolbar-group">
+              {canApprove && (
+                <Button
+                  label="Approve plan"
+                  variant="primary"
+                  size="sm"
+                  isLoading={busyAction === 'approve'}
+                  onClick={() => runAction('approve')}
+                />
+              )}
+              {canCreateDraft && (
+                <Button
+                  label="Record draft"
+                  variant="primary"
+                  size="sm"
+                  isLoading={busyAction === 'approve'}
+                  onClick={() => runAction('approve')}
+                />
+              )}
+              {canAcceptStory && (
+                <Button
+                  label="Accept story"
+                  variant="primary"
+                  size="sm"
+                  isLoading={busyAction === 'accept_story'}
+                  onClick={() => runAction('accept_story')}
+                />
+              )}
+              {canPublish && (
+                <Button
+                  label="Publish PR"
+                  variant="primary"
+                  size="sm"
+                  isLoading={busyAction === 'publish'}
+                  onClick={() => runAction('publish')}
+                />
+              )}
+              {canRetry && (
+                <Button
+                  label="Retry"
+                  variant="primary"
+                  size="sm"
+                  isLoading={busyAction === 'retry'}
+                  onClick={() => runAction('retry')}
+                />
+              )}
+              {canHandBack && (
+                <Button
+                  label="Hand back"
+                  variant="secondary"
+                  size="sm"
+                  isLoading={busyAction === 'handback'}
+                  onClick={() => runAction('handback')}
+                />
+              )}
+              {canTakeOver && (
+                <Button
+                  label="Take over"
+                  variant="secondary"
+                  size="sm"
+                  isLoading={busyAction === 'takeover'}
+                  onClick={() => runAction('takeover')}
+                />
+              )}
+              {(job.evidence?.diff || (job.story && job.state === 'complete')) && (
+                <Button label="Download patch" variant="secondary" size="sm" onClick={handleDownloadPatch} />
+              )}
+              <Button label="Export JSON" variant="secondary" size="sm" onClick={handleExportJson} />
+            </div>
+          </div>
+
+          {job.plan?.question && (
+            <Banner
+              status="warning"
+              title="Clarification required at Architect gate"
+              description={job.plan.question}
+              endContent={
+                <Button
+                  label={replanOpen ? 'Hide editor' : 'Revise & replan'}
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setReplanOpen((v) => !v)}
+                />
+              }
+            />
+          )}
+
+          {(job.plan?.critic || job.plan?.judge) && (
+            <Banner
+              status={job.plan?.judge?.toLowerCase().includes('blocked') ? 'error' : 'info'}
+              title="Plan Gate assessment"
+              description={[
+                job.plan?.critic ? `Critic · ${job.plan.critic}` : '',
+                job.plan?.judge ? `Judge · ${job.plan.judge}` : '',
+              ]
+                .filter(Boolean)
+                .join(' — ')}
+            />
+          )}
+
+          {replanOpen && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 4 }}>
+              <textarea
+                aria-label="Revised task"
+                className="saarang-textarea"
+                value={replanText}
+                onChange={(e) => setReplanText(e.target.value)}
+                rows={3}
+              />
+              <div className="saarang-toolbar-group" style={{ justifyContent: 'flex-end' }}>
+                <Button label="Cancel" size="sm" variant="ghost" onClick={() => setReplanOpen(false)} />
+                <Button
+                  label="Replan"
+                  size="sm"
+                  variant="primary"
+                  isLoading={busyAction === 'replan'}
+                  onClick={() => runAction('replan', replanText)}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* Main full-width tabbed workbench */}
+      <Card padding={4} elevation="none">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <TabList
+            value={activeTab}
+            onChange={(val) => onTabChange(val as JobTabId)}
+            hasDivider
+          >
+            <Tab
+              value="Checklist"
+              label="Sign-Off Checklist"
+              endContent={
+                checkSummary.total > 0 ? (
+                  <Badge
+                    variant={
+                      checkSummary.failed > 0
+                        ? 'error'
+                        : checkSummary.passed === checkSummary.total
+                          ? 'success'
+                          : 'neutral'
+                    }
+                    label={`${checkSummary.passed}/${checkSummary.total}`}
+                  />
+                ) : undefined
+              }
+            />
+            <Tab value="Timeline" label="Timeline" />
+            <Tab
+              value="Diff"
+              label="Code Diff"
+              endContent={
+                diffFiles.length > 0 ? (
+                  <Badge variant="neutral" label={`${diffFiles.length}`} />
+                ) : undefined
+              }
+            />
+            <Tab value="Evidence" label="Evidence" />
+            <Tab value="History" label="Audit History" />
+            <Tab value="Dependency graph" label="Dependency Graph" />
+          </TabList>
+
+          {activeTab === 'Checklist' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="saarang-header-row">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                  <Heading level={3}>6-Agent ADLC Sign-Off & Deterministic Verification</Heading>
+                  <StatusBadge
+                    status={
+                      checkSummary.failed > 0
+                        ? 'failed'
+                        : checkSummary.total > 0 && checkSummary.passed === checkSummary.total
+                          ? 'passed'
+                          : 'waiting'
+                    }
+                    label={`${checkSummary.passed}/${checkSummary.total} deterministic checks passed`}
+                  />
+                </div>
+                <div className="saarang-toolbar-group">
+                  {matrix && (
+                    <Button
+                      label="Copy Markdown"
+                      size="sm"
+                      variant="secondary"
+                      onClick={handleCopyMarkdown}
+                    />
+                  )}
+                  <Button
+                    label={
+                      matrix?.rows.every((r) => expanded[r.id] === false)
+                        ? 'Expand all'
+                        : 'Collapse all'
+                    }
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      if (!matrix) return;
+                      const allCollapsed = matrix.rows.every((r) => expanded[r.id] === false);
+                      const next: Record<string, boolean> = {};
+                      for (const r of matrix.rows) next[r.id] = allCollapsed;
+                      setExpanded(next);
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* Interactive clickable 6-Stage ADLC Pipeline Stepper */}
+              <div className="adlc-stepper" role="group" aria-label="Filter matrix by ADLC agent stage">
+                {allAgents.map((agentKey) => {
+                  const meta = getStageMeta(agentKey);
+                  const cfg = data.agent_config?.[meta.roleKey];
+                  const stageObj = runData?.stages?.find((s) => s.name === agentKey);
+                  const st = stageObj?.status || 'pending';
+                  const isFocused = focusedStage === agentKey;
+                  return (
+                    <button
+                      key={agentKey}
+                      type="button"
+                      className={`adlc-step-card st-${st}${isFocused ? ' is-focused' : ''}`}
+                      onClick={() => setFocusedStage((prev) => (prev === agentKey ? null : agentKey))}
+                      title={`Click to ${isFocused ? 'show all 6 stages' : `focus ${meta.label}`}: ${meta.summary}`}
+                    >
+                      <div className="adlc-step-top">
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <StageDot status={st} label={`${meta.label} ${st}`} />
+                          <strong>{meta.label}</strong>
+                        </span>
+                        <span
+                          className={`gate-pill gate-pill--${
+                            meta.gateKind === 'Deterministic'
+                              ? 'det'
+                              : meta.gateKind === 'Human Gate'
+                                ? 'human'
+                                : 'agent'
+                          }`}
+                        >
+                          {meta.gateKind}
+                        </span>
+                      </div>
+                      <div className="adlc-step-meta">
+                        <span>{formatAdlcState(st)}</span>
+                        {cfg && (
+                          <span className="agent-strip-model">
+                            {cfg.provider}/{cfg.model}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Matrix Filter Bar */}
+              <div className="saarang-toolbar">
+                <SegmentedControl
+                  label="Filter checklist rows"
+                  size="sm"
+                  value={matrixFilter}
+                  onChange={(v) => setMatrixFilter(v as 'all' | 'attention' | 'deterministic')}
+                >
+                  <SegmentedControlItem value="all" label="All checks" />
+                  <SegmentedControlItem value="deterministic" label="Deterministic only" />
+                  <SegmentedControlItem value="attention" label="Failed / Pending" />
+                </SegmentedControl>
+                <div className="saarang-toolbar-group">
+                  {focusedStage && (
+                    <Button
+                      label={`Showing ${getStageMeta(focusedStage).label} · Show all 6 agents`}
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => setFocusedStage(null)}
+                    />
+                  )}
+                  <Text color="secondary" size="sm">
+                    Click any stage card above to isolate its column · Esc returns to Pipelines
+                  </Text>
+                </div>
+              </div>
+
+              {/* Full-width Excel-style 6-Agent Sign-off Matrix */}
+              {matrix && filteredMatrixRows.length > 0 ? (
+                <div className="checklist-matrix-wrap">
+                  <table className="checklist-matrix-table">
+                    <thead>
+                      <tr>
+                        <th rowSpan={2} className="matrix-sticky-col">
+                          Requirement / Deterministic Check
+                        </th>
+                        {visibleAgents.map((agent) => {
+                          const meta = getStageMeta(agent);
+                          return (
+                            <th key={agent} colSpan={2}>
+                              <div className="matrix-agent-th">
+                                <span>{meta.label}</span>
+                                <span
+                                  className={`gate-pill gate-pill--${
+                                    meta.gateKind === 'Deterministic'
+                                      ? 'det'
+                                      : meta.gateKind === 'Human Gate'
+                                        ? 'human'
+                                        : 'agent'
+                                  }`}
+                                >
+                                  {meta.gateKind}
+                                </span>
+                              </div>
+                            </th>
+                          );
+                        })}
+                      </tr>
+                      <tr>
+                        {visibleAgents.map((agent) => (
+                          <FragmentCells key={agent} />
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredMatrixRows.map((row) => {
+                        const isOpen = expanded[row.id] ?? true;
+                        const hasChildren = (row.children || []).length > 0;
+                        return (
+                          <MatrixRowGroup
+                            key={row.id}
+                            row={row}
+                            agents={visibleAgents}
+                            isOpen={isOpen}
+                            hasChildren={hasChildren}
+                            onToggle={() =>
+                              setExpanded((prev) => ({ ...prev, [row.id]: !isOpen }))
+                            }
+                          />
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <EmptyState
+                  title={
+                    loadingRun
+                      ? 'Loading 6-agent sign-off checklist…'
+                      : matrix && matrix.rows.length > 0
+                        ? 'No checks match the active filter'
+                        : 'Checklist not generated yet'
+                  }
+                  description={
+                    loadingRun
+                      ? 'Fetching deterministic checks and agent evidence.'
+                      : matrix && matrix.rows.length > 0
+                        ? 'Switch back to All checks to inspect every requirement and deterministic verification case.'
+                        : 'Start the Execution Engine or wait for Architect to generate deterministic acceptance checks.'
+                  }
+                />
+              )}
+
+              {runData?.agent_work && runData.agent_work.length > 0 && (
+                <details>
+                  <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                    Agent execution trace ({runData.agent_work.length} steps)
+                  </summary>
+                  <div className="timeline" style={{ marginTop: 10 }}>
+                    {runData.agent_work.map((step, i) => (
+                      <div key={i} className="timeline-row">
+                        <span>
+                          <strong>{getStageMeta(step.stage || step.agent || 'Planner').label}</strong> · {step.kind} ({step.status})
+                        </span>
+                        <Text color="secondary" size="sm">
+                          {formatTimestamp(step.timestamp)}
+                        </Text>
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'Timeline' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {plannerTrace.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <Heading level={3}>Architect & pipeline trace</Heading>
+                  <div className="timeline">
+                    {plannerTrace.map((item) => (
+                      <div
+                        key={String(item.id)}
+                        className="timeline-row"
+                        data-trace-id={String(item.id)}
+                        data-run-id={item.run_id || ''}
+                      >
+                        {[
+                          formatTimestamp(item.timestamp),
+                          item.stage,
+                          item.task_id,
+                          item.attempt ? `Attempt ${item.attempt}` : null,
+                          item.status,
+                        ]
+                          .filter(Boolean)
+                          .join('  ·  ')}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <Heading level={3}>Lifecycle event journal ({jobEvents.length})</Heading>
+                {jobEvents.length === 0 ? (
+                  <EmptyState title="No lifecycle events yet" />
+                ) : (
+                  <div className="timeline">
+                    {jobEvents.map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="timeline-row"
+                        data-event-id={ev.id}
+                        data-kind={ev.kind}
+                        data-run-id={ev.run_id}
+                      >
+                        <span>
+                          <strong>{ev.stage}</strong> · {formatAdlcState(ev.kind)} ({ev.status}) · r{ev.revision}
+                        </span>
+                        <Text color="secondary" size="sm">
+                          {formatTimestamp(ev.created)}
+                        </Text>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'Diff' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="saarang-header-row">
+                <Heading level={3}>Candidate code diff</Heading>
+                <div className="saarang-toolbar-group">
+                  {diffFiles.length > 0 && (
+                    <Button label="Copy patch" size="sm" variant="secondary" onClick={handleCopyPatch} />
+                  )}
+                  <SegmentedControl
+                    label="Diff view mode"
+                    size="sm"
+                    value={diffMode}
+                    onChange={(v) => setDiffMode(v as 'unified' | 'split')}
+                  >
+                    <SegmentedControlItem value="unified" label="Unified" />
+                    <SegmentedControlItem value="split" label="Split" />
+                  </SegmentedControl>
+                </div>
+              </div>
+              {diffFiles.length > 1 && (
+                <div className="saarang-quick-chips">
+                  <Button
+                    label={`All files (${diffFiles.length})`}
+                    size="sm"
+                    variant={selectedDiffPath === null ? 'primary' : 'secondary'}
+                    onClick={() => setSelectedDiffPath(null)}
+                  />
+                  {diffFiles.map((f, idx) => {
+                    const filePath = f.path || `file-${idx + 1}.diff`;
+                    const stats = countDiffLines(f.patch);
+                    return (
+                      <Button
+                        key={filePath}
+                        label={`${filePath} (+${stats.add}/-${stats.del})`}
+                        size="sm"
+                        variant={selectedDiffPath === filePath ? 'primary' : 'secondary'}
+                        onClick={() => setSelectedDiffPath(filePath)}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+              {visibleDiffFiles.length === 0 ? (
+                <EmptyState
+                  title="No candidate diff recorded yet"
+                  description="Once Implementer produces a candidate patch in the sandbox, a syntax-highlighted Unified/Split diff appears here."
+                />
+              ) : (
+                visibleDiffFiles.map((file, idx) => (
+                  <CodeDiff
+                    key={file.path || idx}
+                    source={{ patch: file.patch, path: file.path }}
+                    viewMode={diffMode}
+                    hasLineNumbers
+                    inlineHighlight="word"
+                  />
+                ))
+              )}
+            </div>
+          )}
+
+          {activeTab === 'Evidence' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <MetadataList columns="multi" title="Deterministic verification evidence">
+                <MetadataListItem label="Outcome">
+                  {job.evidence?.passed ? 'Verified (All deterministic checks passed)' : formatAdlcState(job.state)}
+                </MetadataListItem>
+                <MetadataListItem label="Candidate digest">{job.evidence?.candidate || '—'}</MetadataListItem>
+                <MetadataListItem label="Code Reviewer note">{job.evidence?.review || '—'}</MetadataListItem>
+                <MetadataListItem label="Test command">{job.plan?.test_command || 'Sandboxed suite'}</MetadataListItem>
+              </MetadataList>
+              {job.evidence ? (
+                <pre className="saarang-pre">{JSON.stringify(job.evidence, null, 2)}</pre>
+              ) : (
+                <EmptyState
+                  title="No deterministic verification evidence yet"
+                  description="Cryptographic digest, before/after check outcomes, and sandbox exit codes appear once QA Verifier executes."
+                />
+              )}
+            </div>
+          )}
+
+          {activeTab === 'History' && (
+            <div className="timeline">
+              {jobEvents.length === 0 ? (
+                <EmptyState title="No audit history recorded" />
+              ) : (
+                jobEvents.map((ev) => (
+                  <div key={ev.id} className="timeline-row">
+                    <span>
+                      <strong>#{ev.id}</strong> · {formatAdlcState(ev.kind)} · {ev.stage}/{ev.status}
+                    </span>
+                    <Text color="secondary" size="sm">{formatTimestamp(ev.created)}</Text>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {activeTab === 'Dependency graph' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <Heading level={3}>Repository dependency graph</Heading>
+              {graphData && graphData.availability === 'available' ? (
+                <pre className="saarang-pre">{JSON.stringify(graphData, null, 2)}</pre>
+              ) : (
+                <EmptyState
+                  title="Dependency graph unavailable in Local Sandbox mode"
+                  description="Connect a Git repository with Graphify enabled to inspect live module dependency topology."
+                />
+              )}
+            </div>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function FragmentCells() {
+  return (
+    <>
+      <th>Status</th>
+      <th>Evidence / Note</th>
+    </>
+  );
+}
+
+function MatrixRowGroup({
+  row,
+  agents,
+  isOpen,
+  hasChildren,
+  onToggle,
+}: {
+  row: ChecklistMatrix['rows'][number];
+  agents: string[];
+  isOpen: boolean;
+  hasChildren: boolean;
+  onToggle: () => void;
+}) {
+  const parentKind = classifyCheckRow(row.id, row.label, false);
+  return (
+    <>
+      <tr className="matrix-parent-row">
+        <td className="matrix-sticky-col">
+          <div className="matrix-item-wrap">
+            {hasChildren ? (
+              <button
+                type="button"
+                className="matrix-toggle-btn"
+                aria-expanded={isOpen}
+                aria-label={`${isOpen ? 'Collapse' : 'Expand'} ${row.id}`}
+                onClick={onToggle}
+              >
+                {isOpen ? '▾' : '▸'}
+              </button>
+            ) : (
+              <span className="matrix-toggle-btn" aria-hidden="true">•</span>
+            )}
+            <div className="matrix-item-label" title={`${row.id} ${row.label}`}>
+              <span className="matrix-item-id">{row.id}</span>
+              {row.label}
+              <span
+                className={`check-kind-pill check-kind-pill--${
+                  parentKind === 'Deterministic' ? 'det' : parentKind === 'Policy Gate' ? 'policy' : 'spec'
+                }`}
+              >
+                {parentKind}
+              </span>
+            </div>
+          </div>
+        </td>
+        {agents.map((agent) => {
+          const cell = row.cells[agent] || { status: 'pending', comment: 'Not started yet' };
+          return <CellPair key={agent} status={cell.status} comment={cell.comment} />;
+        })}
+      </tr>
+      {isOpen &&
+        (row.children || []).map((child) => {
+          const childKind = classifyCheckRow(child.id, child.label, true);
+          return (
+            <tr key={child.id} className="matrix-child-row">
+              <td className="matrix-sticky-col">
+                <div className="matrix-item-wrap matrix-child-indent">
+                  <div className="matrix-item-label" title={`${child.id} ${child.label}`}>
+                    <span className="matrix-item-id">{child.id}</span>
+                    {child.label}
+                    <span
+                      className={`check-kind-pill check-kind-pill--${
+                        childKind === 'Deterministic' ? 'det' : 'policy'
+                      }`}
+                    >
+                      {childKind}
+                    </span>
+                  </div>
+                </div>
+              </td>
+              {agents.map((agent) => {
+                const cell = child.cells[agent] || { status: 'pending', comment: 'Not started yet' };
+                return <CellPair key={agent} status={cell.status} comment={cell.comment} />;
+              })}
+            </tr>
+          );
+        })}
+    </>
+  );
+}
+
+function CellPair({ status, comment }: { status: string; comment: string }) {
+  return (
+    <>
+      <td className="matrix-status-cell">
+        <StatusBadge status={status} />
+      </td>
+      <td className="matrix-comment-cell">{comment}</td>
+    </>
+  );
+}

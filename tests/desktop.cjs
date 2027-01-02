@@ -322,14 +322,15 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
   let browser;
   try {
     const [line] = await once(server.stdout, "data");
+    const legacyUrl = line.toString().trim().replace(/\/(?=#)/, "/legacy");
     browser = await chromium.launch();
-    await testReconnect(browser, line.toString().trim());
+    await testReconnect(browser, legacyUrl);
     const page = await browser.newPage({viewport: {width: 1200, height: 800}});
     page.setDefaultTimeout(6000);
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     const click = name => page.getByRole("button", {name, exact: true}).click();
-    await page.goto(line.toString().trim());
+    await page.goto(legacyUrl);
     await page.getByText("Runner · off").waitFor();
     await click("Linear");
     await click("Preview issues");

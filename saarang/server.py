@@ -20,8 +20,21 @@ from . import auth, governance, providers, telemetry
 from . import cloud, dashboard, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
-ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/app.css": ("app.css", "text/css")}
+ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/legacy": ("index.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/app.css": ("app.css", "text/css"),
+    "/astryx/app.js": ("astryx/app.js", "text/javascript"),
+    "/astryx/app.css": ("astryx/app.css", "text/css"),
+}
+
+FAVICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    b'<rect width="32" height="32" rx="8" fill="#1d4ed8"/>'
+    b'<text x="16" y="22" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif"'
+    b' font-size="18" font-weight="700" fill="#ffffff">S</text></svg>'
+)
 
 
 class Runner:
@@ -532,8 +545,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy",
-                         "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        )
         for header_name, header_val in (extra_headers or {}).items():
             self.send_header(header_name, header_val)
         self.end_headers()
@@ -592,10 +608,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(status, status=200 if status["ready"] else 503)
         if self.headers.get("Host") != self.server.host:
             return self.reply({"error": "Wrong host"}, 403)
+        if path in ("/favicon.ico", "/favicon.svg"):
+            return self.send_data(FAVICON_SVG, "image/svg+xml")
         if path in ASSETS:
             file, kind = ASSETS[path]
-            data = (Path(__file__).parent / "ui" / file).read_bytes()
-            return self.send_data(data, kind)
+            ui_root = Path(__file__).parent / "ui"
+            if path == "/" and (ui_root / "astryx" / "index.html").is_file():
+                file = "astryx/index.html"
+            target = ui_root / file
+            if not target.is_file():
+                return self.reply({"error": "Not found"}, 404)
+            return self.send_data(target.read_bytes(), kind)
         if not self._check_rate_limit():
             return
         principal = self.authenticate()
