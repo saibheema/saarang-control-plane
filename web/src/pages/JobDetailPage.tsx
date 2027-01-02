@@ -1026,7 +1026,36 @@ export function JobDetailPage({
             <AgentWork key={`${job.id}-${job.revision}`} job={job} run={runData} events={jobEvents}
               onDiff={() => onTabChange('Diff')} />
           )}
-          {(activeTab === 'Hawkeye' || activeTab === 'Drawit') && <IntegrationPreview name={activeTab} />}
+          {activeTab === 'Hawkeye' && <IntegrationPreview name={activeTab} />}
+          {activeTab === 'Drawit' && (() => {
+            if (runData?.source !== 'planner') return <IntegrationPreview name="Drawit" job={job} />;
+            type Artifact = NonNullable<JobRecord['drawit']>[number] & { task: string };
+            type Task = { task: string; current: Artifact | null; history: Artifact[] | null };
+            const run: DashboardRun & { drawit?: { tasks?: (Task | null)[] | null } | null } = runData;
+            const tasks = run.ticket === job.ticket && run.repository === job.repository &&
+              run.revision === job.revision && Array.isArray(run.drawit?.tasks)
+              ? run.drawit.tasks.filter((item): item is Task => typeof item?.task === 'string' && !!item.task.trim())
+              : [];
+            if (!tasks.length) {
+              return <IntegrationPreview name="Drawit" job={{ ...job, evidence: null, drawit: [] }} />;
+            }
+            return tasks.map(({ task, current, history }) => {
+              const matches = (item: Artifact | null): item is Artifact =>
+                !!item && item.run_id === run.run_id && item.revision === run.revision && item.task === task;
+              const artifact = matches(current) ? current : null;
+              const previous = Array.isArray(history) ? history.filter(matches) : [];
+              const previewJob: JobRecord = {
+                ...job,
+                attempt: artifact?.attempt ?? job.attempt,
+                evidence: { ...job.evidence, candidate: artifact?.candidate },
+                drawit: artifact ? [artifact, ...previous] : previous,
+              };
+              return <section key={`${run.run_id}-${task}`}>
+                <h3>{task}</h3>
+                <IntegrationPreview name="Drawit" job={previewJob} />
+              </section>;
+            });
+          })()}
 
           {activeTab === 'Checklist' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

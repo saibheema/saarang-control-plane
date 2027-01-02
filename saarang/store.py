@@ -12,7 +12,7 @@ import uuid
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cloud, configurables, fixture, intake_review, linear, project, publish
+from . import audit, cloud, configurables, fixture, intake_review, linear, project, publish
 from .store_cloud import CloudStoreMixin
 from .store_common import (
     Conflict,
@@ -32,7 +32,218 @@ from .store_linear import LinearStoreMixin
 from .store_publish import PublishStoreMixin
 from .story_release import StoryReleaseMixin
 
+DRAWIT_REVIEWER = "saarang-reviewer"
+DRAWIT_LIMIT = 10
+DRAWIT_BYTES = 131072
+DRAWIT_ERRORS = (ValueError, TypeError, KeyError, RuntimeError, OSError, OverflowError)
+
+audit.STAGES.update({
+    "drawit review": ("reviewer", "ready"),
+    "drawit review failed": ("reviewer", "failed"),
+    "drawit qa": ("tester", "ready"),
+    "drawit qa failed": ("tester", "failed"),
+})
+
+
+class _DrawitBuild:
+    """Keep local diagram records separate from model prompts and approval evidence."""
+
+    def __init__(self, store, row, token):
+        self.store = store
+        self.row = row
+        self.token = token
+        self.reference = None
+        self.record = None
+
+    def check_claim(self, db):
+        machine = self.store._machine(db)
+        current = find(db, self.row["id"])
+        if (self.store.stop_requested.is_set() or current["claim"] != self.token
+                or current["state"] != "building" or not current["executing"]
+                or current["generation"] != machine["generation"]
+                or any(current[key] != self.row[key] for key in ("ticket", "generation", "revision", "attempt"))):
+            raise Conflict("The Drawit build is no longer current")
+
+    @staticmethod
+    def identity(row, candidate, evidence):
+        run_id, revision, attempt, _, _ = audit.metadata(row, "building", None)
+        return {"run_id": run_id, "revision": revision, "attempt": attempt,
+                "candidate": candidate, "evidence": evidence, "reviewer": DRAWIT_REVIEWER}
+
+    @staticmethod
+    def bounded(record, identity):
+        if not isinstance(record, dict) or any(
+                key in record and encode(record[key]) != encode(value) for key, value in identity.items()):
+            raise ValueError("Invalid Drawit record identity")
+        text = encode({**record, **identity})
+        if len(text) > DRAWIT_BYTES:
+            raise ValueError("Drawit record exceeds the storage limit")
+        return project.read_json(text)
+
+    @staticmethod
+    def failed(identity):
+        return {**identity, "status": "failed"}
+
+    def review(self, sources, changes, candidate, evidence):
+        from . import drawit
+
+        patch = project.unified_patch(sources, changes)
+        if (not patch or project.patch_evidence(patch) != evidence
+                or project.candidate_digest(changes) != candidate):
+            raise Conflict("The Drawit patch or candidate changed")
+        identity = self.identity(self.row, candidate, evidence)
+        try:
+            record = self.bounded(drawit.review(dict(sources), dict(changes), **identity), identity)
+        except DRAWIT_ERRORS:
+            record = self.failed(identity)
+        reference = {**identity, "job_id": self.row["id"], "digest": digest(record)}
+        with self.store.transaction() as db:
+            self.check_claim(db)
+            db.execute("INSERT OR REPLACE INTO drawit_pending(job,record) VALUES (?,?)",
+                       (self.row["id"], encode(record)))
+            kind = "drawit review failed" if record.get("status") == "failed" else "drawit review"
+            event(db, self.row["id"], kind, reference)
+        self.reference = reference
+        return dict(reference)
+
+    def load_review(self, db):
+        item = db.execute("SELECT record FROM drawit_pending WHERE job=?", (self.row["id"],)).fetchone()
+        if not item or len(item["record"]) > DRAWIT_BYTES:
+            raise ValueError("Missing Drawit review")
+        record = project.read_json(item["record"])
+        if not isinstance(record, dict) or digest(record) != self.reference["digest"]:
+            raise ValueError("Drawit review digest changed")
+        return record
+
+    def qa(self, sources, changes, candidate, reference):
+        from . import drawit
+
+        if (self.reference is None or encode(reference) != encode(self.reference)
+                or candidate != self.reference["candidate"] or project.candidate_digest(changes) != candidate
+                or project.patch_evidence(project.unified_patch(sources, changes)) != self.reference["evidence"]):
+            raise Conflict("The Drawit review reference changed")
+        identity = self.identity(self.row, candidate, reference["evidence"])
+        context = {key: identity[key] for key in ("run_id", "revision", "attempt", "candidate")}
+        with self.store.transaction() as db:
+            self.check_claim(db)
+            try:
+                record = self.load_review(db)
+            except DRAWIT_ERRORS:
+                record = self.failed(identity)
+        if record.get("status") == "failed":
+            self.record = record
+            return
+        try:
+            checked = drawit.qa(record, dict(sources), dict(changes), **context)
+            self.record = self.bounded(checked, identity)
+        except DRAWIT_ERRORS:
+            self.record = self.failed(identity)
+
+    def __call__(self, phase, sources, changes, candidate, data):
+        with self.store.transaction() as db:
+            self.check_claim(db)
+        if phase == "review":
+            return self.review(sources, changes, candidate, data)
+        if phase == "qa":
+            return self.qa(sources, changes, candidate, data)
+        raise Conflict("Unknown Drawit phase")
+
+    def finish(self, db, result):
+        self.check_claim(db)
+        reference = self.reference
+        if reference is None:
+            return
+        job = self.row["id"]
+        identity = self.identity(self.row, reference["candidate"], reference["evidence"])
+        try:
+            self.load_review(db)
+            if (result.get("candidate") != identity["candidate"]
+                    or project.candidate_digest(result.get("changes")) != identity["candidate"]
+                    or not isinstance(result.get("diff"), str)
+                    or project.patch_evidence(result["diff"]) != identity["evidence"]):
+                raise ValueError("Drawit evidence changed")
+            record = self.bounded(self.record, identity)
+        except DRAWIT_ERRORS:
+            record = self.failed(identity)
+        final = {**identity, "job_id": job, "digest": digest(record)}
+        db.execute("DELETE FROM drawit_pending WHERE job=?", (job,))
+        db.execute("INSERT OR REPLACE INTO drawit_artifacts(job,revision,attempt,record,digest) "
+                   "VALUES (?,?,?,?,?)", (job, identity["revision"], identity["attempt"],
+                                         encode(record), final["digest"]))
+        db.execute("DELETE FROM drawit_artifacts WHERE job=? AND rowid NOT IN "
+                   "(SELECT rowid FROM drawit_artifacts WHERE job=? "
+                   "ORDER BY revision DESC,attempt DESC LIMIT ?)", (job, job, DRAWIT_LIMIT))
+        kind = "drawit qa failed" if record.get("status") == "failed" else "drawit qa"
+        event(db, job, kind, final)
+
+    @classmethod
+    def history(cls, db, job):
+        rows = db.execute(
+            "SELECT a.revision,a.attempt,a.record,a.digest,e.detail,e.run_id,e.created FROM drawit_artifacts a "
+            "JOIN events e ON e.id=(SELECT MAX(id) FROM events WHERE job=a.job AND revision=a.revision "
+            "AND attempt=a.attempt AND kind IN ('drawit qa','drawit qa failed')) "
+            "WHERE a.job=? AND (a.revision<? OR (a.revision=? AND a.attempt<=?)) "
+            "ORDER BY a.revision DESC,a.attempt DESC LIMIT ?",
+            (job["id"], job["revision"], job["revision"], job["attempt"], DRAWIT_LIMIT),
+        )
+        history = []
+        for item in rows:
+            reference = event_fields(item["detail"])
+            candidate = reference.get("candidate")
+            evidence = reference.get("evidence")
+            if (not isinstance(candidate, str) or not re.fullmatch(r"[0-9a-f]{64}", candidate)
+                    or not isinstance(evidence, str) or not re.fullmatch(r"diff:[0-9a-f]{64}", evidence)):
+                continue
+            attempt = {"ticket": job["ticket"], "revision": item["revision"], "attempt": item["attempt"]}
+            identity = cls.identity(attempt, candidate, evidence)
+            expected = {**identity, "job_id": job["id"], "digest": item["digest"]}
+            if (item["run_id"] != identity["run_id"] or encode(expected) != item["detail"]
+                    or not isinstance(item["digest"], str) or not re.fullmatch(r"[0-9a-f]{64}", item["digest"])):
+                continue
+            current = item["revision"] == job["revision"] and item["attempt"] == job["attempt"]
+            if current:
+                build = job.get("evidence") or {}
+                if (not isinstance(build, dict) or build.get("candidate") != candidate
+                        or not isinstance(build.get("diff"), str)
+                        or project.patch_evidence(build["diff"]) != evidence
+                        or project.candidate_digest(build.get("changes")) != candidate):
+                    continue
+            try:
+                if len(item["record"]) > DRAWIT_BYTES:
+                    raise ValueError("Oversized Drawit artifact")
+                record = project.read_json(item["record"])
+                if digest(record) != item["digest"]:
+                    raise ValueError("Drawit artifact digest changed")
+                from . import drawit
+
+                view = drawit.public(cls.bounded(record, identity))
+                if not isinstance(view, dict) or len(encode(view)) > DRAWIT_BYTES * 4:
+                    raise ValueError("Invalid Drawit public record")
+            except DRAWIT_ERRORS:
+                view = {"status": "failed"}
+            if view.get("status") == "failed":
+                created = view.get("created")
+                if type(created) not in (int, float) or not 0 < created < float("inf"):
+                    created = item["created"]
+                if type(created) not in (int, float) or not 0 < created < float("inf"):
+                    created = 0.0
+                view = {"sources": [], **view, "created": created,
+                        "reason": view.get("reason") or "Diagram validation failed"}
+                view.pop("svg", None)
+                view.pop("spec", None)
+            history.append({**view, **expected, "current": current})
+        return history
+
+
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS drawit_pending (
+    job INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE, record TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drawit_artifacts (
+    job INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL, attempt INTEGER NOT NULL, record TEXT NOT NULL, digest TEXT NOT NULL,
+    PRIMARY KEY(job, revision, attempt)
+);
 CREATE TABLE IF NOT EXISTS machine (
     id INTEGER PRIMARY KEY CHECK (id=1),
     mode TEXT NOT NULL, generation INTEGER NOT NULL, expires REAL NOT NULL, boot TEXT
@@ -768,6 +979,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                 return False
             remote = db.execute("SELECT 1 FROM cloud_jobs WHERE job=?", (row["id"],)).fetchone()
         usage = []
+        diagram = None
         try:
             if row["ticket"].startswith(("linear:", "story:")):
                 with self.transaction() as db:
@@ -843,7 +1055,14 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                     plan = json.loads(row["plan"])
                     if plan["repository"] != imported["repository"]:
                         raise Conflict("The plan references a different repository")
-                    result = project.build(ticket, plan, active, lock_fd, self.track_worker, reserve, progress)
+                    from . import drawit
+
+                    options = {}
+                    if drawit.enabled():
+                        diagram = _DrawitBuild(self, row, token)
+                        options["diagram"] = diagram
+                    result = project.build(ticket, plan, active, lock_fd, self.track_worker, reserve, progress,
+                                           **options)
                     state = "review" if result["passed"] else "failed"
             elif row["state"] == "planning":
                 result = fixture.plan(row["task"])
@@ -895,6 +1114,11 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                         key: result["graphify"][key] for key in ("commit", "nodes", "edges", "indexed_paths", "digest")
                     })
             else:
+                if diagram is not None and diagram.reference is not None:
+                    if (current["attempt"] != row["attempt"] or current["generation"] != row["generation"]
+                            or current["generation"] != self._machine(db)["generation"] or not current["executing"]):
+                        return False
+                    diagram.finish(db, result)
                 db.execute("UPDATE jobs SET evidence=? WHERE id=?", (detail, row["id"]))
             db.execute("UPDATE jobs SET state=?,claim=NULL WHERE id=?", (state, row["id"]))
             event(db, row["id"], state, result)
@@ -1314,6 +1538,10 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                     job["cloud"] = dict(dispatch)
                 for key in ("plan", "evidence"):
                     job[key] = json.loads(row[key]) if row[key] else None
+                if job["executor"] == "repository":
+                    diagrams = _DrawitBuild.history(db, job)
+                    if diagrams:
+                        job["drawit"] = diagrams
                 meta = self._job_meta(db, row["id"])
                 profile = self._profile(db, row["id"])
                 if profile.get("skills"):

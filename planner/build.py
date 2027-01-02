@@ -17,7 +17,7 @@ from typing import Literal, TypedDict
 
 from saarang import project
 
-from . import native_evidence
+from . import drawit_review, native_evidence
 from . import checklist, developer, images, impact, policy, reviewer, router, spec, tester, tools, versions
 from .memory import Memory
 from .trace import Trace, check_pause, finished_evidence
@@ -1200,6 +1200,7 @@ class Build:
                 AND status='passed'""", (self.run_id, task["task"], candidate))
             if {item["step"] for item in stages} != {"sandbox", "review_static", "review"}:
                 raise PermissionError("Missing task verification or review step")
+            drawit_review.verify(self.db, self.run_id, self.quality["tester"], task, files, scoped, review)
 
     def run_impact_regression(self, files):
         grants = self.quality["tester"]
