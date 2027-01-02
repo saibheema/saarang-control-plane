@@ -964,7 +964,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not guidance:
                     raise ValueError("Provide steering guidance")
                 with telemetry.tracer.start_span("adlc.steer", job_id=jid, actor=principal.subject):
-                    snap = runner.store.record_run_note(
+                    runner.store.record_run_note(
                         jid, "steered", "operator", "accepted",
                         {"actor": principal.subject, "guidance": guidance[:2000]},
                     )
