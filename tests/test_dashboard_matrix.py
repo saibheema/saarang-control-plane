@@ -107,6 +107,35 @@ class DashboardMatrixTests(unittest.TestCase):
         self.assertEqual(row["children"][0]["cells"]["Tester"]["status"], "failed")
         self.assertEqual(row["cells"]["Delivery"]["status"], "na")
 
+    def test_generation_timeout_is_a_failed_developer_step(self):
+        job = {"id": 1, "task": "Check labels", "state": "failed", "attempt": 2,
+               "plan": {"expected_checks": ["label"]}, "evidence": {"error": "Developer timed out"}}
+        events = [{"job": 1, "kind": "approved", "attempt": 2},
+                  {"job": 1, "kind": "verification check", "attempt": 2,
+                   "detail": {"case": "label", "phase": "baseline", "passed": False}}]
+        run = dashboard.project([job], events)["runs"][0]
+        cells = run["checklist_matrix"]["rows"][0]["cells"]
+        self.assertEqual(cells["Developer"]["status"], "failed")
+        self.assertEqual(cells["Code Review"]["status"], "na")
+        self.assertEqual(run["check_summary"]["passed"], 0)
+        check = next(item for item in run["checklist"] if item["label"] == "label")
+        self.assertEqual(check["reason"], "baseline failed")
+
+    def test_retry_separates_current_checks_and_approval_from_previous_attempt(self):
+        job = {"id": 1, "task": "Check labels", "state": "building", "attempt": 2,
+               "plan": {"expected_checks": ["one", "two"]}}
+        events = [{"job": 1, "kind": "approved", "attempt": 1},
+                  {"job": 1, "kind": "verification check", "attempt": 1,
+                   "detail": {"case": "two", "phase": "candidate", "passed": True}},
+                  {"job": 1, "kind": "verification check", "attempt": 2,
+                   "detail": {"case": "one", "phase": "candidate", "passed": True}}]
+        run = dashboard.project([job], events)["runs"][0]
+        cells = run["checklist_matrix"]["rows"][0]["cells"]
+        self.assertEqual(cells["Plan Review"]["status"], "pending")
+        self.assertEqual(cells["Tester"]["status"], "running")
+        self.assertEqual(run["check_summary"]["passed"], 1)
+        self.assertEqual(len(run["agent_work"]), 3)
+
     def test_project_queued_job_emits_all_pending_matrix(self):
         jobs = [{
             "id": 201,

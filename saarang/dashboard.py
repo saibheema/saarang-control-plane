@@ -102,7 +102,9 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     })
 
     # 2. Plan Review / Human approval gate
-    approved = any(e.get("kind") == "approved" for e in job_events) and state not in ("design", "blocked", "queued")
+    approved = any(e.get("kind") == "approved" for e in job_events) and state not in (
+        "design", "blocked", "queued", "planning"
+    )
     awaiting_approval = state in ("design", "blocked") and not plan_question
     items.append({
         "id": "APPROVE",
@@ -116,13 +118,16 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     diff_text = evidence.get("diff") or ""
     diff_lines = sum(1 for ln in diff_text.splitlines() if ln.startswith(("+", "-")) and not ln.startswith(("+++", "---")))
     cand_short = (evidence.get("candidate") or "")[:10]
-    dev_detail = f"candidate {cand_short} ({diff_lines} diff lines)" if evidence else "not built yet"
+    built = bool(diff_text or cand_short or evidence.get("after"))
+    dev_detail = f"candidate {cand_short} ({diff_lines} diff lines)" if built else (
+        evidence.get("error") or "not built yet"
+    )
     if role_model("developer"):
         dev_detail = f"{role_model('developer')} · {dev_detail}"
     items.append({
         "id": "DEV",
         "label": "Candidate implementation",
-        "status": "running" if state == "building" else ("passed" if evidence else (
+        "status": "running" if state == "building" else ("passed" if built else (
             "failed" if state in ("failed", "rejected", "interrupted") and approved else "pending"
         )),
         "role": "developer",
@@ -148,6 +153,17 @@ def _sqlite_checklist(job, job_events, agent_config=None):
     # 5. Tester checks (every individual verification case)
     after_checks = (evidence.get("after") or {}).get("checks")
     before_checks = (evidence.get("before") or {}).get("checks")
+    # Progress events describe the current build. Only saved evidence can sign off a run.
+    progress = {}
+    if state == "building" or (state == "failed" and not built):
+        for event in sorted(job_events, key=lambda item: item.get("id", 0)):
+            if event.get("kind") == "building":
+                progress.clear()
+            if event.get("kind") == "verification check":
+                detail = event.get("detail") or {}
+                if (isinstance(detail, dict) and detail.get("phase") in ("baseline", "candidate")
+                        and isinstance(detail.get("case"), str)):
+                    progress[detail["phase"], detail.get("case")] = detail.get("passed")
     if isinstance(after_checks, dict):
         check_names = list(plan.get("expected_checks") or plan.get("checks") or [])
         check_names.extend(name for name in after_checks if name not in check_names)
@@ -171,6 +187,14 @@ def _sqlite_checklist(job, job_events, agent_config=None):
             if status == "passed" and check_status(before_val) == "failed":
                 before_note = "baseline failed → candidate passed"
             reason = f"{role_model('tester')} · {before_note}" if role_model("tester") else before_note
+        elif ("candidate", name) in progress:
+            result = progress["candidate", name]
+            status = "running" if result is None else check_status(result)
+            reason = "candidate " + status
+        elif ("baseline", name) in progress:
+            result = progress["baseline", name]
+            status = "pending"
+            reason = "baseline " + ("running" if result is None else check_status(result))
         elif before_val is not None:
             status = "pending"
             reason = "baseline recorded"
@@ -624,7 +648,8 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
             if e.get("revision") in (None, revision)
         ]
         run_id = next((e.get("run_id") for e in job_events if e.get("run_id")), f"job-{job_id}-r{revision}")
-        checklist = _sqlite_checklist(job_row, job_events, agent_config=agent_config)
+        current_events = [e for e in job_events if e.get("attempt") in (None, job_row.get("attempt", 1))]
+        checklist = _sqlite_checklist(job_row, current_events, agent_config=agent_config)
         stages = _sqlite_stages(job_row, checklist)
 
         agent_work = [
