@@ -87,6 +87,32 @@ class V03ServerIntegrationTests(unittest.TestCase):
         with urlrequest.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
+    def test_scoped_assignments_are_inherited_pinned_and_revision_checked(self):
+        for repo in ("acme/web", "acme/api"):
+            self._req("POST", "/workspaces", {
+                "repository": repo, "org": "acme", "division": "engineering", "project": "store",
+            })
+        _, config = self._req("GET", "/configurables")
+        scopes = {entry["name"]: entry["id"] for entry in config["scopes"]}
+        change = {"scope": scopes["engineering"], "agent": "planner", "name": "ui_testing",
+                  "action": "assign", "revision": config["revision"]}
+        _, saved = self._req("POST", "/configurables", change)
+        with self.assertRaises(urlerror.HTTPError) as stale:
+            self._req("POST", "/configurables", {**change, "action": "deny"})
+        self.assertEqual(stale.exception.code, 409)
+        stale.exception.close()
+        _, first = self._req("POST", "/file", {"repository": "acme/web", "task": "Update labels"})
+        self.assertIn("ui_testing", first["jobs"][0]["assigned_skills"])
+        self._req("POST", "/configurables", {
+            **change, "scope": scopes["acme/web"], "action": "deny", "revision": saved["revision"],
+        })
+        _, second = self._req("POST", "/file", {"repository": "acme/web", "task": "Update formatting"})
+        self.assertNotIn("assigned_skills", second["jobs"][0])
+        self.assertIn("ui_testing", second["jobs"][1]["assigned_skills"])
+        workspaces = {ws["repository"]: ws for ws in second["workspaces"]}
+        self.assertEqual(workspaces["acme/api"]["skills"], ["ui_testing"])
+        self.assertEqual(workspaces["acme/web"]["skills"], [])
+
     def test_indexed_target_routes_to_repository_planning(self):
         from unittest.mock import patch
 

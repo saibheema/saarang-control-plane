@@ -7,16 +7,10 @@ import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Text } from '@astryxdesign/core/Text';
 import { Tooltip } from '@astryxdesign/core/Tooltip';
-import { ADLC_STAGES, formatAdlcState, formatTicketId, getStageMeta } from '../adlc';
+import { ADLC_STAGES, formatAdlcState, formatTicketId, getStageMeta, storySummary } from '../adlc';
 import { apiRequest, downloadTextFile, fetchDashboard, formatTimestamp } from '../api';
 import { StageDot, StatusBadge } from '../components/StatusBadge';
 import type { DashboardPayload, DashboardRun, JobRecord, SnapshotData } from '../types';
-
-function storySummary(task: string): string {
-  const title = task.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() || 'Untitled story';
-  const characters = Array.from(title);
-  return characters.length > 120 ? `${characters.slice(0, 119).join('')}…` : title;
-}
 
 function runLabel(run: DashboardRun): string {
   return run.job_id != null ? `Run #${run.job_id}` : run.run_id.slice(0, 8);

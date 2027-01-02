@@ -28,6 +28,7 @@ export default defineConfig({
       '/snapshot': 'http://127.0.0.1:8080',
       '/runs': 'http://127.0.0.1:8080',
       '/agents': 'http://127.0.0.1:8080',
+      '/configurables': 'http://127.0.0.1:8080',
       '/file': 'http://127.0.0.1:8080',
       '/power': 'http://127.0.0.1:8080',
       '/act': 'http://127.0.0.1:8080',

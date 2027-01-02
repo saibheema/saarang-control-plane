@@ -226,6 +226,7 @@ class LinearStoreMixin:
                     db.execute("DELETE FROM publications WHERE job=?", (current["id"],))
                     db.execute("UPDATE jobs SET pr=NULL WHERE id=?", (current["id"],))
             job = self._file(task, identity, revision, None, "linear", "local", db)
+            self._pin_profile(db, job, repository)
             db.execute("INSERT INTO linear_inputs VALUES (?,?,?,?)",
                        (job, revision, repository, encode(vars(ticket))))
             link_creation(job)

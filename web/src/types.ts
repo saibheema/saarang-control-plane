@@ -6,10 +6,14 @@ export type PageId =
   | 'Job'
   | 'Linear'
   | 'Agents'
+  | 'Configurables'
   | 'System';
 
 export type JobTabId =
   | 'Checklist'
+  | 'Agent Work'
+  | 'Hawkeye'
+  | 'Drawit'
   | 'Timeline'
   | 'Diff'
   | 'Evidence'
@@ -32,6 +36,7 @@ export interface JobEvent {
 }
 
 export interface JobPlan {
+  assigned_skills?: string[];
   change?: string;
   question?: string;
   branch?: string;
@@ -49,15 +54,24 @@ export interface JobPlan {
 }
 
 export interface JobEvidence {
+  critic?: string;
+  error?: string;
+  changes?: Record<string, string>;
   passed?: boolean;
   diff?: string;
   review?: string;
   candidate?: string;
   base?: string;
-  before?: { checks?: Record<string, boolean> | boolean[]; exit?: number };
-  after?: { checks?: Record<string, boolean> | boolean[]; exit?: number };
+  before?: Verification;
+  after?: Verification;
   usage?: { input_tokens?: number; output_tokens?: number };
   cost?: number | null;
+}
+
+export interface Verification {
+  checks?: Record<string, boolean> | boolean[];
+  exit?: number;
+  output?: string;
 }
 
 export interface JobRecord {
@@ -220,6 +234,7 @@ export interface ParallelPoolStatus {
 }
 
 export interface WorkspaceEntry {
+  skills?: string[];
   id: string;
   org: string;
   division?: string | null;
@@ -277,6 +292,20 @@ export interface AnalyticsPayload {
 }
 
 export interface DashboardRun {
+  attempt?: number;
+  approved_by?: string | null;
+  work?: {
+    commit?: string;
+    sources?: string[];
+    goal?: string;
+    problem?: string;
+    solution?: string;
+    requirements?: { id: string; statement: string; source: string }[];
+    decisions?: { choice: string; rationale: string; source: string }[];
+    tasks?: { id: string; action: string; files: string[]; steps: string[]; deliverable: string }[];
+    acceptance?: { id: string; given: string; when: string; expect: string; test_file: string; test_case: string }[];
+    findings?: { stage: string; message: string }[];
+  };
   run_id: string;
   source: string;
   job_id?: number | null;

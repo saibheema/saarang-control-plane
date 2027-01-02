@@ -469,7 +469,10 @@ def _planner_agent_work(steps):
 
 def _planner_stage_rows(steps):
     buckets = {name: [] for name in STAGES}
+    latest = {}
     for step in steps:
+        latest[step["step"], step.get("task_id")] = step
+    for step in latest.values():
         stage = _STAGE_MAP.get(step["step"])
         if stage:
             buckets[stage].append(step)
@@ -486,12 +489,13 @@ def _planner_stage_rows(steps):
             status = "failed"
         elif "waiting" in statuses:
             status = "waiting"
-        elif all(s == "passed" for s in statuses):
+        elif all(s in ("passed", "scheduled") for s in statuses) and "passed" in statuses:
             status = "passed"
         else:
             status = statuses[-1]
-        starts = [e["started_at"] for e in entries if e.get("started_at")]
-        ends = [e["finished_at"] for e in entries if e.get("finished_at")]
+        history = [step for step in steps if _STAGE_MAP.get(step["step"]) == name]
+        starts = [e["started_at"] for e in history if e.get("started_at")]
+        ends = [e["finished_at"] for e in history if e.get("finished_at")]
         elapsed = None
         if starts and ends and status != "running":
             try:
@@ -516,6 +520,7 @@ def _planner_checklist(spec, steps):
             if step["status"] == "passed":
                 for cid in details.get("acceptance_ids") or []:
                     passed_ids.add(cid)
+                    failed_ids.discard(cid)
             for cid in details.get("failed_check_ids") or []:
                 failed_ids.add(cid)
         review_ledger = details.get("checklist_review")
@@ -543,6 +548,45 @@ def _planner_checklist(spec, steps):
     return items
 
 
+def _planner_work(spec, steps):
+    """Expose the approved document and bounded findings, without raw prompts or step payloads."""
+    work = {key: spec[key] for key in ("goal", "problem", "solution") if isinstance(spec.get(key), str)}
+    if spec.get("source") == "github" and isinstance(spec.get("commit"), str):
+        work["commit"] = spec["commit"]
+    work["sources"] = sorted({path for task in spec.get("tasks") or [] if isinstance(task, dict)
+                              for path in [*(task.get("files") or []), *(task.get("read_files") or [])]
+                              if isinstance(path, str)})
+    for key, fields in (
+        ("requirements", ("id", "statement", "source")),
+        ("decisions", ("choice", "rationale", "source")),
+        ("tasks", ("id", "action", "files", "steps", "deliverable")),
+        ("acceptance", ("id", "given", "when", "expect", "test_file", "test_case")),
+    ):
+        work[key] = [{field: item.get(field) for field in fields} for item in spec.get(key) or []
+                     if isinstance(item, dict)]
+    findings = []
+    for step in steps:
+        stage = _STAGE_MAP.get(step.get("step"))
+        if stage not in ("Developer", "Code Review", "Tester"):
+            continue
+        details = step.get("details") or {}
+        for failure in (details.get("diagnostic") or {}).get("failures") or []:
+            if isinstance(failure, dict) and failure.get("kind"):
+                message = str(failure["kind"]).replace("_", " ")
+                if failure.get("line"):
+                    message += f" · line {failure['line']}"
+                findings.append({"stage": stage, "message": message})
+        for finding in details.get("findings") or []:
+            if isinstance(finding, dict):
+                message = finding.get("defect") or finding.get("message") or finding.get("description")
+                if isinstance(message, str):
+                    if finding.get("path") and finding.get("line"):
+                        message = f"{finding['path']}:{finding['line']} · {message}"
+                    findings.append({"stage": stage, "message": message})
+    work["findings"] = findings
+    return work
+
+
 def project_planner_run(row, steps, agent_config=None, *, repository='', linked_job=None):
     stages = _planner_stage_rows(steps)
     checklist = _planner_checklist_from_row(row, steps)
@@ -553,6 +597,7 @@ def project_planner_run(row, steps, agent_config=None, *, repository='', linked_
     run_state = row.get("status") or row.get("state") or "pending"
     run = {
         "source": "planner",
+        "work": _planner_work(row.get("spec") or {}, steps),
         "run_id": row.get("id") or row.get("run_id"),
         "job_id": (linked_job or {}).get("id") if linked_job else None,
         "ticket": ticket,
@@ -590,10 +635,23 @@ def read_planner_runs(scope, jobs):
             return []
         grants = policy.resolve(db, scope, repo_row["repository"])
         policy.require(grants, "trace", "script")
+        # The planner stores timestamps on steps and publication state on delivery_runs.
+        # Match Timeline's latest-step selector for each intake revision.
         run_rows = db.execute("""
-            SELECT id, request_id, revision, status, paused, approved_by, spec,
-                   created_at::text AS created_at, updated_at::text AS updated_at
-            FROM planner_runs WHERE scope=%s ORDER BY updated_at DESC LIMIT 200
+            WITH activity AS (
+                SELECT r.id, r.request_id, r.revision, min(s.started_at) AS started,
+                       max(coalesce(s.finished_at,s.started_at)) AS updated, max(s.id) AS last_step
+                FROM planner_runs r JOIN planner_steps s ON s.run_id=r.id
+                WHERE r.scope=%s GROUP BY r.id
+            ), current_runs AS (
+                SELECT DISTINCT ON (request_id,revision) * FROM activity
+                ORDER BY request_id,revision,last_step DESC
+            )
+            SELECT r.id, r.request_id, r.revision, d.status, r.paused, r.approved_by, r.spec,
+                   a.started::text AS created_at, a.updated::text AS updated_at
+            FROM current_runs a JOIN planner_runs r ON r.id=a.id
+            LEFT JOIN delivery_runs d ON d.run_id=r.id
+            ORDER BY a.last_step DESC LIMIT 200
         """, (scope,)).fetchall()
         # Single batched query for all steps across runs (eliminates N+1 per-run queries).
         run_ids = [row["id"] for row in run_rows]
@@ -608,6 +666,9 @@ def read_planner_runs(scope, jobs):
                 steps_by_run.setdefault(step["run_id"], []).append(step)
         for row in run_rows:
             linked = jobs_by_ticket.get(row["request_id"])
+            if linked and (linked.get("repository") != repo_row["repository"]
+                           or linked.get("revision") != row["revision"]):
+                linked = None
             run = project_planner_run(
                 row,
                 steps_by_run.get(row["id"], []),

@@ -19,6 +19,48 @@ from .workflow_fixture import DRAFT, EDITS, REPO, WorkflowFixture
 
 
 class Lifecycle(WorkflowFixture):
+    def test_catalog_skill_is_registered_before_it_is_granted(self):
+        from saarang import auth, configurables
+
+        admin = auth.Principal("operator", "admin", "test")
+        data = configurables.configure(self.store, "repo", admin)
+        data = configurables.configure(self.store, "repo", admin, {
+            "action": "create_skill", "revision": data["revision"],
+            "yaml": "name: edge-cases\ninstructions: |-\n  Check boundary conditions.",
+        })
+        grants = policy.resolve(self.db, "repo", REPO)
+        self.assertNotIn("edge-cases", grants["grants"])
+        configurables.configure(self.store, "repo", admin, {
+            "action": "assign", "scope": "project", "name": "edge-cases", "agent": "planner",
+            "stages": ["all"], "revision": data["revision"],
+        })
+        grants = policy.resolve(self.db, "repo", REPO)
+        self.assertIn("edge-cases", policy.route(policy.Request(kind="feature"), grants)["skills"])
+        self.assertEqual(policy.require(grants, "edge-cases", "skill"), "Check boundary conditions.")
+
+    def test_configurables_write_versioned_grants_to_the_bound_lineage(self):
+        from saarang import auth, configurables
+
+        admin = auth.Principal("operator", "admin", "test")
+        data = configurables.configure(self.store, "repo", admin)
+        capability = next(item for item in data["catalog"] if item["name"] == "review_api")
+        assignment = {"scope": "project", "name": "review_api", "agent": "reviewer", "action": "assign",
+                      "version": capability["versions"][0], "stages": ["api"], "revision": data["revision"]}
+        saved = configurables.configure(self.store, "repo", admin, assignment)
+        resolved = policy.resolve(self.db, "repo", REPO, agent="reviewer")
+        self.assertEqual(resolved["grants"]["review_api"]["version"], assignment["version"])
+        self.assertIn({"capability": "review_api", "stage": "api"}, resolved["skills"])
+        with self.assertRaises(ValueError):
+            configurables.configure(self.store, "repo", admin, {
+                **assignment, "revision": saved["revision"], "scope": "unrelated",
+            })
+        configurables.configure(self.store, "repo", admin, {
+            **assignment, "revision": saved["revision"], "action": "reset",
+        })
+        resolved = policy.resolve(self.db, "repo", REPO, agent="reviewer")
+        self.assertEqual(resolved["skills"], [])
+        self.assertTrue(resolved["grants"]["review_api"]["enabled"])
+
     def test_event_stream_resumes_within_the_current_ticket(self):
         from saarang.server import create_server
         self.plan()
@@ -131,6 +173,14 @@ class Lifecycle(WorkflowFixture):
         history = self.trace()
         self.assertEqual(history["run_id"], build["run_id"])
         self.assert_inventory(history)
+        from saarang import dashboard
+        runs = dashboard.read_planner_runs("repo", self.store.snapshot()["jobs"])
+        self.assertEqual([run["run_id"] for run in runs], [history["run_id"]])
+        self.assertEqual(runs[0]["job_id"], self.job)
+        self.assertEqual(runs[0]["state"], "merged")
+        self.assertEqual(runs[0]["work"]["acceptance"][0]["id"], "A1")
+        self.assertEqual(runs[0]["status"], "passed")
+        self.assertTrue(any(event["status"] == "failed" for event in runs[0]["agent_work"]))
         if os.getenv("SAARANG_TEST_BROWSER"):
             # Observe terminal delivery before the replay adds newer build steps.
             self.browser()

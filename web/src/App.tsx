@@ -16,6 +16,7 @@ import { neutralTheme } from '@astryxdesign/theme-neutral/built';
 import { ApiError, apiRequest, fetchSnapshot, getToken, isInboxJob, setToken } from './api';
 import { StageDot } from './components/StatusBadge';
 import { AgentsPage } from './pages/AgentsPage';
+import { ConfigurablesPage } from './pages/ConfigurablesPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { HomePage, type CreateRunOptions } from './pages/HomePage';
 import { JobDetailPage } from './pages/JobDetailPage';
@@ -285,6 +286,7 @@ export function App() {
       { id: 'nav-appr', group: 'Navigate', label: `Approvals (${inboxCount} pending gates)`, run: () => setPage('Approvals') },
       { id: 'nav-runs', group: 'Navigate', label: 'Runs — Work queue (List / Board)', run: () => setPage('Runs') },
       { id: 'nav-agents', group: 'Navigate', label: 'Agents — 6-stage ADLC roster & model routing', run: () => setPage('Agents') },
+      { id: 'nav-configurables', group: 'Navigate', label: 'Configurables — Workspace skills, scripts & tools', run: () => setPage('Configurables') },
       { id: 'nav-sys', group: 'Navigate', label: 'System — Health, Token Spend & Audit Stream', run: () => setPage('System') },
       { id: 'act-theme', group: 'Actions', label: `Switch theme (current: ${themeMode})`, run: cycleTheme },
     ];
@@ -442,6 +444,7 @@ export function App() {
 
       <SideNavSection title="Platform">
         <SideNavItem label="Agents" isSelected={page === 'Agents'} onClick={() => setPage('Agents')} />
+        <SideNavItem label="Configurables" isSelected={page === 'Configurables'} onClick={() => setPage('Configurables')} />
         <SideNavItem label="System" isSelected={page === 'System'} onClick={() => setPage('System')} />
       </SideNavSection>
     </SideNav>
@@ -588,6 +591,9 @@ export function App() {
             />
           ) : page === 'Agents' ? (
             <AgentsPage data={data} onSaved={() => loadSnapshot(false)} />
+          ) : page === 'Configurables' ? (
+            <ConfigurablesPage data={data} repository={activeWorkspace || data.repository}
+              onSaved={() => loadSnapshot(false)} onNavigate={setPage} />
           ) : page === 'System' ? (
             <SystemPage
               data={data}

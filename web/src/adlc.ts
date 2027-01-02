@@ -1,5 +1,11 @@
 import type { DashboardRun, JobRecord } from './types';
 
+export function storySummary(task: string): string {
+  const title = task.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() || 'Untitled story';
+  const characters = Array.from(title);
+  return characters.length > 120 ? `${characters.slice(0, 119).join('')}…` : title;
+}
+
 export function jobSignoffStatus(job: JobRecord, run?: DashboardRun | null): string {
   if (job.state !== 'draft' && job.state !== 'complete') return job.state;
   return run?.status || 'pending';

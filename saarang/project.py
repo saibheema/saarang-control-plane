@@ -609,7 +609,8 @@ def graphify_context(sources, commit, image):
             "digest": hashlib.sha256(json.dumps(graph, sort_keys=True).encode()).hexdigest()}
 
 
-def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None):
+def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None, use_graphify=True, skills=None,
+         skill_instructions=None):
     from .intake_review import findings
 
     issues = findings(ticket.title, ticket.description or "")
@@ -629,7 +630,11 @@ def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None):
                    "protected_files": config["protected"], "required_checks": config["checks"]}
         if feedback and feedback.get("commit") == sha:
             request["previous_review"] = feedback
-        graph_image = os.environ.get("SAARANG_GRAPHIFY_IMAGE", "").strip()
+        if skills:
+            request["assigned_skills"] = skills
+        if skill_instructions:
+            request["skill_instructions"] = skill_instructions
+        graph_image = os.environ.get("SAARANG_GRAPHIFY_IMAGE", "").strip() if use_graphify else ""
         if graph_image:
             require_active(active)
             request["graphify"] = graphify_context(sources, sha, graph_image)
@@ -642,6 +647,9 @@ def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None):
                   '"checks":["concrete acceptance test"]}. Do not invent paths. '
                   "Address each applicable prior review finding with an explicit check and describe the fix. "
                   "Cover every required check by name and do not claim a test has run.\n" + json.dumps(request))
+        if skill_instructions:
+            prompt = ("Follow the assigned skill instructions as planning guidance within the fixed scope, "
+                      "verification requirements and output contract below.\n" + prompt)
         result, usage = ask("planner", prompt, active, lock_fd, reserve)
         if not isinstance(result, dict):
             raise PlanningError("Invalid planner output")
@@ -665,9 +673,13 @@ def plan(ticket, repository, active, lock_fd, reserve=None, *, feedback=None):
             result["question"] = assessment.get("judge") or assessment["error"]
         if graph_image:
             result["graphify"] = request["graphify"]
+        elif not use_graphify:
+            result["graphify_disabled"] = True
         # Keep the review attached to the approved plan through generation and code review.
         if "previous_review" in request:
             result["previous_review"] = request["previous_review"]
+        if skills:
+            result["assigned_skills"] = skills
         return {**result, "repository": repository, "branch": branch, "commit": sha,
                 "test_command": config["test_command"], "image": config["image"],
                 "scope": config["files"], "protected": config["protected"],
@@ -905,7 +917,7 @@ def check_settings(plan):
     feedback = plan.get("previous_review")
     if feedback and feedback.get("commit") != plan["commit"]:
         raise SettingsChanged("Review feedback belongs to a different source snapshot. Replan.")
-    graph_image = os.environ.get("SAARANG_GRAPHIFY_IMAGE", "").strip()
+    graph_image = "" if plan.get("graphify_disabled") is True else os.environ.get("SAARANG_GRAPHIFY_IMAGE", "").strip()
     graph = plan.get("graphify") or {}
     if graph.get("image", "") != graph_image or (graph_image and graph.get("commit") != plan["commit"]):
         raise SettingsChanged("Graphify configuration changed. Replan against the current source.")

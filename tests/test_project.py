@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from saarang import fixture, linear, project
+from saarang import auth, configurables, fixture, linear, project
 from saarang.store import Conflict, Store
 
 
@@ -85,6 +85,38 @@ class RepositoryWorkflow(unittest.TestCase):
             self.assertIn("credentials", result["question"])
             model.assert_not_called()
             context.assert_not_called()
+
+    def test_catalog_skill_reaches_only_new_assigned_repository_plans(self):
+        admin = auth.Principal("operator", "admin", "test")
+        data = configurables.configure(self.store, None, admin)
+        yaml = "name: label-edges\ninstructions: |-\n  Check whitespace boundaries.\n  Cite labels.py."
+        create = {"action": "create_skill", "yaml": yaml, "revision": data["revision"]}
+        for invalid in (yaml + "\nname: other", yaml.replace("  Cite", "Cite"), yaml.replace("label-edges", "a/b")):
+            with self.assertRaises(ValueError):
+                configurables.configure(self.store, None, admin, {**create, "yaml": invalid})
+        data = configurables.configure(self.store, None, admin, create)
+        self.assertFalse(data["bindings"])
+        with self.assertRaises(Conflict):
+            configurables.configure(self.store, None, admin, {**create, "revision": data["revision"]})
+        repo = next(s for s in data["scopes"] if s["name"] == self.repository)
+        configurables.configure(self.store, None, admin, {
+            "action": "assign", "agent": "planner", "scope": repo["id"], "name": "label-edges",
+            "revision": data["revision"],
+        })
+        job = self.store.file_story(str(uuid.uuid4()), self.repository, fixture.TASK, "Trim and case-fold labels")
+        jobs = self.store.snapshot()["jobs"]
+        self.assertNotIn("assigned_skills", jobs[1])
+        self.assertEqual(jobs[0]["assigned_skills"], ["label-edges"])
+        generation = self.store.power("on")
+        with patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "github", side_effect=self.responses * 2), \
+                patch.object(project, "model", side_effect=[(self.plan, {}), *self.reviews] * 2) as model:
+            for _ in range(2):
+                self.assertTrue(self.store.run_claim(self.store.claim(generation, "repository")))
+        self.assertNotIn("Check whitespace boundaries", model.call_args_list[0].args[0])
+        self.assertIn("Check whitespace boundaries", model.call_args_list[3].args[0])
+        self.assertEqual(self.store.snapshot()["jobs"][0]["id"], job)
+        self.assertEqual(self.store.snapshot()["jobs"][0]["plan"]["assigned_skills"], ["label-edges"])
 
     def test_repository_plan_is_pinned_and_never_uses_demo(self):
         generation = self.store.power("on")

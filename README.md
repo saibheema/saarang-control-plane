@@ -137,6 +137,7 @@ Point a GitHub repository webhook to `POST /webhooks/github` (set `SAARANG_GITHU
 | `GET /runs/dashboard`, `GET /analytics` | Runs dashboard projection, stage latency waterfall, cost/PR & OTel spans |
 | `GET /policy/adlc`, `GET /twins` | Active `saarang.yaml` policy, tier profiles & Digital Twin compose manifest |
 | `GET /workspaces`, `POST /workspaces` | Register/list multi-repo workspaces (`Org → [Division] → [Project] → Repo`) |
+| `GET /configurables`, `POST /configurables` | Inspect assignments, create YAML skills and manage scoped settings |
 | `POST /file`, `POST /act`, `POST /plan/edit` | Create repo-targeted runs, approve with directions, or edit Plan Gate scope |
 | `POST /steer`, `POST /consult`, `POST /diff/comment` | Live operator steering, Architect Q&A & line-level diff review comments |
 | `POST /refinery/run`, `GET /runs/conflicts` | Speculative merge queue & same-repo branch conflict clean-merge guide |
@@ -144,6 +145,25 @@ Point a GitHub repository webhook to `POST /webhooks/github` (set `SAARANG_GITHU
 | `POST /webhooks/github`, `POST /runs/compare` | Zero-touch GitHub webhook daemon & Multi-Model Compare Arena |
 
 ---
+
+## Create a catalog skill
+
+Open **Configurables → Catalog → New skill** as an administrator. The editor starts with this example.
+
+```yaml
+name: acceptance-edge-cases
+instructions: |-
+  Identify one boundary case and one invalid input for the proposed change.
+  Cite the source file that establishes the current behavior.
+  Describe the expected outcome for each case in the acceptance criteria.
+```
+
+Use a unique name of up to 128 letters, numbers, hyphens or underscores. Use a two-space indented block
+for instructions. The portable editor accepts `|` and `|-` and limits the definition to 16,000 characters.
+
+Select **Create skill**, then drag the skill onto a scope or select it from the catalog. Confirm the
+assignment. Local repository runs capture the assigned instructions when filed. In the native planner,
+select the agent and routing stages. New skills start at version 1 and default to the **all** stage.
 
 ## Quick Start
 

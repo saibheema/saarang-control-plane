@@ -12,7 +12,7 @@ import uuid
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-from . import cloud, fixture, intake_review, linear, project, publish
+from . import cloud, configurables, fixture, intake_review, linear, project, publish
 from .store_cloud import CloudStoreMixin
 from .store_common import (
     Conflict,
@@ -420,8 +420,17 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
             db.execute("INSERT OR IGNORE INTO stories VALUES (?,?)", (job, repository))
             if db.execute("SELECT repository FROM stories WHERE job=?", (job,)).fetchone()[0] != repository:
                 raise Conflict("This story belongs to another repository")
+            self._pin_profile(db, job, repository)
             return job
 
+    def _pin_profile(self, db, job, repository):
+        self._ensure_kv_table(db)
+        key = f"job_profile:{job}"
+        if db.execute("SELECT 1 FROM saarang_kv WHERE k=?", (key,)).fetchone():
+            return
+        profile = configurables.local_profile(db, self, repository)
+        profile.pop("test_command", None)
+        db.execute("INSERT INTO saarang_kv VALUES (?,?)", (key, encode(profile)))
 
     def _file(self, task, ticket, revision, delivery, source, executor, transaction=None, *, author=None, target=None):
         task = task.strip()
@@ -480,6 +489,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                     db.execute("INSERT OR REPLACE INTO job_authors VALUES(?, ?)", (job, author))
                 if target:
                     self._set_job_target(db, job, **target)
+                    if source != "story" and target.get("repository"):
+                        self._pin_profile(db, job, str(target["repository"]).strip())
             if delivery:
                 db.execute("INSERT INTO deliveries VALUES (?,?,?,?)", (source, delivery, job, fingerprint))
             return job
@@ -761,6 +772,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
             if row["ticket"].startswith(("linear:", "story:")):
                 with self.transaction() as db:
                     imported = self.repository_input(db, row)
+                    profile = self._profile(db, row["id"])
                     feedback = None
                     if row["state"] == "planning" and row["attempt"] > 1:
                         previous = db.execute(
@@ -819,6 +831,12 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                         result = {"question": f"Configure {imported['repository']} as the execution repository and retry."}
                     else:
                         options = {"feedback": feedback} if feedback else {}
+                        if profile.get("skills"):
+                            options["skills"] = profile["skills"]
+                        if profile.get("instructions"):
+                            options["skill_instructions"] = profile["instructions"]
+                        if profile.get("graphify") is False:
+                            options["use_graphify"] = False
                         result = project.plan(ticket, imported["repository"], active, lock_fd, reserve, **options)
                     state = "blocked" if "question" in result else "design"
                 else:
@@ -1297,6 +1315,9 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
                 for key in ("plan", "evidence"):
                     job[key] = json.loads(row[key]) if row[key] else None
                 meta = self._job_meta(db, row["id"])
+                profile = self._profile(db, row["id"])
+                if profile.get("skills"):
+                    job["assigned_skills"] = profile["skills"]
                 if meta.get("repository") and not job.get("repository"):
                     job["repository"] = meta["repository"]
                 for key in ("branch", "tier"):
@@ -1397,13 +1418,18 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
         db.execute("CREATE TABLE IF NOT EXISTS saarang_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
 
     def list_workspaces(self):
-        from .workspaces import merge_indexed_workspaces
-
         with self.transaction() as db:
             self._ensure_kv_table(db)
-            row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
-            manual = json.loads(row["v"]) if row else []
-            return merge_indexed_workspaces(manual, self._repository_indexes(db))
+            if db.execute("SELECT 1 FROM saarang_kv WHERE k=?", (configurables.KEY,)).fetchone():
+                return configurables.workspace_defaults(db, self)
+            return self._workspaces(db)
+
+    def _workspaces(self, db):
+        from .workspaces import merge_indexed_workspaces
+
+        row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
+        manual = json.loads(row["v"]) if row else []
+        return merge_indexed_workspaces(manual, self._repository_indexes(db))
 
     @staticmethod
     def _repository_indexes(db):
@@ -1427,18 +1453,21 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
             event(db, None, "repository indexed", index)
 
     def save_workspace_entry(self, entry):
+        with self.transaction() as db:
+            return self._save_workspace_entry(db, entry)
+
+    def _save_workspace_entry(self, db, entry):
         from . import workspaces
 
         validated = workspaces.validate_workspace(entry)
-        with self.transaction() as db:
-            self._ensure_kv_table(db)
-            row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
-            items = json.loads(row["v"]) if row else []
-            items = [item for item in items if item.get("id") != validated["id"]]
-            items.append(validated)
-            db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('workspaces_v02', ?)", (encode(items),))
-            event(db, None, "workspace_registered", {"workspace": validated["id"], "lineage": validated["lineage"]})
-            return items
+        self._ensure_kv_table(db)
+        row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
+        items = json.loads(row["v"]) if row else []
+        items = [item for item in items if item.get("id") != validated["id"]]
+        items.append(validated)
+        db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('workspaces_v02', ?)", (encode(items),))
+        event(db, None, "workspace_registered", {"workspace": validated["id"], "lineage": validated["lineage"]})
+        return items
 
     def delete_workspace_entry(self, ws_id):
         with self.transaction() as db:
@@ -1450,9 +1479,17 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin, StoryReleaseMi
 
     @staticmethod
     def _job_meta(db, job_id):
+        return Store._job_value(db, f"job_meta:{job_id}")
+
+    @staticmethod
+    def _profile(db, job_id):
+        return Store._job_value(db, f"job_profile:{job_id}")
+
+    @staticmethod
+    def _job_value(db, key):
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='saarang_kv'").fetchone():
             return {}
-        row = db.execute("SELECT v FROM saarang_kv WHERE k=?", (f"job_meta:{job_id}",)).fetchone()
+        row = db.execute("SELECT v FROM saarang_kv WHERE k=?", (key,)).fetchone()
         return json.loads(row["v"]) if row else {}
 
     def set_job_target(self, job_id, **target):
