@@ -247,6 +247,17 @@ For an interrupted Docker create, Saarang checks the daemon, worker name and uni
 
 Recovery uses one 30-second startup budget for Docker inspection, cleanup and the worker lock. If a create returns an ID before ownership can be verified, the journal retains that ID until the original daemon confirms the matching container. Numeric comparisons distinguish JSON integers from decimals. Passing results establish behavior for the configured cases.
 
+## Drawit (optional)
+
+To enable diagrams, a trusted administrator installs a local checkout of [Drawit](https://github.com/saibheema/drawit) (MIT) at commit `5d30b841863c9f81bb2c1016513667e85470253c` and sets `SAARANG_DRAWIT_ROOT` to its absolute checkout root. Node.js v25.5 was tested with permission flags. Leave the variable unset to skip diagrams.
+
+The reviewer performs bounded, code-only inspection of approved files and the actual candidate diff in the local process. It uses no third-party services and runs no tests. The tester uses Drawit's local `renderSpec` and SVG export. Python and JavaScript/TypeScript changes with recognizable declarations and calls are supported. Unsupported input may produce no diagram.
+
+1. Open **Pipelines**, select a run, and open the **Drawit** tab. For the current revision, inspect the reviewer evidence, candidate diagram, and source paths.
+2. Review earlier attempts and check for a **Failed** state or **Missing** diagram.
+
+Diagrams are optional and do not change verification or review gates.
+
 ## Draft PR pilot
 
 Direct stories use the signed-in GitHub CLI account on the runner. The release gate verifies the approved patch and base, creates a branch and an open PR, and displays its link. While the runner is on, it checks the exact PR head and requests a merge only after GitHub checks pass and the branch is mergeable. The account needs repository write access. Configure `SAARANG_REQUIRED_CI` for specific required checks. A failed check or missing access leaves the PR open. **Recheck GitHub release** revalidates a pending release. For a previously accepted patch, review the full existing PR and enter its URL followed by `@` and its full head SHA to approve that exact PR.

@@ -6,7 +6,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from saarang import project
 
-from . import checklist, impact, policy, tools
+from . import checklist, drawit_review, impact, policy, tools
 from .assertions import has_assertion
 from .memory import Memory
 from .trace import Trace
@@ -244,6 +244,7 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
             assigned = {c["id"] for c in handoff["checks"]}
             if len({policy.digest(item) for item in findings}) != len(findings):
                 step.finish("blocked", "duplicate_review_finding")
+                drawit_review.capture(db, run_id, task, step, source, edits, model.name, blocked=True)
                 raise PermissionError("Duplicate independent review finding")
             if any((f.check_id is not None and f.check_id not in assigned) or
                    (receipt.get("browser") and (not f.check_id or f.issue == "other"))
@@ -272,13 +273,16 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
                     step.details["checklist_review"] = audit
                     preserve_rejection(step, findings)
                     if step.reason in ("repeated_review_finding", "unscoped_review_finding"):
+                        drawit_review.capture(db, run_id, task, step, source, edits, model.name, blocked=True)
                         return {"findings": findings, "retry": False, "model": model.name}
                 step.finish("blocked", "changes_required")
+                drawit_review.capture(db, run_id, task, step, source, edits, model.name, blocked=True)
                 return {"findings": findings, "retry": False, "model": model.name}
             evidence = [item.model_dump() for item in verdict.impact_evidence]
             if not impact.validate_review(evidence, impact_review, edits):
                 step.finish("blocked" if retry else "failed", "incomplete_impact_evidence")
                 if retry:
+                    drawit_review.capture(db, run_id, task, step, source, edits, model.name, blocked=True)
                     return {"findings": [], "retry": False, "impact_blocked": True}
                 return {"retry": True, "correction": {
                     "reason": "Supply one grounded source citation per path and all assigned producer variant IDs."}}
@@ -296,6 +300,7 @@ def review(db, run_id, grants, skill, versions, handoff, source, edits, receipt,
                     for row in evidence for item in row["variants"] if item["outcome"] == "not_applicable"
                 ][:128]
                 step.details["checklist_review"] = audit
+            drawit_review.capture(db, run_id, task, step, source, edits, model.name)
             return {"findings": [], "retry": False, "model": model.name, "impact_receipt": proof}
 
     graph = StateGraph(State)

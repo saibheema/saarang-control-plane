@@ -669,12 +669,25 @@ def read_planner_runs(scope, jobs):
             if linked and (linked.get("repository") != repo_row["repository"]
                            or linked.get("revision") != row["revision"]):
                 linked = None
+            steps = steps_by_run.get(row["id"], [])
             run = project_planner_run(
                 row,
-                steps_by_run.get(row["id"], []),
+                [step for step in steps if step["step"] != "test_drawit"],
                 repository=repo_row["repository"],
                 linked_job=linked,
             )
+            has_review = any(step["step"] == "review" and step["details"].get("drawit_digest")
+                             for step in steps)
+            try:
+                from planner import drawit_review
+
+                with db.transaction():
+                    diagrams = drawit_review.project(db, row, steps)
+                if has_review or diagrams["tasks"]:
+                    run["drawit"] = diagrams
+            except Exception:
+                if has_review:
+                    run["drawit"] = {"tasks": []}
             runs.append(run)
     return runs
 
