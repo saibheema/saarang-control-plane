@@ -62,6 +62,19 @@ class TesterTests(unittest.TestCase):
         self.assertFalse(tester.accepts(case, {"job_id": 41, "extra": True}))
         self.assertTrue(tester.accepts(case, {"job_id": 41}))
 
+    def test_python_driver_uses_matches_fields_and_respects_exact_flag(self):
+        case = tester.AcceptanceCase(
+            check_id="AC-1", name="subset_with_sentinel", driver="python",
+            inputs={"module": "saarang.dashboard", "function": "project", "args": [], "kwargs": {}},
+            expected={"runs": [{"why": "__nonempty_str__"}]},
+            exact=False, defect="Blank why string", wrong_output={"runs": [{"why": ""}]},
+        )
+        self.assertTrue(tester.accepts(case, {"summary": {"total": 1}, "runs": [{"why": "waiting", "extra": 1}]}))
+        self.assertFalse(tester.accepts(case, {"summary": {"total": 1}, "runs": [{"why": "   "}]}))
+        case.exact = True
+        self.assertFalse(tester.accepts(case, {"summary": {"total": 1}, "runs": [{"why": "waiting"}]}))
+        self.assertTrue(tester.accepts(case, {"runs": [{"why": "waiting"}]}))
+
     def test_negative_control_must_fail_the_actual_comparison(self):
         handoff = {"checks": [{"id": "A1", "test_file": "test.py"}], "read_paths": ["saarang/ui/app.js"]}
         case = tester.AcceptanceCase(check_id="A1", name="identity", driver="serializer",
