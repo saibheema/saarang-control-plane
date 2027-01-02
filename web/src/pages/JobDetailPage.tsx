@@ -109,13 +109,28 @@ export function JobDetailPage({
   const [selectedDiffPath, setSelectedDiffPath] = useState<string | null>(null);
   const [replanOpen, setReplanOpen] = useState(false);
   const [replanText, setReplanText] = useState(job.task);
+  const [activeTool, setActiveTool] = useState<'none' | 'steer' | 'plan' | 'compare' | 'heal'>('none');
+  const [steerText, setSteerText] = useState('');
+  const [planChangeText, setPlanChangeText] = useState(job.plan?.change || '');
+  const [planFilesText, setPlanFilesText] = useState((job.plan?.files || []).join(', '));
+  const [planChecksText, setPlanChecksText] = useState((job.plan?.checks || []).join('\n'));
+  const [healLogText, setHealLogText] = useState('');
+  const [compareResult, setCompareResult] = useState<Record<string, unknown> | null>(null);
+  const [diffCommentFile, setDiffCommentFile] = useState('');
+  const [diffCommentLine, setDiffCommentLine] = useState('1');
+  const [diffCommentBody, setDiffCommentBody] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [graphData, setGraphData] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
     setReplanText(job.task);
+    setPlanChangeText(job.plan?.change || '');
+    setPlanFilesText((job.plan?.files || []).join(', '));
+    setPlanChecksText((job.plan?.checks || []).join('\n'));
     setFocusedStage(null);
     setSelectedDiffPath(null);
+    setActiveTool('none');
+    setCompareResult(null);
   }, [job.id, job.task]);
 
   useEffect(() => {
@@ -250,6 +265,91 @@ export function JobDetailPage({
     }
   }
 
+  async function handleSteerSubmit() {
+    if (!steerText.trim()) return;
+    setBusyAction('steer');
+    try {
+      await apiRequest('/steer', { body: { id: job.id, guidance: steerText.trim() } });
+      setSteerText('');
+      setActiveTool('none');
+      flashCopy('Steering recorded');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handlePlanEditSubmit() {
+    setBusyAction('plan_edit');
+    try {
+      await apiRequest('/plan/edit', {
+        body: {
+          id: job.id,
+          approval: job.approval,
+          updates: {
+            change: planChangeText.trim(),
+            files: planFilesText.split(',').map((s) => s.trim()).filter(Boolean),
+            checks: planChecksText.split('\n').map((s) => s.trim()).filter(Boolean),
+          },
+        },
+      });
+      setActiveTool('none');
+      flashCopy('Plan updated');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCompareModels() {
+    setBusyAction('compare');
+    try {
+      const res = await apiRequest<Record<string, unknown>>('/runs/compare', {
+        body: {
+          id: job.id,
+          baseline: { provider: 'copilot', model: 'gemini-4-neon' },
+          challenger: { provider: 'codex', model: 'gpt-6.1-terra' },
+        },
+      });
+      setCompareResult(res);
+      setActiveTool('compare');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleSelfHealCi() {
+    if (!healLogText.trim()) return;
+    setBusyAction('ci_heal');
+    try {
+      await apiRequest('/ci/heal', {
+        body: { id: job.id, approval: job.approval, failure_log: healLogText.trim() },
+      });
+      setHealLogText('');
+      setActiveTool('none');
+      flashCopy('CI self-heal queued');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDiffCommentSubmit() {
+    if (!diffCommentBody.trim()) return;
+    setBusyAction('diff_comment');
+    try {
+      await apiRequest('/diff/comment', {
+        body: {
+          id: job.id,
+          file: diffCommentFile || diffFiles[0]?.path || 'diff',
+          line: Number(diffCommentLine) || 1,
+          body: diffCommentBody.trim(),
+        },
+      });
+      setDiffCommentBody('');
+      flashCopy('Diff comment saved');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   const matrix: ChecklistMatrix | undefined = runData?.checklist_matrix;
   const allAgents = matrix?.agents || ADLC_STAGES.map((s) => s.key);
   const visibleAgents = focusedStage ? allAgents.filter((a) => a === focusedStage) : allAgents;
@@ -312,6 +412,12 @@ export function JobDetailPage({
             </Breadcrumbs>
             <div className="saarang-toolbar-group">
               <Badge variant="neutral" label={formatTicketId(job.ticket, job.id)} />
+              {runData?.tier && (
+                <Badge
+                  variant={runData.tier === 'T2' ? 'warning' : 'info'}
+                  label={`${runData.tier} · ${runData.tier_name || ''}`.trim()}
+                />
+              )}
               <StatusBadge status={job.state} />
               <Text color="secondary" size="sm">
                 Rev {job.revision} · Attempt {job.attempt}
@@ -394,9 +500,164 @@ export function JobDetailPage({
               {(job.evidence?.diff || (job.story && job.state === 'complete')) && (
                 <Button label="Download patch" variant="secondary" size="sm" onClick={handleDownloadPatch} />
               )}
+              <Button
+                label="Steer"
+                variant="secondary"
+                size="sm"
+                onClick={() => setActiveTool((t) => (t === 'steer' ? 'none' : 'steer'))}
+              />
+              {['design', 'blocked', 'held'].includes(job.state) && (
+                <Button
+                  label="Edit plan"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setActiveTool((t) => (t === 'plan' ? 'none' : 'plan'))}
+                />
+              )}
+              {['failed', 'draft'].includes(job.state) && (
+                <Button
+                  label="Self-heal CI"
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setActiveTool((t) => (t === 'heal' ? 'none' : 'heal'))}
+                />
+              )}
+              <Button
+                label="Compare models"
+                variant="ghost"
+                size="sm"
+                isLoading={busyAction === 'compare'}
+                onClick={handleCompareModels}
+              />
               <Button label="Export JSON" variant="secondary" size="sm" onClick={handleExportJson} />
             </div>
           </div>
+
+          {runData?.branch_conflicts?.has_conflicts && (
+            <Banner
+              status="warning"
+              title={`Same-repo branch conflict detected with ${runData.branch_conflicts.conflict_count} parallel run(s)`}
+              description={runData.branch_conflicts.conflicts
+                .map(
+                  (c) =>
+                    `Overlaps Run #${c.other_job_id} (${c.other_branch}) on: ${c.overlapping_files.join(', ')}. Recommended merge order: Run #${c.merge_order.join(' → #')}.`,
+                )
+                .join(' ')}
+              endContent={
+                <Button
+                  label="Copy merge guide"
+                  size="sm"
+                  variant="secondary"
+                  onClick={async () => {
+                    const md = runData.branch_conflicts?.pr_comment_markdown || '';
+                    try {
+                      await navigator.clipboard.writeText(md);
+                      flashCopy('Merge guide copied');
+                    } catch {
+                      downloadTextFile(`saarang-run-${job.id}-merge-guide.md`, md, 'text/markdown');
+                      flashCopy('Merge guide downloaded');
+                    }
+                  }}
+                />
+              }
+            />
+          )}
+
+          {activeTool === 'steer' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <textarea
+                aria-label="Live operator steering guidance"
+                className="saarang-textarea"
+                rows={2}
+                placeholder="Inject live guidance for the next agent step without restarting the run…"
+                value={steerText}
+                onChange={(e) => setSteerText(e.target.value)}
+              />
+              <div className="saarang-toolbar-group" style={{ justifyContent: 'flex-end' }}>
+                <Button label="Cancel" size="sm" variant="ghost" onClick={() => setActiveTool('none')} />
+                <Button
+                  label="Send steering"
+                  size="sm"
+                  variant="primary"
+                  isLoading={busyAction === 'steer'}
+                  onClick={handleSteerSubmit}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeTool === 'plan' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <Text size="sm" color="secondary">Edit Plan Gate scope & deterministic acceptance checks:</Text>
+              <input
+                aria-label="Plan summary"
+                className="saarang-search-input"
+                style={{ width: '100%' }}
+                value={planChangeText}
+                onChange={(e) => setPlanChangeText(e.target.value)}
+                placeholder="Plan change summary"
+              />
+              <input
+                aria-label="Scoped files"
+                className="saarang-search-input"
+                style={{ width: '100%' }}
+                value={planFilesText}
+                onChange={(e) => setPlanFilesText(e.target.value)}
+                placeholder="Comma-separated file paths"
+              />
+              <textarea
+                aria-label="Deterministic checks"
+                className="saarang-textarea"
+                rows={3}
+                value={planChecksText}
+                onChange={(e) => setPlanChecksText(e.target.value)}
+                placeholder="One deterministic verification check per line"
+              />
+              <div className="saarang-toolbar-group" style={{ justifyContent: 'flex-end' }}>
+                <Button label="Cancel" size="sm" variant="ghost" onClick={() => setActiveTool('none')} />
+                <Button
+                  label="Save plan edits"
+                  size="sm"
+                  variant="primary"
+                  isLoading={busyAction === 'plan_edit'}
+                  onClick={handlePlanEditSubmit}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeTool === 'heal' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <textarea
+                aria-label="CI failure log"
+                className="saarang-textarea"
+                rows={3}
+                placeholder="Paste failing CI log excerpt (bounded to max 2 self-heal attempts)…"
+                value={healLogText}
+                onChange={(e) => setHealLogText(e.target.value)}
+              />
+              <div className="saarang-toolbar-group" style={{ justifyContent: 'flex-end' }}>
+                <Button label="Cancel" size="sm" variant="ghost" onClick={() => setActiveTool('none')} />
+                <Button
+                  label="Run bounded CI heal"
+                  size="sm"
+                  variant="primary"
+                  isLoading={busyAction === 'ci_heal'}
+                  onClick={handleSelfHealCi}
+                />
+              </div>
+            </div>
+          )}
+
+          {activeTool === 'compare' && compareResult && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div className="saarang-header-row">
+                <Text size="sm"><strong>Multi-Model Compare Arena</strong></Text>
+                <Button label="Close" size="sm" variant="ghost" onClick={() => setActiveTool('none')} />
+              </div>
+              <pre className="saarang-pre">{JSON.stringify(compareResult, null, 2)}</pre>
+            </div>
+          )}
 
           {job.plan?.question && (
             <Banner
@@ -810,15 +1071,55 @@ export function JobDetailPage({
                   description="Once Implementer produces a candidate patch in the sandbox, a syntax-highlighted Unified/Split diff appears here."
                 />
               ) : (
-                visibleDiffFiles.map((file, idx) => (
-                  <CodeDiff
-                    key={file.path || idx}
-                    source={{ patch: file.patch, path: file.path }}
-                    viewMode={diffMode}
-                    hasLineNumbers
-                    inlineHighlight="word"
-                  />
-                ))
+                <>
+                  {visibleDiffFiles.map((file, idx) => (
+                    <CodeDiff
+                      key={file.path || idx}
+                      source={{ patch: file.patch, path: file.path }}
+                      viewMode={diffMode}
+                      hasLineNumbers
+                      inlineHighlight="word"
+                    />
+                  ))}
+                  <Card padding={3} elevation="none">
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <Text size="sm"><strong>Add inline code-review comment</strong></Text>
+                      <div className="saarang-toolbar-group">
+                        <input
+                          aria-label="Comment file"
+                          className="saarang-search-input"
+                          placeholder={diffFiles[0]?.path || 'path/to/file.py'}
+                          value={diffCommentFile}
+                          onChange={(e) => setDiffCommentFile(e.target.value)}
+                        />
+                        <input
+                          aria-label="Comment line"
+                          className="saarang-search-input"
+                          style={{ width: 90 }}
+                          type="number"
+                          min={1}
+                          value={diffCommentLine}
+                          onChange={(e) => setDiffCommentLine(e.target.value)}
+                        />
+                        <input
+                          aria-label="Review comment"
+                          className="saarang-search-input"
+                          style={{ flex: 1, minWidth: 240 }}
+                          placeholder="Request a line-specific fix for Implementer…"
+                          value={diffCommentBody}
+                          onChange={(e) => setDiffCommentBody(e.target.value)}
+                        />
+                        <Button
+                          label="Add comment"
+                          size="sm"
+                          variant="primary"
+                          isLoading={busyAction === 'diff_comment'}
+                          onClick={handleDiffCommentSubmit}
+                        />
+                      </div>
+                    </div>
+                  </Card>
+                </>
               )}
             </div>
           )}

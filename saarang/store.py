@@ -1222,3 +1222,102 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     "event_cursor": latest, "events_since": matched, "ci_enabled": bool(policy), "ci_error": ci_error,
                     "pending_creations": pending_creations, "linear_retries": retries,
                     "linear_retry_ids": retry_ids, "linear_team": linear.configured_team()}
+
+    def file_job(self, task, ticket=None, executor="local"):
+        """Convenience wrapper returning updated snapshot after filing a task."""
+        self.file(task, ticket=ticket, executor=executor)
+        return self.snapshot()
+
+    def record_run_note(self, job_id, kind, stage, status, detail=None):
+        """Record a structured v0.2 ADLC event (steer, consult, diff_comment, conflict, compare)."""
+        with self.transaction() as db:
+            row = find(db, int(job_id))
+            event(db, row["id"], kind, {"stage": stage, "status": status, **(detail or {})})
+        return self.snapshot()
+
+    def edit_plan(self, job_id, expected, updates):
+        """Interactive Plan Gate editor: update bounded plan fields under optimistic approval guard."""
+        if not isinstance(updates, dict):
+            raise ValueError("Plan updates must be a JSON object")
+        with self.dispatch_lock, self.transaction() as db:
+            machine = self._machine(db)
+            row = find(db, int(job_id))
+            if row["state"] not in ("design", "blocked", "held"):
+                raise Conflict(f"Cannot edit plan while run is {row['state']}")
+            if expected and approval(row, machine["generation"]) != expected:
+                raise Conflict("Run changed; refresh before editing plan")
+            plan = json.loads(row["plan"]) if row["plan"] else {}
+            if "change" in updates and isinstance(updates["change"], str):
+                plan["change"] = updates["change"].strip()
+            if "files" in updates and isinstance(updates["files"], list):
+                plan["files"] = [str(f).strip() for f in updates["files"] if str(f).strip()]
+            if "checks" in updates and isinstance(updates["checks"], list):
+                plan["checks"] = [str(c).strip() for c in updates["checks"] if str(c).strip()]
+            if "test_command" in updates and isinstance(updates["test_command"], str):
+                plan["test_command"] = updates["test_command"].strip()
+            if "tier" in updates and updates["tier"] in ("T0", "T1", "T2", "T3"):
+                plan["tier"] = updates["tier"]
+            db.execute("UPDATE jobs SET plan=?, nonce=? WHERE id=?",
+                       (encode(plan), uuid.uuid4().hex, row["id"]))
+            event(db, row["id"], "plan_edited", {"fields": sorted(updates.keys())})
+        return self.snapshot()
+
+    def ci_heal_job(self, job_id, expected, failure_log, max_attempts=2):
+        """Trigger a bounded self-healing CI iteration (strictly capped at max_attempts)."""
+        log_text = str(failure_log or "").strip()
+        if not log_text:
+            raise ValueError("Provide the CI failure log to heal")
+        cap = max(1, min(3, int(max_attempts)))
+        with self.dispatch_lock, self.transaction() as db:
+            machine = self._machine(db)
+            row = find(db, int(job_id))
+            if expected and approval(row, machine["generation"]) != expected:
+                raise Conflict("Run changed; refresh before starting CI self-heal")
+            if row["state"] not in ("failed", "draft", "review", "complete"):
+                raise Conflict(f"Cannot self-heal CI from state {row['state']}")
+            prior = db.execute(
+                "SELECT count(*) FROM events WHERE job=? AND kind='ci_heal'", (row["id"],)
+            ).fetchone()[0]
+            if prior >= cap:
+                raise Conflict(f"CI self-heal limit reached ({cap}/{cap} attempts); human intervention required")
+            plan = json.loads(row["plan"]) if row["plan"] else {}
+            plan["ci_failure_context"] = log_text[:4000]
+            db.execute(
+                "UPDATE jobs SET state='approved', attempt=attempt+1, plan=?, nonce=? WHERE id=?",
+                (encode(plan), uuid.uuid4().hex, row["id"]),
+            )
+            event(db, row["id"], "ci_heal", {
+                "attempt": prior + 1, "max_attempts": cap, "failure_excerpt": log_text[:500],
+            })
+        return self.snapshot()
+
+    def _ensure_kv_table(self, db):
+        db.execute("CREATE TABLE IF NOT EXISTS saarang_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+
+    def list_workspaces(self):
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
+            return json.loads(row["v"]) if row else []
+
+    def save_workspace_entry(self, entry):
+        from . import workspaces
+
+        validated = workspaces.validate_workspace(entry)
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
+            items = json.loads(row["v"]) if row else []
+            items = [item for item in items if item.get("id") != validated["id"]]
+            items.append(validated)
+            db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('workspaces_v02', ?)", (encode(items),))
+            event(db, None, "workspace_registered", {"workspace": validated["id"], "lineage": validated["lineage"]})
+            return items
+
+    def delete_workspace_entry(self, ws_id):
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
+            items = [item for item in (json.loads(row["v"]) if row else []) if item.get("id") != ws_id]
+            db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('workspaces_v02', ?)", (encode(items),))
+            return items

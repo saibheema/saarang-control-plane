@@ -2,6 +2,7 @@
 from . import runtime
 import json
 import os
+import queue
 import re
 import secrets
 import signal
@@ -16,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import auth, governance, providers, telemetry
+from . import __version__, adlc_policy, auth, governance, parallel, providers, skill_packs, telemetry, workspaces
 from . import cloud, dashboard, fixture, inbox, kube, linear, project, publish, workspace
 from .store import Conflict, Store
 
@@ -35,6 +36,39 @@ FAVICON_SVG = (
     b'<text x="16" y="22" text-anchor="middle" font-family="system-ui,-apple-system,sans-serif"'
     b' font-size="18" font-weight="700" fill="#ffffff">S</text></svg>'
 )
+
+
+class LiveEventHub:
+    """Thread-safe zero-dependency SSE broadcaster for live ADLC stage logs & updates."""
+
+    def __init__(self, max_queue=64):
+        self._lock = threading.Lock()
+        self._subscribers = set()
+        self._max_queue = max_queue
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=self._max_queue)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_name, payload):
+        frame = (event_name, json.dumps(payload, separators=(",", ":"), default=str))
+        with self._lock:
+            targets = list(self._subscribers)
+        for q in targets:
+            try:
+                q.put_nowait(frame)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(frame)
+                except queue.Empty:
+                    pass
 
 
 class Runner:
@@ -111,10 +145,26 @@ class Runner:
         self.linear_lock = threading.Lock()
         self.sync_wake = threading.Event()
         self.sync_fault = None
+        self.live_hub = LiveEventHub()
+        self.adlc_policy = adlc_policy.load_policy()
+        self.run_pool = parallel.ParallelRunPool(max_workers=self.adlc_policy.get("max_parallel_runs", 3))
         if os.environ.get("SAARANG_INTAKE_URL"):
             threading.Thread(target=self.poll_inbox, daemon=True).start()
         self.thread = threading.Thread(target=self.work, daemon=True)
         self.thread.start()
+
+    def _post_run_conflict_check(self, job_id=None):
+        """After a run advances, scan same-repo parallel runs for branch overlaps."""
+        try:
+            snap = self.store.snapshot()
+            jobs = snap.get("jobs") or []
+            targets = [j for j in jobs if job_id is None or j["id"] == job_id][:3]
+            for job in targets:
+                report = parallel.analyze_branch_conflicts(job, jobs)
+                if report["has_conflicts"]:
+                    self.live_hub.publish("branch_conflict", report)
+        except Exception:
+            pass
 
     def sync_inbox(self, automatic, deadline, epoch):
         guard = (epoch, deadline, automatic)
@@ -180,11 +230,24 @@ class Runner:
                     self.idle.clear()
                 self.fault = None
                 if fixture.advance(self.store, generation):
+                    self.live_hub.publish("stage_log", {"stage": "pipeline", "message": "Advanced local run"})
+                    self._post_run_conflict_check()
                     self.wake.set()
                 elif not self.planner_scope:
-                    token = self.store.claim(generation, "repository")
-                    if token and self.store.run_claim(token):
-                        self.wake.set()
+                    pool_status = self.run_pool.status()
+                    if pool_status["available_slots"] > 0:
+                        token = self.store.claim(generation, "repository")
+                        if token:
+                            def _run_parallel(tok):
+                                with telemetry.tracer.start_span("adlc.parallel_claim", token=tok[:8]):
+                                    self.live_hub.publish("stage_log", {"stage": "worker", "message": f"Claimed worker {tok[:8]}"})
+                                    ok = self.store.run_claim(tok)
+                                    self._post_run_conflict_check()
+                                    self.live_hub.publish("stage_log", {"stage": "worker", "message": f"Completed worker {tok[:8]}"})
+                                    if ok:
+                                        self.wake.set()
+                            if self.run_pool.submit(token, _run_parallel, token) is not None:
+                                self.wake.set()
             except (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, TypeError,
                     AttributeError, subprocess.SubprocessError) as error:
                 self.fault = str(error)
@@ -287,6 +350,7 @@ class Runner:
             raise RuntimeError("Stop unconfirmed. Restart in cloud mode to reconcile pending work.")
         if self.native_operator:
             self.native_operator.close(deadline)
+        self.run_pool.shutdown(wait=False)
         if error:
             raise error[0]
 
@@ -491,6 +555,9 @@ class Runner:
         data["runs_dashboard"] = self.runs_dashboard(
             data["jobs"], data["events"] if cursor is None else None, data["agent_config"]
         )
+        data["version"] = __version__
+        data["parallel_pool"] = self.run_pool.status()
+        data["workspaces"] = self.store.list_workspaces()
         data["sample"] = fixture.TASK
         data["linear_configured"] = bool(linear.configured_team())
         data["intake_enabled"] = bool(os.environ.get("SAARANG_INTAKE_URL"))
@@ -674,12 +741,78 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(result)
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
+        if path == "/events/stream":
+            return self.live_events_stream()
+        if path == "/policy/adlc":
+            pol = adlc_policy.load_policy()
+            return self.reply({
+                "version": __version__,
+                "policy": pol,
+                "tiers": adlc_policy.TIER_PROFILES,
+                "available_skills": list(adlc_policy.AVAILABLE_SKILLS),
+                "parallel_pool": self.server.runner.run_pool.status(),
+            })
+        if path == "/analytics":
+            snap = self.server.runner.store.snapshot()
+            return self.reply({
+                "version": __version__,
+                "parallel_pool": self.server.runner.run_pool.status(),
+                **telemetry.compute_analytics(snap["jobs"], snap["events"]),
+            })
+        if path == "/workspaces":
+            return self.reply({"workspaces": self.server.runner.store.list_workspaces()})
+        if path == "/github/issues":
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            repo = (params.get("repo") or [linear.configured_repository() or ""])[0]
+            label = (params.get("label") or [None])[0]
+            try:
+                issues = workspaces.fetch_github_issues(repo, label=label)
+                return self.reply({"repository": repo, "issues": issues})
+            except Exception as error:
+                return self.reply({"error": str(error)}, 400)
+        if path == "/runs/conflicts":
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            snap = self.server.runner.store.snapshot()
+            jobs = snap["jobs"]
+            raw_id = (params.get("job") or [None])[0]
+            if raw_id:
+                target = next((j for j in jobs if j["id"] == int(raw_id)), None)
+                if not target:
+                    return self.reply({"error": "Run not found"}, 404)
+                return self.reply(parallel.analyze_branch_conflicts(target, jobs))
+            reports = [parallel.analyze_branch_conflicts(j, jobs) for j in jobs]
+            return self.reply({"reports": [r for r in reports if r["has_conflicts"]]})
         if path == "/snapshot":
             try:
                 return self.reply(self.server.runner.snapshot(self.headers.get("X-Saarang-Cursor"), principal=principal))
             except sqlite3.Error:
                 return self.reply({"error": "Database unavailable"}, 503)
         self.reply({"error": "Access denied"}, 403)
+
+    def live_events_stream(self):
+        """Authenticated SSE stream emitting live ADLC stage logs, conflicts, and steering events."""
+        runner = self.server.runner
+        q = runner.live_hub.subscribe()
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"retry: 2000\nevent: ready\ndata: {\"status\":\"connected\"}\n\n")
+            self.wfile.flush()
+            while not runner.closed.is_set():
+                try:
+                    event_name, payload = q.get(timeout=15.0)
+                    self.wfile.write(f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            runner.live_hub.unsubscribe(q)
 
     def planner_graph(self):
         unavailable = {"availability": "unavailable"}
@@ -798,6 +931,173 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Provide a policy object")
                 runner.store.save_provider_policy(policy_input, actor=principal.subject)
                 return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/workspaces":
+                auth.require_permission(principal, "manage_settings")
+                runner = self.server.runner
+                with telemetry.tracer.start_span("workspace.save", actor=principal.subject):
+                    items = runner.store.save_workspace_entry(payload)
+                runner.live_hub.publish("stage_log", {"stage": "platform", "message": f"Registered workspace {payload.get('repository')}"})
+                return self.reply({"workspaces": items, "snapshot": runner.snapshot(principal=principal)})
+            if self.path == "/workspaces/delete":
+                auth.require_permission(principal, "manage_settings")
+                runner = self.server.runner
+                items = runner.store.delete_workspace_entry(str(payload.get("id") or ""))
+                return self.reply({"workspaces": items, "snapshot": runner.snapshot(principal=principal)})
+            if self.path == "/github/issues/import":
+                auth.require_permission(principal, "file_job")
+                runner = self.server.runner
+                title = str(payload.get("title") or "").strip()
+                body = str(payload.get("body") or "").strip()
+                number = payload.get("number")
+                task = f"{title}\n\n{body}".strip() if body else title
+                ticket = f"GH-{number}" if number else None
+                with telemetry.tracer.start_span("github.import_issue", ticket=ticket):
+                    runner.store.file(task, ticket=ticket, source="github")
+                runner.live_hub.publish("stage_log", {"stage": "intake", "message": f"Imported GitHub issue {ticket or title[:40]}"})
+                runner.wake.set()
+                return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/steer":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                guidance = str(payload.get("guidance") or "").strip()
+                if not guidance:
+                    raise ValueError("Provide steering guidance")
+                with telemetry.tracer.start_span("adlc.steer", job_id=jid, actor=principal.subject):
+                    snap = runner.store.record_run_note(
+                        jid, "steered", "operator", "accepted",
+                        {"actor": principal.subject, "guidance": guidance[:2000]},
+                    )
+                runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "steer", "message": f"Operator steered Run #{jid}: {guidance[:120]}"})
+                return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/consult":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                question = str(payload.get("question") or "").strip()
+                if not question:
+                    raise ValueError("Provide a consultation question")
+                runtime_check = skill_packs.run_runtime_inspection()
+                answer = f"Architect guidance for Run #{jid}: inspect scoped files and verify runtime ({runtime_check['summary']})."
+                with telemetry.tracer.start_span("adlc.consult", job_id=jid):
+                    runner.store.record_run_note(
+                        jid, "consult", "planner", "answered",
+                        {"question": question[:1000], "answer": answer, "runtime": runtime_check["details"]},
+                    )
+                runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "architect", "message": f"Consult answered for Run #{jid}"})
+                return self.reply({"answer": answer, "runtime": runtime_check, "snapshot": runner.snapshot(principal=principal)})
+            if self.path == "/plan/edit":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                with telemetry.tracer.start_span("adlc.plan_edit", job_id=jid, actor=principal.subject):
+                    runner.store.edit_plan(jid, payload.get("approval"), payload.get("updates") or {})
+                runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "plan_gate", "message": f"Plan updated for Run #{jid}"})
+                return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/diff/comment":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                file_path = str(payload.get("file") or "").strip()
+                line_num = int(payload.get("line") or 0)
+                comment_body = str(payload.get("body") or "").strip()
+                if not comment_body:
+                    raise ValueError("Provide a review comment")
+                with telemetry.tracer.start_span("adlc.diff_comment", job_id=jid, file=file_path, line=line_num):
+                    runner.store.record_run_note(
+                        jid, "diff_comment", "reviewer", "noted",
+                        {"actor": principal.subject, "file": file_path, "line": line_num, "body": comment_body[:2000]},
+                    )
+                runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "code_reviewer", "message": f"Diff comment on {file_path}:{line_num}"})
+                return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/ci/heal":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                pol = adlc_policy.load_policy()
+                cap = int((pol.get("budgets") or {}).get("max_ci_heal_attempts", 2))
+                with telemetry.tracer.start_span("adlc.ci_heal", job_id=jid, max_attempts=cap):
+                    runner.store.ci_heal_job(jid, payload.get("approval"), payload.get("failure_log"), max_attempts=cap)
+                runner.live_hub.publish("stage_log", {"job_id": jid, "stage": "release", "message": f"Triggered bounded CI self-heal for Run #{jid}"})
+                runner.wake.set()
+                return self.reply(runner.snapshot(principal=principal))
+            if self.path == "/pr/signoff-comment":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                snap = runner.store.snapshot()
+                job = next((j for j in snap["jobs"] if j["id"] == jid), None)
+                if not job:
+                    raise ValueError(f"Run #{jid} not found")
+                proj = runner.runs_dashboard(snap["jobs"], snap["events"])
+                run_proj = next((r for r in proj["runs"] if r.get("job_id") == jid), None)
+                conflicts = parallel.analyze_branch_conflicts(job, snap["jobs"])
+                markdown = workspaces.format_pr_signoff_markdown(job, run_proj, conflicts)
+                posted = False
+                if payload.get("post") and job.get("pr"):
+                    proc = subprocess.run(
+                        ["gh", "pr", "comment", str(job["pr"]), "--body", markdown],
+                        capture_output=True, text=True, timeout=20,
+                    )
+                    if proc.returncode != 0:
+                        raise RuntimeError((proc.stderr or proc.stdout or "gh pr comment failed").strip())
+                    posted = True
+                    runner.store.record_run_note(jid, "pr_signoff_posted", "delivery", "passed", {"pr": job["pr"]})
+                return self.reply({"job_id": jid, "posted": posted, "has_conflicts": conflicts["has_conflicts"], "markdown": markdown})
+            if self.path == "/runs/compare":
+                auth.require_permission(principal, "read")
+                runner = self.server.runner
+                jid = int(payload["id"])
+                baseline_spec = payload.get("baseline") or {"provider": "copilot", "model": "gemini-4-neon"}
+                challenger_spec = payload.get("challenger") or {"provider": "codex", "model": "gpt-6.1-terra"}
+                snap = runner.store.snapshot()
+                job = next((j for j in snap["jobs"] if j["id"] == jid), None)
+                if not job:
+                    raise ValueError(f"Run #{jid} not found")
+                proj = runner.runs_dashboard(snap["jobs"], snap["events"])
+                run_proj = next((r for r in proj["runs"] if r.get("job_id") == jid), None)
+                checks = (run_proj or {}).get("checklist_summary") or {"passed": 0, "total": 0, "failed": 0}
+                plan_files = ((job.get("plan") or {}).get("files")) or []
+                tier = adlc_policy.classify_story(job["task"], files=plan_files)
+                comparison = {
+                    "job_id": jid,
+                    "ticket": job.get("ticket"),
+                    "task": job.get("task"),
+                    "tier": tier["tier"],
+                    "deterministic_checks": checks,
+                    "baseline": {
+                        **baseline_spec,
+                        "fallback_chain": adlc_policy.fallback_chain(
+                            baseline_spec.get("provider", "copilot"), tier["model_size"], baseline_spec.get("model")
+                        ),
+                        "checks_passed": checks["passed"],
+                        "checks_total": checks["total"],
+                    },
+                    "challenger": {
+                        **challenger_spec,
+                        "fallback_chain": adlc_policy.fallback_chain(
+                            challenger_spec.get("provider", "codex"), tier["model_size"], challenger_spec.get("model")
+                        ),
+                        "status": "ready_for_replay",
+                    },
+                }
+                runner.store.record_run_note(jid, "compare_run", "benchmark", "recorded", {
+                    "baseline": baseline_spec, "challenger": challenger_spec,
+                })
+                return self.reply(comparison)
+            if self.path == "/skills/run":
+                auth.require_permission(principal, "operate_job")
+                runner = self.server.runner
+                skills_list = payload.get("skills") or ["runtime_inspection", "cve_security"]
+                jid = payload.get("id")
+                diff_text = ""
+                if jid is not None:
+                    snap = runner.store.snapshot()
+                    job = next((j for j in snap["jobs"] if j["id"] == int(jid)), None)
+                    diff_text = ((job or {}).get("evidence") or {}).get("diff") or ""
+                with telemetry.tracer.start_span("adlc.skills_run", skills=",".join(skills_list)):
+                    results = skill_packs.run_declared_skills(skills_list, root=Path.cwd(), diff_text=diff_text)
+                return self.reply({"results": results, "all_passed": all(r["passed"] for r in results)})
             if self.path == "/story/patch" and self.server.runner.factory:
                 auth.require_permission(principal, "read")
                 patch = self.server.runner.store.story_patch(payload["id"], payload["approval"])

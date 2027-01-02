@@ -190,6 +190,40 @@ def coding_provider(name=None, *, role=None, saved=None):
     return _PROVIDER_CLASSES[default_provider_name()]()
 
 
+def role_fallback_chain(role="developer", *, model_size="medium", saved=None, policy=None):
+    """Return ordered (provider, model) fallback candidates for an agent role & tier size."""
+    from . import adlc_policy
+
+    sel = role_selection(role, saved=saved)
+    primary_provider = sel["provider"]
+    primary_model = sel["model"]
+    models = adlc_policy.fallback_chain(
+        primary_provider, model_size=model_size, primary_model=primary_model, policy=policy
+    )
+    chain = [(primary_provider, m) for m in models]
+    for alt_provider in PROVIDERS:
+        if alt_provider != primary_provider and _find_cli(alt_provider):
+            alt_models = adlc_policy.fallback_chain(alt_provider, model_size=model_size, policy=policy)
+            if alt_models:
+                chain.append((alt_provider, alt_models[0]))
+    return chain
+
+
+def generate_with_fallback(prompt, active, lock_fd, *, role="developer", model_size="medium",
+                           saved=None, policy=None, effort=None):
+    """Invoke primary model and automatically fail over across the ordered fallback chain."""
+    chain = role_fallback_chain(role, model_size=model_size, saved=saved, policy=policy)
+    errors = []
+    for provider_name, model_name in chain:
+        try:
+            prov = coding_provider(provider_name)
+            result = prov.generate(prompt, active, lock_fd, model_name=model_name, effort=effort)
+            return result, {"provider": provider_name, "model": model_name, "fallbacks_tried": len(errors)}
+        except Exception as error:
+            errors.append(f"{provider_name}/{model_name}: {error}")
+    raise RuntimeError("All model fallback candidates failed: " + " | ".join(errors))
+
+
 def _find_cli(name):
     binary = shutil.which(name)
     if not binary and sys.platform == "darwin":
