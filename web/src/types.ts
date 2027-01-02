@@ -2,7 +2,6 @@ export type PageId =
   | 'New Run'
   | 'Pipelines'
   | 'Approvals'
-  | 'Runs'
   | 'Job'
   | 'Linear'
   | 'Agents'

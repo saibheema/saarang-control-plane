@@ -284,7 +284,6 @@ export function App() {
       { id: 'nav-new', group: 'Navigate', label: 'New Run — Launch an ADLC pipeline run', run: () => setPage('New Run') },
       { id: 'nav-pipe', group: 'Navigate', label: 'Pipelines — All ADLC runs & 6-agent statuses', run: () => setPage('Pipelines') },
       { id: 'nav-appr', group: 'Navigate', label: `Approvals (${inboxCount} pending gates)`, run: () => setPage('Approvals') },
-      { id: 'nav-runs', group: 'Navigate', label: 'Runs — Work queue (List / Board)', run: () => setPage('Runs') },
       { id: 'nav-agents', group: 'Navigate', label: 'Agents — 6-stage ADLC roster & model routing', run: () => setPage('Agents') },
       { id: 'nav-configurables', group: 'Navigate', label: 'Configurables — Workspace skills, scripts & tools', run: () => setPage('Configurables') },
       { id: 'nav-sys', group: 'Navigate', label: 'System — Health, Token Spend & Audit Stream', run: () => setPage('System') },
@@ -414,7 +413,7 @@ export function App() {
       <SideNavSection title="Delivery">
         <SideNavItem
           label="Pipelines"
-          isSelected={page === 'Pipelines'}
+          isSelected={page === 'Pipelines' || page === 'Job'}
           onClick={() => setPage('Pipelines')}
         />
         <SideNavItem
@@ -422,11 +421,6 @@ export function App() {
           isSelected={page === 'Approvals'}
           endContent={inboxCount > 0 ? <Badge variant="warning" label={String(inboxCount)} /> : undefined}
           onClick={() => setPage('Approvals')}
-        />
-        <SideNavItem
-          label="Runs"
-          isSelected={page === 'Runs' || page === 'Job'}
-          onClick={() => setPage('Runs')}
         />
         <SideNavItem
           label="New Run"
@@ -554,7 +548,7 @@ export function App() {
               onCreateJob={handleCreateJob}
               onCreateStory={handleCreateStory}
               onRefresh={() => loadSnapshot(false)}
-              onNavigate={(target) => setPage(target)}
+              onNavigate={(target) => setPage(target === 'Runs' ? 'Pipelines' : target)}
             />
           ) : page === 'Pipelines' ? (
             <DashboardPage
@@ -566,14 +560,6 @@ export function App() {
             />
           ) : page === 'Approvals' ? (
             <JobsAndInboxPage
-              mode="Approvals"
-              data={data}
-              searchQuery={search}
-              onOpenJob={(id) => openJob(id, 'Checklist')}
-            />
-          ) : page === 'Runs' ? (
-            <JobsAndInboxPage
-              mode="Runs"
               data={data}
               searchQuery={search}
               onOpenJob={(id) => openJob(id, 'Checklist')}
@@ -607,7 +593,7 @@ export function App() {
             <DashboardPage
               data={data}
               searchQuery={search}
-              onOpenJob={(id, tab) => openJob(id, tab || 'Checklist')}
+              onOpenJob={(id, tab, run) => openJob(id, tab || 'Checklist', run)}
               onRefresh={() => loadSnapshot(false)}
               onAction={handleJobAction}
             />
