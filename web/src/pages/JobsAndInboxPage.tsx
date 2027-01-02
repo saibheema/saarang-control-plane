@@ -1,9 +1,7 @@
-import { useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
-import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Text } from '@astryxdesign/core/Text';
 import { formatTicketId, jobSignoffStatus } from '../adlc';
 import { isInboxJob } from '../api';
@@ -11,19 +9,16 @@ import { StatusBadge } from '../components/StatusBadge';
 import type { JobRecord, SnapshotData } from '../types';
 
 export function JobsAndInboxPage({
-  mode,
   data,
   searchQuery,
   onOpenJob,
 }: {
-  mode: 'Approvals' | 'Runs';
   data: SnapshotData;
   searchQuery: string;
   onOpenJob: (jobId: number) => void;
 }) {
-  const [viewMode, setViewMode] = useState<'Board' | 'List'>('List');
   const q = searchQuery.trim().toLowerCase();
-  const baseJobs = mode === 'Approvals' ? data.jobs.filter(isInboxJob) : data.jobs;
+  const baseJobs = data.jobs.filter(isInboxJob);
   const filtered = q
     ? baseJobs.filter(
         (j) =>
@@ -33,43 +28,26 @@ export function JobsAndInboxPage({
       )
     : baseJobs;
 
-  const inboxCount = data.jobs.filter(isInboxJob).length;
+  const inboxCount = baseJobs.length;
 
   return (
     <div className="saarang-page">
       <div className="saarang-header-row">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Heading level={2}>
-            {mode === 'Approvals' ? 'Approval gates' : 'Pipeline runs'}
-          </Heading>
+          <Heading level={2}>Approval gates</Heading>
           {inboxCount > 0 && <Badge variant="warning" label={`Pending gates ${inboxCount}`} />}
         </div>
-        {mode === 'Runs' && (
-          <SegmentedControl
-            label="Runs layout"
-            size="sm"
-            value={viewMode}
-            onChange={(v) => setViewMode(v as 'Board' | 'List')}
-          >
-            <SegmentedControlItem value="List" label="List" />
-            <SegmentedControlItem value="Board" label="Board" />
-          </SegmentedControl>
-        )}
       </div>
 
       {filtered.length === 0 ? (
         <Card padding={6}>
           <EmptyState
-            title={mode === 'Approvals' ? 'All gates cleared' : 'No pipeline runs found'}
-            description={
-              mode === 'Approvals'
-                ? 'No runs are currently paused on human plan approval, clarification, or release sign-off.'
-                : 'Start a new run from New Run or clear your search filter.'
-            }
+            title="All gates cleared"
+            description="No runs are currently paused on human plan approval, clarification, or release sign-off."
           />
         </Card>
       ) : (
-        <div className={viewMode === 'Board' && mode === 'Runs' ? 'card-grid' : 'timeline'}>
+        <div className="timeline">
           {filtered.map((job: JobRecord) => (
             <div
               key={job.id}

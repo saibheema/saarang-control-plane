@@ -40,6 +40,8 @@ async function main() {
     await page.goto(line.toString().trim());
 
     await page.getByText(/Engine · Idle/).waitFor();
+    assert.equal(await page.getByRole("button", {name: "Runs", exact: true}).count(), 0);
+    await page.getByRole("button", {name: "Pipelines", exact: true}).waitFor();
     if (process.argv[3] === "--intake") {
       await page.getByLabel("Story title").fill("Default cart quantity");
       await page.getByLabel("Acceptance criteria").fill("Return one item for a new cart. Keep the integer type.");
@@ -66,7 +68,6 @@ async function main() {
       const started = await submit("Start", "/power");
       assert.equal(started.mode, "on");
       await page.getByText(/Engine · Active/).waitFor();
-      await click("Runs");
       const waitFor = async (locator, stage) => {
         try {
           await locator.waitFor();
@@ -84,7 +85,7 @@ async function main() {
           throw new Error(stage + " · " + JSON.stringify(status));
         }
       };
-      await waitFor(page.getByText("Pending gates 1"), "Plan decision");
+      await waitFor(page.getByRole("button", {name: "Approvals 1", exact: true}), "Plan decision");
       await page.getByRole("button", {name: "Approvals 1"}).click();
       await page.locator(".card").click();
       const approved = await submit("Approve plan", "/act");
@@ -160,8 +161,8 @@ async function main() {
     await click("Create skill");
     await page.getByText(/acceptance-edge-cases saved to the catalog/).waitFor();
     await page.reload();
-    await click("Runs");
-    await page.locator(".card").click();
+    await click("Pipelines");
+    await runRow.click();
     await click("Timeline");
     const snapshot = await page.evaluate(async () => (await fetch("/snapshot", {
       headers: {Authorization: "Bearer " + sessionStorage.getItem("session")}
