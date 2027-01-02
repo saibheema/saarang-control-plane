@@ -23,7 +23,7 @@ PROTECTED = "tests/test_store.py"
 READ_ONLY = [HTML, "planner/trace.py"] + [
     "saarang/" + name + ".py" for name in
     "audit runtime store store_common store_cloud store_linear store_publish story_release fixture cloud linear "
-    "project publish intake_review providers __main__".split()
+    "project publish intake_review providers __main__ configurables adlc_policy dashboard governance workspaces".split()
 ]
 ANCHOR = '  const actions = group("row space");'
 CASES = {**tester.EXPORT_CASES, **{f"A{i:02}": f"test_fixture_boundary_{i}" for i in (3, 4, 5, 6, 7, 9)}}
