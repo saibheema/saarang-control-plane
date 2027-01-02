@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
@@ -11,6 +11,16 @@ import { ADLC_STAGES, formatAdlcState, formatTicketId, getStageMeta } from '../a
 import { apiRequest, downloadTextFile, fetchDashboard, formatTimestamp } from '../api';
 import { StageDot, StatusBadge } from '../components/StatusBadge';
 import type { DashboardPayload, DashboardRun, SnapshotData } from '../types';
+
+function storySummary(task: string): string {
+  const title = task.trimStart().split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() || 'Untitled story';
+  const characters = Array.from(title);
+  return characters.length > 120 ? `${characters.slice(0, 119).join('')}…` : title;
+}
+
+function runLabel(run: DashboardRun): string {
+  return run.job_id != null ? `Run #${run.job_id}` : run.run_id.slice(0, 8);
+}
 
 export function DashboardPage({
   data,
@@ -29,6 +39,31 @@ export function DashboardPage({
   const [providerFilter, setProviderFilter] = useState('all');
   const [payload, setPayload] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [requirementRun, setRequirementRun] = useState<DashboardRun | null>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const requirementRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const providerRef = useRef<HTMLSelectElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    const requirement = requirementRef.current;
+    if (!requirementRun || !dialog || !requirement) return;
+
+    const trigger = triggerRef.current;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    dialog.showModal();
+    requirement.scrollTop = 0;
+    requirement.focus({ preventScroll: true });
+
+    return () => {
+      dialog.close();
+      document.body.style.overflow = previousOverflow;
+      const target = trigger?.isConnected ? trigger : providerRef.current;
+      target?.focus({ preventScroll: true });
+    };
+  }, [requirementRun]);
 
   useEffect(() => {
     let active = true;
@@ -140,6 +175,7 @@ export function DashboardPage({
 
         <div className="saarang-toolbar-group">
           <select
+            ref={providerRef}
             aria-label="Filter by provider"
             className="saarang-select"
             value={providerFilter}
@@ -194,6 +230,7 @@ export function DashboardPage({
                     tabIndex={0}
                     onClick={() => handleRowClick(run)}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         handleRowClick(run);
@@ -202,7 +239,19 @@ export function DashboardPage({
                   >
                     <td className="run-id-cell">
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <strong>{run.job_id != null ? `Run #${run.job_id}` : run.run_id.slice(0, 8)}</strong>
+                        <strong>{runLabel(run)}</strong>
+                        <Button
+                          label="ⓘ"
+                          aria-label={`View full requirement for ${runLabel(run)}`}
+                          aria-haspopup="dialog"
+                          size="sm"
+                          variant="ghost"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            triggerRef.current = e.currentTarget;
+                            setRequirementRun(run);
+                          }}
+                        />
                         {run.tier && <Badge variant={run.tier === 'T2' ? 'warning' : 'neutral'} label={run.tier} />}
                       </div>
                       <span className="run-id-sub">
@@ -211,7 +260,7 @@ export function DashboardPage({
                       </span>
                     </td>
                     <td className="run-task-cell">
-                      <div>{run.task}</div>
+                      <div style={{ overflowWrap: 'anywhere' }}>{storySummary(run.task)}</div>
                       {(run.repository || jobObj?.repository) && (
                         <Text color="secondary" size="sm">
                           {run.repository || jobObj?.repository}
@@ -282,6 +331,90 @@ export function DashboardPage({
             </tbody>
           </table>
         </div>
+      )}
+
+      {requirementRun && (
+        <dialog
+          ref={dialogRef}
+          aria-modal="true"
+          aria-labelledby="dashboard-requirement-title"
+          onCancel={(e) => {
+            e.preventDefault();
+            setRequirementRun(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setRequirementRun(null);
+              return;
+            }
+            if (e.key !== 'Tab') return;
+            const closeButton = e.currentTarget.querySelector('button');
+            const requirement = requirementRef.current;
+            if (!closeButton || !requirement) return;
+            if (e.shiftKey && document.activeElement === closeButton) {
+              e.preventDefault();
+              requirement.focus({ preventScroll: true });
+            } else if (!e.shiftKey && document.activeElement === requirement) {
+              e.preventDefault();
+              closeButton.focus({ preventScroll: true });
+            }
+          }}
+          style={{
+            boxSizing: 'border-box',
+            width: 'min(42rem, calc(100vw - 2rem))',
+            maxWidth: 'calc(100vw - 2rem)',
+            maxHeight: 'min(85dvh, calc(100dvh - 2rem))',
+            margin: 'auto',
+            padding: 20,
+            border: 'none',
+            borderRadius: 12,
+            background: 'var(--color-bg-surface, Canvas)',
+            color: 'var(--color-text-primary, CanvasText)',
+            boxShadow: '0 16px 48px rgba(0, 0, 0, 0.24)',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 16,
+              minWidth: 0,
+              maxHeight: 'calc(min(85dvh, 100dvh - 2rem) - 40px)',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+              <div id="dashboard-requirement-title" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+                <Heading level={3}>Full requirement · {runLabel(requirementRun)}</Heading>
+              </div>
+              <Button
+                label="Close"
+                size="sm"
+                variant="secondary"
+                onClick={() => setRequirementRun(null)}
+              />
+            </div>
+            <div
+              ref={requirementRef}
+              role="region"
+              aria-label="Full requirement text"
+              tabIndex={0}
+              style={{
+                minHeight: 0,
+                minWidth: 0,
+                overflowY: 'auto',
+                overscrollBehavior: 'contain',
+                whiteSpace: 'pre-wrap',
+                overflowWrap: 'anywhere',
+                lineHeight: 1.6,
+                padding: 4,
+                outlineOffset: 2,
+              }}
+            >{requirementRun.task}</div>
+          </div>
+        </dialog>
       )}
     </div>
   );
