@@ -534,7 +534,7 @@ This is test_plan. Return AcceptancePlan data only, never source or an executabl
 Design independent, executable data fixtures before implementation. Cover every check ID. Use
 distinct names, concrete inputs and expected output values derived from the approved criteria.
 Include meaningful edge cases and negative controls. No code or developer tests. A python case uses inputs {module,function,args,kwargs} for a public function in an approved Python file
-and expected is the exact JSON return value. For HTML/JS/CSS UI tasks without a browser profile, use
+and expected is a JSON return-value expectation matched via matches_fields: set exact=false (default) whenever expected asserts a subset of returned dict keys (e.g. a function returning extra metadata fields), and set exact=true ONLY when expected lists every single key in the returned dict and every nested dict. For HTML/JS/CSS UI tasks without a browser profile, use
 driver="ui_asset" with inputs {"path": "<approved asset path>", "checks": ["substring", ...], "forbid": ["innerHTML", ...], "syntax_check": true|false}
 where expected matches {"present": {s: true}, "forbidden_absent": {s: true}, "syntax_ok": true} (syntax_ok only when syntax_check is true).
 CRITICAL: For driver="python" and driver="ui_asset", ALWAYS set absent=[], absent_or_null=[], and forbidden_text=[].

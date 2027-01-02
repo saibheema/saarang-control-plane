@@ -163,7 +163,7 @@ class NotLaunched(PlanningError):
 
 
 def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=None, include_errors=False,
-        observe=None):
+        observe=None, max_output=1024 * 1024):
     deadline = time.monotonic() + timeout
     try:
         require_active(active)
@@ -179,7 +179,7 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
             output = bytearray()
             pending = memoryview((payload or "").encode())
             if os.name == "nt":
-                return run_windows(process, command, pending, active, deadline, observe)
+                return run_windows(process, command, pending, active, deadline, observe, max_output=max_output)
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
                 if pending:
@@ -203,7 +203,7 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
                             output.extend(chunk)
                             if observe:
                                 observe(output)
-                            if len(output) > 1024 * 1024:
+                            if len(output) > max_output:
                                 raise PlanningError("Repository operation exceeded the output limit")
             return subprocess.CompletedProcess(command, process.returncode, output.decode("utf-8"), "")
         except BaseException:
@@ -213,7 +213,7 @@ def run(command, active, timeout, *, cwd=None, env=None, payload=None, lock_fd=N
             raise
 
 
-def run_windows(process, command, pending, active, deadline, observe):
+def run_windows(process, command, pending, active, deadline, observe, *, max_output=1024 * 1024):
     # Windows selectors support sockets only. Keep cancellation and output
     # limits on the supervising thread while a potentially full stdin drains.
     def write():
@@ -237,7 +237,7 @@ def run_windows(process, command, pending, active, deadline, observe):
             output.extend(chunk)
             if observe:
                 observe(output)
-            if len(output) > 1024 * 1024:
+            if len(output) > max_output:
                 raise PlanningError("Repository operation exceeded the output limit")
     while process.poll() is None:
         require_active(active)
@@ -378,7 +378,7 @@ def copilot_model(prompt, active, lock_fd, *, model_name=None, effort=None):
     def _build_cmd(with_effort):
         cmd = [
             binary, "--no-auto-update", "--no-custom-instructions",
-            "--disable-builtin-mcps", "--no-ask-user", "--output-format", "json",
+            "--disable-builtin-mcps", "--no-ask-user", "--stream", "off", "--output-format", "json",
         ]
         if model_name:
             cmd.extend(["--model", model_name])
@@ -392,11 +392,11 @@ def copilot_model(prompt, active, lock_fd, *, model_name=None, effort=None):
     with tempfile.TemporaryDirectory() as directory:
         has_effort = effort in ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         result = run(_build_cmd(has_effort), active, 480 if model_name else 120, cwd=directory, env=environment,
-                     payload=prompt, lock_fd=lock_fd)
+                     payload=prompt, lock_fd=lock_fd, max_output=8 * 1024 * 1024)
         if result.returncode and has_effort:
             # Some Copilot models (e.g. gemini-4-neon) reject --reasoning-effort; retry without it.
             result = run(_build_cmd(False), active, 480 if model_name else 120, cwd=directory, env=environment,
-                         payload=prompt, lock_fd=lock_fd)
+                         payload=prompt, lock_fd=lock_fd, max_output=8 * 1024 * 1024)
         if result.returncode:
             raise PlanningError("Copilot CLI call failed. Check `copilot` sign-in and model access.")
     messages = []
