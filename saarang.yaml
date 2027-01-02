@@ -1,0 +1,22 @@
+# Saarang v0.2 Declarative ADLC Policy & Deterministic Verification Gates
+version: "0.2"
+max_parallel_runs: 3
+
+protected_paths:
+  - saarang/auth.py
+  - saarang/governance.py
+  - planner/policy.py
+  - .github/workflows/
+  - infra/
+
+budgets:
+  max_usd_per_run: 5.0
+  max_usd_per_day: 50.0
+  max_ci_heal_attempts: 2
+
+deterministic_gates:
+  unit_tests: true
+  independent_acceptance: true
+  security_scan: true
+  lint: true
+  max_diff_lines: 1500

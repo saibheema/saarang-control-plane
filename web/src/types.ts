@@ -16,7 +16,7 @@ export type JobTabId =
   | 'History'
   | 'Dependency graph';
 
-export type SystemTabId = 'Health' | 'Spend' | 'Activity';
+export type SystemTabId = 'Health' | 'Spend' | 'Analytics' | 'Activity';
 
 export interface JobEvent {
   id: number;
@@ -97,6 +97,7 @@ export interface PlannerTraceItem {
 }
 
 export interface SnapshotData {
+  version?: string;
   mode: string;
   runner?: boolean;
   generation: number;
@@ -112,6 +113,8 @@ export interface SnapshotData {
   restart_required?: boolean;
   fault?: string | null;
   event_cursor?: string;
+  parallel_pool?: ParallelPoolStatus;
+  workspaces?: WorkspaceEntry[];
   jobs: JobRecord[];
   events: JobEvent[];
   planner_timelines?: Record<string, PlannerTraceItem[]>;
@@ -179,6 +182,69 @@ export interface DashboardChecklistItem {
   reason?: string;
 }
 
+export interface ParallelPoolStatus {
+  max_workers: number;
+  active_count: number;
+  active_job_ids: Array<number | string>;
+  available_slots: number;
+}
+
+export interface WorkspaceEntry {
+  id: string;
+  org: string;
+  division?: string | null;
+  project?: string | null;
+  repository: string;
+  lineage: string[];
+  default_branch?: string;
+  stack?: string;
+  test_command?: string;
+}
+
+export interface BranchConflictItem {
+  other_job_id: number;
+  other_ticket: string;
+  other_state: string;
+  other_branch: string;
+  other_pr?: string | null;
+  target_branch: string;
+  overlapping_files: string[];
+  git_conflicts: string[];
+  merge_order: number[];
+  clean_merge_guide: string;
+}
+
+export interface BranchConflictReport {
+  job_id?: number;
+  repository: string;
+  branch: string;
+  has_conflicts: boolean;
+  conflict_count: number;
+  conflicts: BranchConflictItem[];
+  pr_comment_markdown: string;
+}
+
+export interface AnalyticsPayload {
+  version?: string;
+  parallel_pool?: ParallelPoolStatus;
+  total_runs: number;
+  verified_runs: number;
+  first_pass_rate: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number;
+  cost_per_verified_run_usd: number;
+  stage_waterfall: Array<{ stage: string; samples: number; avg_ms: number; max_ms: number }>;
+  recent_spans: Array<{
+    trace_id: string;
+    span_id: string;
+    name: string;
+    duration_ms: number;
+    status: string;
+    attributes?: Record<string, unknown>;
+  }>;
+}
+
 export interface DashboardRun {
   run_id: string;
   source: string;
@@ -188,6 +254,11 @@ export interface DashboardRun {
   revision?: number;
   status: string;
   state?: string;
+  tier?: string;
+  tier_name?: string;
+  model_size?: string;
+  skills?: string[];
+  branch_conflicts?: BranchConflictReport;
   updated?: number | string | null;
   updated_at?: number | string | null;
   providers?: string[];

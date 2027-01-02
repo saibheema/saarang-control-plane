@@ -28,13 +28,14 @@ Every pipeline run produces an **Excel-style 6-Agent Sign-Off Matrix** (requirem
 
 ---
 
-## Key Capabilities
+## Key Capabilities (v0.2)
 
-- **Meta Astryx ADLC Control Plane UI** — Built with React 19, TypeScript, and [Meta Astryx](https://github.com/facebook/astryx) (`@astryxdesign/core`, MIT), compiled into a zero-dependency offline bundle (`saarang/ui/astryx/`) served directly by Python (`python -m saarang serve`). Features Light/Dark/System themes, `⌘K` Command Palette, clickable 6-stage ADLC stepper, deterministic check filters, and Unified/Split `<CodeDiff>` viewer.
-- **Multi-Provider, Per-Role Model Routing** — Mix and match **GitHub Copilot CLI** (`copilot`), **Codex CLI** (`codex`), and **Claude Code** (`claude`) independently per role (`Architect`, `Implementer`, `Code Reviewer`, `QA Verifier`) from the **Agents** view or environment config.
-- **Deterministic Sandbox Verification** — Executes tests in ephemeral, network-disabled Docker containers with read-only scopes, cryptographic candidate digests, and independent expected-output evaluation.
-- **Enterprise Governance & HA** — Built-in HS256 JWT / OIDC JWKS authentication, RBAC (`viewer`, `developer`, `reviewer`, `admin`), 4-eyes separation of duties, tamper-evident hash-chained audit export (`/audit/export`), Prometheus `/metrics`, `/healthz` + `/readyz` probes, and PostgreSQL `SKIP LOCKED` distributed job claiming.
-- **Zero-Account Local Sandbox** — Runs end-to-end on macOS, Linux, and Windows with Python 3.9+ and zero external accounts, tokens, or Node runtime required.
+- **Meta Astryx ADLC Control Plane UI** — Built with React 19, TypeScript, and [Meta Astryx](https://github.com/facebook/astryx) (`@astryxdesign/core`, MIT), compiled into a zero-dependency offline bundle (`saarang/ui/astryx/`) served directly by Python (`python -m saarang serve`). Features Light/Dark/System themes, `⌘K` Command Palette, clickable 6-stage ADLC stepper, deterministic check filters, interactive Plan Gate editor, live Steering, inline `<CodeDiff>` comments, and Unified/Split diff views.
+- **Adaptive Risk-Tiered Pipelines (`T0–T3`) & `saarang.yaml`** — Classifies stories into `T0` (Fast-Track), `T1` (Standard), `T2` (High-Risk / 4-Eyes / Security), or `T3` (Parallel Fan-Out), selects the right model tier (`small | medium | large | expert`) with ordered automatic fallback across **Copilot CLI**, **Codex CLI**, and **Claude Code**, and declares deterministic skill packs (`cve_security`, `ui_testing`, `runtime_inspection`). Deterministic verification checks are never bypassed.
+- **Parallel Execution (Up to 3 Stories) & Same-Repo Branch Conflict Advisory** — Executes up to 3 stories concurrently (`SAARANG_MAX_PARALLEL_RUNS`, capped at 3). After every run, automatically scans other active branches on the same repository for file/merge-tree overlaps and produces a human-ready PR advisory with recommended merge order and exact `git rebase` instructions.
+- **Native MCP Server (`python -m saarang mcp`)** — Zero-dependency stdio JSON-RPC 2.0 MCP server so engineers can launch, monitor, steer, approve, and conflict-check ADLC runs straight from VS Code, Copilot CLI, Claude Code, or Cursor.
+- **Flexible Workspaces, GitHub Issues Intake & Observability** — Register multi-repo workspaces with optional hierarchy (`Org → [Division] → [Project] → Repo`), import GitHub Issues, stream live SSE stage logs (`/events/stream`), inspect OpenTelemetry-compatible spans + stage latency waterfall + cost-per-verified-PR (`/analytics`), and export tamper-evident hash-chained audit trails (`/audit/export`).
+- **Deterministic Sandbox Verification & Enterprise Governance** — Ephemeral, network-disabled Docker containers with blind expected outputs outside model prompts, HS256 JWT / OIDC JWKS auth, 4-role RBAC, 4-eyes separation of duties, bounded CI self-healing (capped at 2 attempts), and PostgreSQL `SKIP LOCKED` HA queuing.
 
 ---
 

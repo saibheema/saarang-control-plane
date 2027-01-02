@@ -59,6 +59,7 @@ export function App() {
   });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
+  const [activeWorkspace, setActiveWorkspace] = useState<string>('');
   const cursorRef = useRef<string | undefined>(undefined);
 
   const loadSnapshot = useCallback(async (useCursor = false) => {
@@ -263,7 +264,7 @@ export function App() {
       header={
         <SideNavHeading
           heading="Saarang"
-          subheading="ADLC Control Plane"
+          subheading={`ADLC Control Plane · v${data?.version || '0.2'}`}
           icon={
             <span
               style={{
@@ -300,6 +301,11 @@ export function App() {
               label={runnerLabel}
             />
             <span>{runnerLabel}</span>
+            {data?.parallel_pool && (
+              <span style={{ marginLeft: 'auto', fontSize: 11, opacity: 0.75 }}>
+                {data.parallel_pool.active_count}/{data.parallel_pool.max_workers}
+              </span>
+            )}
           </div>
           <div className="runner-power-group" role="group" aria-label="Execution Engine">
             {(['on', 'pause', 'off'] as const).map((m) => (
@@ -368,10 +374,26 @@ export function App() {
           <strong id="title" style={{ fontSize: 15 }}>
             {titleText}
           </strong>
-          <Badge
-            variant="neutral"
-            label={data?.repository ? data.repository : 'Local Sandbox'}
-          />
+          {data?.workspaces && data.workspaces.length > 0 ? (
+            <select
+              aria-label="Workspace"
+              className="saarang-select"
+              value={activeWorkspace}
+              onChange={(e) => setActiveWorkspace(e.target.value)}
+            >
+              <option value="">{data.repository || 'All workspaces'}</option>
+              {data.workspaces.map((ws) => (
+                <option key={ws.id} value={ws.repository}>
+                  {ws.lineage.join(' / ')}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <Badge
+              variant="neutral"
+              label={data?.repository ? data.repository : 'Local Sandbox'}
+            />
+          )}
         </div>
       }
       endContent={

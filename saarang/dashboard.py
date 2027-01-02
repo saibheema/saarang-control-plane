@@ -683,6 +683,17 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
         created_iso = datetime.fromtimestamp(min(timestamps)).isoformat() if timestamps else None
         updated_iso = datetime.fromtimestamp(max(timestamps)).isoformat() if timestamps else None
 
+        from . import adlc_policy, parallel
+
+        plan_obj = job_row.get("plan") or {}
+        plan_files = list(plan_obj.get("files") or plan_obj.get("scope") or ([plan_obj["file"]] if plan_obj.get("file") else []))
+        tier_info = adlc_policy.classify_story(
+            job_row.get("task") or "",
+            files=plan_files,
+            explicit_tier=plan_obj.get("tier"),
+        )
+        conflict_info = parallel.analyze_branch_conflicts(job_row, jobs)
+
         runs.append({
             "source": "journal",
             "run_id": run_id,
@@ -694,6 +705,11 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
             "repository": job_row.get("repository") or job_row.get("repo") or "",
             "state": state,
             "status": _job_overall_status(state),
+            "tier": tier_info["tier"],
+            "tier_name": tier_info["tier_name"],
+            "model_size": tier_info["model_size"],
+            "skills": tier_info["skills"],
+            "branch_conflicts": conflict_info,
             "paused": False,
             "approved_by": None,
             "providers": default_providers,

@@ -25,7 +25,7 @@ def demo():
 def main():
     parser = argparse.ArgumentParser()
     recovery = ("acknowledge-missing", "link-legacy", "repair-run", "exclude-unrelated", "acknowledge-worker")
-    parser.add_argument("command", choices=["demo", "serve", *recovery])
+    parser.add_argument("command", choices=["demo", "serve", "mcp", *recovery])
     parser.add_argument("--run", type=int)
     parser.add_argument("--request")
     parser.add_argument("--desktop", action="store_true")
@@ -42,6 +42,10 @@ def main():
         parser.error("--planner-operator requires local desktop serve")
     if args.command == "demo":
         demo()
+    elif args.command == "mcp":
+        from .mcp_server import SaarangMCPServer
+
+        SaarangMCPServer(args.db).serve_stdio()
     elif args.command in recovery:
         from . import runtime
         from . import cloud

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
@@ -96,6 +97,10 @@ export function DashboardPage({
           </Text>
         </div>
         <div className="saarang-toolbar-group">
+          <Badge
+            variant={data.parallel_pool && data.parallel_pool.active_count > 0 ? 'info' : 'neutral'}
+            label={`Workers ${data.parallel_pool?.active_count ?? 0}/${data.parallel_pool?.max_workers ?? 3}`}
+          />
           <Button label="Refresh" size="sm" variant="ghost" onClick={onRefresh} />
           <Button label="Audit JSON" size="sm" variant="secondary" onClick={() => exportAudit('json')} />
           <Button label="Audit CSV" size="sm" variant="secondary" onClick={() => exportAudit('csv')} />
@@ -199,9 +204,13 @@ export function DashboardPage({
                     }}
                   >
                     <td className="run-id-cell">
-                      <strong>{run.job_id != null ? `Run #${run.job_id}` : run.run_id.slice(0, 8)}</strong>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <strong>{run.job_id != null ? `Run #${run.job_id}` : run.run_id.slice(0, 8)}</strong>
+                        {run.tier && <Badge variant={run.tier === 'T2' ? 'warning' : 'neutral'} label={run.tier} />}
+                      </div>
                       <span className="run-id-sub">
                         {formatTicketId(run.ticket, run.job_id ?? undefined)} · r{run.revision ?? 1}
+                        {run.branch_conflicts?.has_conflicts ? ' · ⚠ Conflict' : ''}
                       </span>
                     </td>
                     <td className="run-task-cell">{run.task}</td>
