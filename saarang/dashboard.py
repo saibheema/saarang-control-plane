@@ -8,19 +8,24 @@ _STAGE_MAP = {
     "context": "Planner", "repo_read": "Planner", "graphify_index": "Planner", "memory_read": "Planner",
     "triage": "Planner", "rewrite": "Planner", "research": "Planner", "draft": "Planner",
     "check_draft": "Planner", "validate": "Planner", "dispatch": "Planner", "handoff": "Planner",
-    "handoff_review": "Plan Review", "clarify": "Plan Review", "approve": "Plan Review",
-    "build": "Developer", "route_model": "Developer", "implement": "Developer",
+    "handoff_review": "Plan Review", "clarify": "Plan Review", "approve": "Plan Review", "plan": "Planner",
+    "build": "Developer", "route_model": "Developer", "implement": "Developer", "dev": "Developer",
     "compose_ui": "Developer", "compose_tests": "Developer", "check_ui": "Developer",
     "check_methods": "Developer", "method_feedback": "Developer", "integrate": "Developer",
     "sandbox": "Developer", "restore": "Developer", "merge_preview": "Developer",
     "review": "Code Review", "review_static": "Code Review", "review_runtime": "Code Review",
     "test_plan_review": "Code Review",
-    "test_plan": "Tester", "test_acceptance": "Tester", "test_design": "Tester",
+    "test_plan": "Tester", "test_acceptance": "Tester", "test_design": "Tester", "test": "Tester",
     "test_scenarios": "Tester", "test_wave": "Tester", "test_behavior": "Tester",
     "test_browser": "Tester", "browser_gate": "Tester", "security_scan": "Tester",
     "measure": "Tester", "hawkeye": "Tester",
     "publish": "Delivery", "watch": "Delivery", "recheck": "Delivery", "delivery": "Delivery",
 }
+
+_STAGE_CHECKLIST_IDS = {"PLAN", "APPROVE", "DEV", "REVIEW", "DELIVERY"}
+_TERMINAL_ALL_PASSED = {"complete", "completed", "draft"}
+_TERMINAL_ALL_PENDING = {"queued"}
+_TERMINAL_DOWNSTREAM_NA = {"blocked", "rejected", "failed", "interrupted", "stopped"}
 
 
 def _job_overall_status(state):
@@ -96,6 +101,18 @@ def _sqlite_checklist(job, job_events, agent_config=None):
 
     def role_model(role):
         return f"{cfg[role]['provider']}/{cfg[role]['model']}" if role in cfg else ""
+
+    def check_passed(value):
+        if isinstance(value, dict):
+            if "passed" in value:
+                return bool(value.get("passed"))
+            if "ok" in value:
+                return bool(value.get("ok"))
+            if "status" in value:
+                return _normalize_matrix_status(value.get("status")) == "passed"
+        if isinstance(value, str):
+            return _normalize_matrix_status(value) == "passed"
+        return bool(value)
 
     # 1. Planner work
     target_files = plan.get("files") or ([plan["file"]] if plan.get("file") else [])
@@ -174,9 +191,11 @@ def _sqlite_checklist(job, job_events, agent_config=None):
         before_val = (before_checks.get(name) if isinstance(before_checks, dict)
                       else (before_checks[pos] if isinstance(before_checks, list) and pos < len(before_checks) else None))
         if after_val is not None:
-            status = "passed" if after_val else "failed"
-            before_note = "baseline failed → candidate passed" if (before_val is False and after_val is True) else (
-                "candidate verified" if after_val else "candidate failed"
+            after_passed = check_passed(after_val)
+            before_passed = check_passed(before_val) if before_val is not None else None
+            status = "passed" if after_passed else "failed"
+            before_note = "baseline failed → candidate passed" if (before_passed is False and after_passed is True) else (
+                "candidate verified" if after_passed else "candidate failed"
             )
             reason = f"{role_model('tester')} · {before_note}" if role_model("tester") else before_note
         elif before_val is not None:
@@ -212,6 +231,177 @@ def _checklist_summary(items):
         else:
             counts["pending"] += 1
     return counts
+
+
+def _normalize_matrix_status(value):
+    if value in (True, "passed", "reviewed"):
+        return "passed"
+    if value in (False, "failed", "blocked", "flagged", "stopped"):
+        return "failed"
+    if value in ("running",):
+        return "running"
+    if value in ("waiting",):
+        return "waiting"
+    if value in ("na",):
+        return "na"
+    return "pending"
+
+
+def _fresh_matrix_comment(status, *, check_label=""):
+    if status == "passed":
+        return f"Verified in this run: {check_label}" if check_label else "Completed in this run"
+    if status == "failed":
+        return f"Failed in this run: {check_label}" if check_label else "Failed in this run"
+    if status == "running":
+        return "In progress"
+    if status == "waiting":
+        return "Waiting on prior stage"
+    if status == "na":
+        return "Not applicable after upstream outcome"
+    return "Not started yet"
+
+
+def _matrix_cells(stage_statuses, *, check_label=""):
+    return {
+        stage: {
+            "status": stage_statuses.get(stage, "pending"),
+            "comment": _fresh_matrix_comment(stage_statuses.get(stage, "pending"), check_label=check_label),
+        }
+        for stage in STAGES
+    }
+
+
+def _matrix_check_items(checklist):
+    return [item for item in (checklist or []) if item.get("id") not in _STAGE_CHECKLIST_IDS]
+
+
+def _build_checklist_matrix(parent_id, label, stage_rows, checklist_items, run_state):
+    state = str(run_state or "").lower()
+    stage_statuses = {name: "pending" for name in STAGES}
+    for row in stage_rows or []:
+        name = row.get("name")
+        if name in stage_statuses:
+            stage_statuses[name] = _normalize_matrix_status(row.get("status"))
+
+    if state in _TERMINAL_ALL_PASSED:
+        stage_statuses = {name: "passed" for name in STAGES}
+    elif state in _TERMINAL_ALL_PENDING:
+        stage_statuses = {name: "pending" for name in STAGES}
+    elif state in _TERMINAL_DOWNSTREAM_NA:
+        last_started = -1
+        for idx, stage_name in enumerate(STAGES):
+            if stage_statuses.get(stage_name) != "pending":
+                last_started = idx
+        for idx, stage_name in enumerate(STAGES):
+            if idx > last_started and stage_statuses.get(stage_name) == "pending":
+                stage_statuses[stage_name] = "na"
+
+    parent_cells = _matrix_cells(dict(stage_statuses))
+    children = []
+    has_failed_check = False
+    for item in checklist_items or []:
+        child_statuses = dict(stage_statuses)
+        child_label = str(item.get("label") or item.get("id") or "check")
+        if state in _TERMINAL_ALL_PASSED:
+            child_statuses = {name: "passed" for name in STAGES}
+        elif state in _TERMINAL_ALL_PENDING:
+            child_statuses = {name: "pending" for name in STAGES}
+        else:
+            check_status = _normalize_matrix_status(item.get("status"))
+            if check_status == "passed":
+                child_statuses["Tester"] = "passed"
+            elif check_status == "failed":
+                child_statuses["Tester"] = "failed"
+                child_statuses["Delivery"] = "na"
+                has_failed_check = True
+            elif child_statuses.get("Tester") != "na":
+                child_statuses["Tester"] = "pending"
+
+        children.append({
+            "id": str(item.get("id") or ""),
+            "label": child_label,
+            "cells": _matrix_cells(child_statuses, check_label=child_label),
+        })
+
+    if has_failed_check:
+        parent_cells["Delivery"] = {
+            "status": "na",
+            "comment": _fresh_matrix_comment("na", check_label="delivery"),
+        }
+
+    return {
+        "agents": list(STAGES),
+        "rows": [{
+            "id": str(parent_id or ""),
+            "label": str(label or ""),
+            "cells": parent_cells,
+            "children": children,
+        }],
+    }
+
+
+def _planner_checklist_from_row(row, steps):
+    checklist = _planner_checklist((row.get("spec") or {}), steps)
+    if checklist:
+        return checklist
+    checks = row.get("checks") or []
+    out = []
+    for idx, check in enumerate(checks):
+        if not isinstance(check, dict):
+            continue
+        cid = str(check.get("id") or f"C{idx + 1:02d}")
+        label = str(check.get("label") or check.get("expect") or check.get("test_case") or cid)
+        st = _normalize_matrix_status(check.get("status"))
+        out.append({
+            "id": cid,
+            "label": label,
+            "status": st,
+            "role": "tester",
+            "reason": str(check.get("reason") or st),
+        })
+    return out
+
+
+def _planner_overall_status(row, stages):
+    state = row.get("status") or row.get("state")
+    if row.get("paused"):
+        return "paused"
+    if state in ("approved", "complete", "passed", "merged"):
+        return "passed"
+    if state in ("failed", "blocked", "stopped", "rejected"):
+        return "failed"
+    if state in ("waiting", "draft", "clarify"):
+        return "waiting"
+    if any(s["status"] == "running" for s in stages):
+        return "running"
+    if any(s["status"] == "failed" for s in stages):
+        return "failed"
+    return state or "pending"
+
+
+def _planner_providers_models(steps):
+    providers_seen = sorted({
+        ((s.get("details") or {}).get("provider") or s.get("provider"))
+        for s in steps if ((s.get("details") or {}).get("provider") or s.get("provider"))
+    })
+    models_seen = sorted({
+        ((s.get("details") or {}).get("model") or s.get("model"))
+        for s in steps if ((s.get("details") or {}).get("model") or s.get("model"))
+    })
+    return providers_seen, models_seen
+
+
+def _planner_agent_work(steps):
+    return [
+        {
+            "stage": _STAGE_MAP.get(s.get("step"), s.get("step")),
+            "agent": (s.get("details") or {}).get("provider") or s.get("agent") or s.get("step"),
+            "kind": s.get("step"),
+            "status": s.get("status"),
+            "timestamp": s.get("finished_at") or s.get("started_at") or s.get("created_at"),
+        }
+        for s in steps
+    ]
 
 
 def _planner_stage_rows(steps):
@@ -290,6 +480,46 @@ def _planner_checklist(spec, steps):
     return items
 
 
+def project_planner_run(row, steps, agent_config=None, *, repository='', linked_job=None):
+    stages = _planner_stage_rows(steps)
+    checklist = _planner_checklist_from_row(row, steps)
+    providers_seen, models_seen = _planner_providers_models(steps)
+    overall = _planner_overall_status(row, stages)
+    ticket = row.get("request_id") or (linked_job.get("ticket") if linked_job else "")
+    task = (linked_job.get("task") if linked_job else None) or row.get("task") or (((row.get("spec") or {}).get("request") or {}).get("task") if row.get("spec") else None) or ticket
+    run_state = row.get("status") or row.get("state") or "pending"
+    run = {
+        "source": "planner",
+        "run_id": row.get("id") or row.get("run_id"),
+        "job_id": (linked_job or {}).get("id") if linked_job else None,
+        "ticket": ticket,
+        "task": task,
+        "revision": row.get("revision", 1),
+        "attempt": max((s.get("attempt", 1) for s in steps), default=row.get("attempt", 1)),
+        "repository": repository or row.get("repository") or row.get("repo") or ((linked_job or {}).get("repository") if linked_job else "") or ((linked_job or {}).get("repo") if linked_job else "") or "",
+        "state": run_state,
+        "status": overall,
+        "paused": bool(row.get("paused")),
+        "approved_by": row.get("approved_by"),
+        "providers": providers_seen,
+        "models": models_seen,
+        "created_at": row.get("created_at"),
+        "updated_at": row.get("updated_at"),
+        "stages": stages,
+        "checklist": checklist,
+        "checklist_summary": _checklist_summary(checklist),
+        "agent_work": _planner_agent_work(steps),
+    }
+    run["checklist_matrix"] = _build_checklist_matrix(
+        parent_id=ticket,
+        label=task,
+        stage_rows=stages,
+        checklist_items=_matrix_check_items(checklist),
+        run_state=run_state,
+    )
+    return run
+
+
 def read_planner_runs(scope, jobs):
     """Read all planner runs (with stages & checklists) for the configured scope from Postgres."""
     if not scope:
@@ -322,86 +552,70 @@ def read_planner_runs(scope, jobs):
             for step in all_steps:
                 steps_by_run.setdefault(step["run_id"], []).append(step)
         for row in run_rows:
-            steps = steps_by_run.get(row["id"], [])
-            stages = _planner_stage_rows(steps)
-            checklist = _planner_checklist(row.get("spec"), steps)
-            providers_seen = sorted({
-                (s.get("details") or {}).get("provider")
-                for s in steps if (s.get("details") or {}).get("provider")
-            })
-            models_seen = sorted({
-                (s.get("details") or {}).get("model")
-                for s in steps if (s.get("details") or {}).get("model")
-            })
             linked = jobs_by_ticket.get(row["request_id"])
-            if row["paused"]:
-                overall = "paused"
-            elif row["status"] in ("approved", "complete", "passed", "merged"):
-                overall = "passed"
-            elif row["status"] in ("failed", "blocked", "stopped", "rejected"):
-                overall = "failed"
-            elif row["status"] in ("waiting", "draft", "clarify"):
-                overall = "waiting"
-            elif any(s["status"] == "running" for s in stages):
-                overall = "running"
-            elif any(s["status"] == "failed" for s in stages):
-                overall = "failed"
-            else:
-                overall = row["status"] or "pending"
-            runs.append({
-                "source": "planner",
-                "run_id": row["id"],
-                "job_id": linked["id"] if linked else None,
-                "ticket": row["request_id"],
-                "task": (linked["task"] if linked else ((row.get("spec") or {}).get("request") or {}).get("task")
-                         or row["request_id"]),
-                "revision": row["revision"],
-                "attempt": max((s["attempt"] for s in steps), default=1),
-                "repository": repo_row["repository"],
-                "state": row["status"],
-                "status": overall,
-                "paused": bool(row["paused"]),
-                "approved_by": row["approved_by"],
-                "providers": providers_seen,
-                "models": models_seen,
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-                "stages": stages,
-                "checklist": checklist,
-                "checklist_summary": _checklist_summary(checklist),
-                "agent_work": [
-                    {
-                        "stage": _STAGE_MAP.get(s["step"], s["step"]),
-                        "agent": (s.get("details") or {}).get("provider") or s["step"],
-                        "kind": s["step"],
-                        "status": s["status"],
-                        "timestamp": s.get("finished_at") or s.get("started_at"),
-                    }
-                    for s in steps
-                ],
-            })
+            run = project_planner_run(
+                row,
+                steps_by_run.get(row["id"], []),
+                repository=repo_row["repository"],
+                linked_job=linked,
+            )
+            runs.append(run)
     return runs
 
 
 def project(jobs, events, *, planner_runs=None, agent_config=None):
     """Build the unified Runs Dashboard payload from SQLite jobs/events + optional Postgres planner runs."""
-    runs = list(planner_runs or [])
-    represented = {(r["job_id"], r["revision"]) for r in runs if r.get("job_id") is not None}
+    runs = []
+    for incoming in (planner_runs or []):
+        run = dict(incoming)
+        if "checklist_matrix" not in run:
+            run["checklist_matrix"] = _build_checklist_matrix(
+                parent_id=run.get("request_id") or run.get("ticket") or run.get("run_id"),
+                label=run.get("task") or run.get("ticket") or "",
+                stage_rows=run.get("stages") or [],
+                checklist_items=_matrix_check_items(run.get("checklist") or []),
+                run_state=run.get("state") or run.get("status"),
+            )
+        runs.append(run)
+
+    represented = {
+        (r.get("job_id"), r.get("revision", 1))
+        for r in runs if r.get("job_id") is not None
+    }
 
     events_by_job = {}
     for ev in events:
-        events_by_job.setdefault(ev.get("job"), []).append(ev)
+        events_by_job.setdefault(ev.get("job", ev.get("job_id")), []).append(ev)
 
     default_providers = sorted({v["provider"] for v in (agent_config or {}).values()})
     default_models = sorted({v["model"] for v in (agent_config or {}).values()})
 
     for job in jobs:
-        if (job["id"], job["revision"]) in represented:
+        job_id = job.get("id", job.get("job_id"))
+        revision = job.get("revision", 1)
+        if (job_id, revision) in represented:
             continue
-        job_events = [e for e in events_by_job.get(job["id"], []) if e.get("revision") in (None, job["revision"])]
-        run_id = next((e.get("run_id") for e in job_events if e.get("run_id")), f"job-{job['id']}-r{job['revision']}")
-        stages = _sqlite_stages(job, job_events)
-        checklist = _sqlite_checklist(job, job_events, agent_config=agent_config)
+
+        state = job.get("state", job.get("status", "pending"))
+        job_row = dict(job)
+        job_row["state"] = state
+
+        job_events = [
+            e for e in events_by_job.get(job_id, [])
+            if e.get("revision") in (None, revision)
+        ]
+        run_id = next((e.get("run_id") for e in job_events if e.get("run_id")), f"job-{job_id}-r{revision}")
+        stages = _sqlite_stages(job_row, job_events)
+        checklist = _sqlite_checklist(job_row, job_events, agent_config=agent_config)
+
+        checklist_matrix = _build_checklist_matrix(
+            parent_id=f"REQ-{job_id}",
+            label=job_row.get("task") or job_row.get("ticket") or "",
+            stage_rows=stages,
+            checklist_items=_matrix_check_items(checklist),
+            run_state=state,
+        )
+
         agent_work = [
             {
                 "stage": e.get("stage") or "system",
@@ -415,17 +629,18 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
         timestamps = [e["created"] for e in job_events if isinstance(e.get("created"), (int, float))]
         created_iso = datetime.fromtimestamp(min(timestamps)).isoformat() if timestamps else None
         updated_iso = datetime.fromtimestamp(max(timestamps)).isoformat() if timestamps else None
+
         runs.append({
             "source": "journal",
             "run_id": run_id,
-            "job_id": job["id"],
-            "ticket": job["ticket"],
-            "task": job["task"],
-            "revision": job["revision"],
-            "attempt": job["attempt"],
-            "repository": job.get("repository") or "",
-            "state": job["state"],
-            "status": _job_overall_status(job["state"]),
+            "job_id": job_id,
+            "ticket": job_row.get("ticket") or f"REQ-{job_id}",
+            "task": job_row.get("task") or "",
+            "revision": revision,
+            "attempt": job_row.get("attempt", 1),
+            "repository": job_row.get("repository") or job_row.get("repo") or "",
+            "state": state,
+            "status": _job_overall_status(state),
             "paused": False,
             "approved_by": None,
             "providers": default_providers,
@@ -435,6 +650,7 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
             "stages": stages,
             "checklist": checklist,
             "checklist_summary": _checklist_summary(checklist),
+            "checklist_matrix": checklist_matrix,
             "agent_work": agent_work,
         })
 
