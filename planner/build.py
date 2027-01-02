@@ -189,28 +189,58 @@ def resume_review(trace, handoff, attempt, source):
             "review_step": row["id"], "correction_file": filename, "attempt": row["attempt"]}
 
 
+def _review_window(path, text, line_number):
+    """Return 0-based line indices for the enclosing function/block around a cited review line."""
+    lines = text.splitlines()
+    if path.endswith(".py"):
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:
+            tree = None
+        if tree is not None:
+            best = None
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    start = getattr(node, "lineno", None)
+                    end = getattr(node, "end_lineno", None)
+                    if start is not None and end is not None and start <= line_number <= end:
+                        span = end - start
+                        if best is None or span < best[0]:
+                            best = (span, start, end)
+            if best is not None:
+                return set(range(best[1] - 1, best[2]))
+    radius = 15 if path.endswith(".py") else 20
+    low = max(0, line_number - 1 - radius)
+    high = min(len(lines), line_number + radius)
+    return set(range(low, max(low + 1, high)))
+
+
 def review_delta(handoff, source, prior, response, feedback):
     changes = apply_edits(handoff, prior, response)
-    allowed = {}
+    windows = {}
     for path, line in feedback["review_locations"]:
-        allowed.setdefault(path, set()).add(line - 1)
-    if not changes or not changes.keys() <= allowed.keys():
+        windows.setdefault(path, []).append(_review_window(path, prior.get(path, ""), line))
+    if not changes or not changes.keys() <= windows.keys():
         raise PermissionError("Review correction edits outside the flagged source")
     for path, updated in changes.items():
         opcodes = SequenceMatcher(None, prior[path].splitlines(keepends=True),
                                   updated.splitlines(keepends=True), autojunk=False).get_opcodes()
-        touched = set()
+        path_windows = windows[path]
+        permitted = set().union(*path_windows)
+        touched_windows = set()
         for action, start, end, *_ in opcodes:
             if action == "equal":
                 continue
-            permitted = allowed[path]
-            if ((start == end and not {start, start - 1} & permitted)
-                    or (start != end and not set(range(start,end)) <= permitted)):
+            span = {start, start - 1} if start == end else set(range(start, end))
+            if ((start == end and not span & permitted)
+                    or (start != end and not span <= permitted)):
                 raise PermissionError("Review correction changed an unflagged source line")
-            touched.update(permitted & ({start, start - 1} if start == end else set(range(start,end))))
-        if touched != allowed[path]:
+            for idx, win in enumerate(path_windows):
+                if span & win:
+                    touched_windows.add(idx)
+        if len(touched_windows) != len(path_windows):
             raise PermissionError("Review correction did not address every cited source line")
-    if changes.keys() != allowed.keys():
+    if changes.keys() != windows.keys():
         raise PermissionError("Review correction omitted an affected path")
     failures = [f for f in feedback["findings"] if "check_id" in f]
     return correct_candidate(handoff, source, prior, response, failures)
