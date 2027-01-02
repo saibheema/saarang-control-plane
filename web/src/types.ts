@@ -36,6 +36,7 @@ export interface JobPlan {
   question?: string;
   branch?: string;
   commit?: string;
+  graphify?: { nodes: number; edges: number; indexed_paths: string[] };
   file?: string;
   files?: string[];
   scope?: string[];
@@ -44,6 +45,7 @@ export interface JobPlan {
   test_command?: string;
   critic?: string;
   judge?: string;
+  assessment?: { passed: boolean; critic?: string; judge?: string };
 }
 
 export interface JobEvidence {

@@ -474,6 +474,14 @@ export function JobDetailPage({
             <div style={{ flex: '1 1 480px', display: 'flex', flexDirection: 'column', gap: 6 }}>
               <Heading level={1}>{job.task}</Heading>
               {job.plan?.change && <Text color="secondary">{job.plan.change}</Text>}
+              {job.repository && job.plan?.commit && (
+                <Text size="sm" color="secondary">
+                  <a href={`https://github.com/${job.repository}/commit/${job.plan.commit}`} target="_blank" rel="noreferrer">
+                    {job.repository} · {job.plan.commit.slice(0, 12)}
+                  </a>
+                  {job.plan.graphify && ` · Graphify · ${job.plan.graphify.nodes} nodes · ${job.plan.graphify.edges} edges`}
+                </Text>
+              )}
             </div>
 
             <div className="saarang-toolbar-group">
@@ -524,7 +532,7 @@ export function JobDetailPage({
               )}
               {canRetry && (
                 <Button
-                  label={retryAction === 'resume' ? 'Resume' : 'Retry'}
+                  label={retryAction === 'resume' ? 'Resume' : job.state === 'blocked' ? 'Retry planning' : 'Retry'}
                   variant="primary"
                   size="sm"
                   isLoading={busyAction === retryAction}
@@ -913,6 +921,13 @@ export function JobDetailPage({
             />
           )}
 
+          {job.plan?.assessment?.judge && (
+            <Banner
+              status={job.plan.assessment.passed ? 'info' : 'warning'}
+              title="Plan review"
+              description={job.plan.assessment.judge}
+            />
+          )}
           {(job.plan?.critic || job.plan?.judge) && (
             <Banner
               status={job.plan?.judge?.toLowerCase().includes('blocked') ? 'error' : 'info'}
