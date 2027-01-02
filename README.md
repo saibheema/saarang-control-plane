@@ -28,6 +28,63 @@ Every pipeline run produces an **Excel-style 6-Agent Sign-Off Matrix** (requirem
 
 ---
 
+## Platform Hierarchy: `Org → [Division] → [Project] → Repo`
+
+Most coding agents operate on one isolated folder at a time. **Saarang is designed as an organizational ADLC platform** with a flexible, deny-wins governance hierarchy inspired by cloud resource managers:
+
+```text
+Org (acme)                        ← Compliance floor: allowed providers, 4-eyes policy, base sandbox images, daily spend cap
+├── [Division] (commerce)         ← Optional: domain skills (PCI, WCAG accessibility, security rules), division budgets
+│   └── [Project] (checkout)      ← Optional: shared specs, cross-repo learnings, dependency awareness across services
+│       ├── Repo (acme/checkout-api)   ← Scoped paths, saarang.yaml deterministic gates, test image, parallel branch checks
+│       └── Repo (acme/checkout-web)   ← Playwright UI skill pack, frontend lint/build gates
+└── Repo (acme/shared-sdk)        ← Direct 2-level Org → Repo works out of the box (no boilerplate folders required)
+```
+
+| Adoption Profile | Lineage | Best For |
+|---|---|---|
+| **Solo / OSS** | `Org → Repo` | Individual developers & open-source repos — zero hierarchy boilerplate |
+| **Product Team** | `Org → Project → Repo` | Multi-repo apps sharing specs, frontend + backend context, and learnings |
+| **Enterprise** | `Org → Division → Project → Repo` | Regulated orgs needing deny-wins security/compliance floors per business unit |
+
+**Deny-wins inheritance:** A policy denial, protected path, or provider restriction set at `Org` or `Division` cannot be overridden by a lower `Project` or `Repo` — while lower scopes can freely specialize skills, model tiers, and deterministic test suites.
+
+---
+
+## Why Saarang Is Different (With Concrete Examples)
+
+| Capability | Single-Agent CLIs (`Codex`, `Claude Code`, `Aider`) | Sandboxed Coding Agents (`OpenHands`, `SWE-agent`) | Closed Cloud Agents (`Devin`, `Copilot Agent`) | **Saarang v0.2 Platform** |
+|---|---|---|---|---|
+| **Multi-provider role separation** | Single provider/model | Usually 1 model writes & checks | Locked to 1 vendor | **`copilot` + `codex` + `claude` mixed per role + auto-fallback** |
+| **Blind deterministic verification** | Agent runs & reads its own tests | Sandbox tests in same agent loop | Opaque remote CI | **Expected outputs held outside prompts in network-disabled Docker** |
+| **Adaptive risk tiers (`T0–T3`)** | Manual prompt discipline | One-size-fits-all loop | Fixed workflow | **Policy-driven `T0–T3` tiers + mandatory 4-eyes on high-risk paths** |
+| **Parallel same-repo conflict guide** | Manual git rebasing | Isolated workspaces | Manual PR conflict resolution | **Up to 3 parallel runs + auto clean-merge PR order & rebase guide** |
+| **Audit-grade sign-off artifact** | Chat transcript | Event stream | PR summary | **6-Agent Excel Sign-Off Matrix + hash-chained audit export (JSON/CSV/MD)** |
+| **Org → Division → Project → Repo** | None (single folder) | Single repo | Repo-level only | **Flexible 2–4 level deny-wins platform hierarchy** |
+| **Self-hosted & portable** | Local CLI only | Heavy runtime stack | SaaS-only | **Zero-Node Python server + offline Meta Astryx UI + native MCP server** |
+
+### Concrete Examples
+
+1. **Preventing "LLM Self-Grading" (Blind Deterministic QA)**
+   - *Typical agent*: Writes code, writes a loose test that matches its own bug, sees `pytest` exit 0, and declares victory.
+   - *Saarang*: Holds acceptance fixtures (`SAARANG_CASES_FILE`) **outside the model prompts and container**. The baseline must fail and the candidate must match every expected JSON output inside an ephemeral, network-disabled, read-only Docker container before `Release` can open a PR.
+
+2. **Cross-Model Adversarial Verification + Automatic Fallback**
+   - *Example*: Route **Architect** & **Code Reviewer** to `copilot/gemini-4-neon`, **Implementer** to `codex/gpt-6.1-terra`, and **QA Verifier** to `claude/claude-sonnet-4-6`. If a provider hits a rate limit, Saarang automatically fails over along the ordered fallback chain in `saarang.yaml` — eliminating correlated single-model blind spots.
+
+3. **Adaptive Risk Tiers (`T0` vs `T2`) Without Losing Auditability**
+   - *Story A ("Fix typo in README docstring")* → Classified **`T0 Fast-Track`** (`small` model). `Plan Gate` and `Code Reviewer` are recorded as `N/A · T0 policy`, while `QA Verifier` deterministic checks still run.
+   - *Story B ("Rotate JWT signing secret in `saarang/auth.py`")* → Touches a protected path in `saarang.yaml`, automatically escalated to **`T2 High-Risk`** (`expert` model), enforcing **4-eyes human approval** (`author ≠ approver`) plus the deterministic `cve_security` secret/dependency scan.
+
+4. **Parallel Same-Repo Delivery With Clean-Merge Guidance**
+   - *Scenario*: You launch **Run #12** (`saarang/auth.py` + `saarang/server.py`) and **Run #13** (`saarang/server.py` + `web/src/App.tsx`) concurrently in the 3-worker pool.
+   - *Saarang*: Automatically detects the overlap on `saarang/server.py` after completion, surfaces a **`⚠ Conflict`** banner in the UI, and generates a PR advisory showing the optimal merge order (`Merge Run #12 → Rebase Run #13`) with exact `git fetch && git rebase origin/main` commands for the human reviewer.
+
+5. **Native MCP Control From Any IDE or CLI**
+   - Run `python3 -m saarang mcp` to expose `saarang_list_runs`, `saarang_create_run`, `saarang_approve_plan`, `saarang_steer_run`, and `saarang_check_conflicts` directly inside VS Code, Copilot CLI, Claude Code, or Cursor — keeping Saarang as the single governed control plane across all developer surfaces.
+
+---
+
 ## Key Capabilities (v0.2)
 
 - **Meta Astryx ADLC Control Plane UI** — Built with React 19, TypeScript, and [Meta Astryx](https://github.com/facebook/astryx) (`@astryxdesign/core`, MIT), compiled into a zero-dependency offline bundle (`saarang/ui/astryx/`) served directly by Python (`python -m saarang serve`). Features Light/Dark/System themes, `⌘K` Command Palette, clickable 6-stage ADLC stepper, deterministic check filters, interactive Plan Gate editor, live Steering, inline `<CodeDiff>` comments, and Unified/Split diff views.
@@ -51,10 +108,11 @@ python3 -m saarang serve --open-browser
 - Click **Use sample task** → **Create run** → **Start** to watch a full 6-stage sandbox run execute, inspect the 6-agent sign-off matrix, approve gates, and review the diff.
 - The classic vanilla-JS interface remains available at `/legacy`.
 
-### 2. Run the CLI Sandbox & Unit Test Suite
+### 2. Run the CLI Sandbox, MCP Server & Unit Test Suite
 
 ```sh
 python3 -m saarang demo
+python3 -m saarang mcp --db ~/.saarang/demo.sqlite   # Stdio MCP server for VS Code / Copilot / Claude / Cursor
 python3 -m unittest discover -s tests -v
 ```
 
@@ -79,7 +137,7 @@ npm run build   # Type-checks (tsc --noEmit) and builds offline bundle into saar
 | [`web/`](web/) | Meta Astryx + React 19 + TypeScript Control Plane UI source (Vite offline build → `saarang/ui/astryx/`) |
 | [`control-plane/`](control-plane/) | Optional Linear webhook inbox service (PostgreSQL) |
 | [`infra/gke/`](infra/gke/) | Kubernetes / GKE deployment manifests and operational runbook |
-| [`tests/`](tests/) | 387+ Python unit/integration tests + Playwright E2E browser suites (`browser_smoke.cjs`, `desktop.cjs`) |
+| [`tests/`](tests/) | 398+ Python unit/integration tests + Playwright E2E browser suites (`browser_smoke.cjs`, `desktop.cjs`) |
 
 ---
 
