@@ -9,6 +9,7 @@ const assert = require("node:assert/strict");
 const python = process.env.SAARANG_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const compose = process.argv[2] === "--compose";
 const journal = compose ? null : process.argv[2];
+const requireDrawit = Boolean(journal) && process.env.SAARANG_TEST_DRAWIT === "1";
 const root = mkdtempSync(join(tmpdir(), "saarang smoke "));
 const db = journal || join(root, "workflow.sqlite");
 const env = { PATH: process.env.PATH, HOME: root, USERPROFILE: root, SystemRoot: process.env.SystemRoot,
@@ -37,6 +38,16 @@ async function main() {
     const click = name => page.getByRole("button", {name, exact: true})
       .or(page.getByRole("tab", {name, exact: true}))
       .or(page.getByRole("radio", {name, exact: true})).first().click();
+    let plannerDashboard;
+    if (requireDrawit) {
+      page.on("response", response => {
+        const path = new URL(response.url()).pathname;
+        if (response.ok() && (path === "/snapshot" || path === "/runs/dashboard")) {
+          plannerDashboard = response.json().then(body =>
+            path === "/snapshot" ? body.runs_dashboard : body).catch(() => null);
+        }
+      });
+    }
     await page.goto(line.toString().trim());
 
     await page.getByText(/Engine · Idle/).waitFor();
@@ -127,6 +138,11 @@ async function main() {
       await dialog.waitFor({state: "hidden"});
       assert.ok(await runRow.isVisible());
     }
+    let selectedRunId;
+    if (requireDrawit) {
+      selectedRunId = (await runRow.innerText()).match(/Run #(\d+)/)?.[1];
+      assert.ok(selectedRunId, "Missing selected run ID");
+    }
     await runRow.click();
     await page.locator(".adlc-stepper").waitFor();
     await page.locator(".checklist-matrix-table").waitFor();
@@ -148,7 +164,134 @@ async function main() {
     await click("Hawkeye");
     await page.getByRole("link", {name: /Open Hawkeye repository/}).waitFor();
     await click("Drawit");
-    await page.getByRole("link", {name: /Open Drawit repository/}).waitFor();
+    const currentSelector = 'section[aria-label="Current review diagrams"]:visible';
+    const previousSelector = 'section[aria-label="Diagram history"]:visible, '
+      + 'section[aria-label="Previous pending reviews"]:visible';
+    const missingText = /diagram (?:has )?not (?:been )?generated(?: yet)?/i;
+    const pendingText = /^Diagram validation pending\.$/i;
+    const currentSections = page.locator(currentSelector);
+    await currentSections.first().waitFor({state: "visible"});
+    const taskSections = page.locator("[data-drawit-task]:visible");
+    const scopes = await taskSections.count() ? await taskSections.all() : [page.locator(".work-preview:visible")];
+    let selectedRun;
+    if (requireDrawit) {
+      const dashboard = await plannerDashboard;
+      assert.ok(dashboard?.runs?.length, "Missing planner dashboard response");
+      selectedRun = dashboard.runs.find(run => String(run.job_id) === selectedRunId);
+      assert.equal(selectedRun?.source, "planner", "Selected planner run missing from dashboard");
+      assert.ok(selectedRun.drawit?.tasks?.length, "Missing selected run Drawit projection");
+      assert.deepEqual(await taskSections.evaluateAll(nodes => nodes.map(node => node.dataset.drawitTask)),
+        selectedRun.drawit.tasks.map(group => group.task));
+    }
+    const checkImage = async image => {
+      assert.match(await image.getAttribute("alt") || "", /drawit|diagram/i);
+      const svg = await image.evaluate(async node => {
+        if (!(node instanceof HTMLImageElement)) return null;
+        await node.decode();
+        const bounds = node.getBoundingClientRect();
+        if (!node.complete || node.naturalWidth <= 0 || node.naturalHeight <= 0
+            || bounds.width <= 0 || bounds.height <= 0) return null;
+        const source = node.currentSrc;
+        if (!source.startsWith("data:image/svg+xml;charset=utf-8,")) return null;
+        return decodeURIComponent(source.slice(source.indexOf(",") + 1));
+      });
+      assert.ok(svg, "Missing decoded SVG source");
+      return svg;
+    };
+    function* objects(value) {
+      if (!value || typeof value !== "object") return;
+      if (!Array.isArray(value)) yield value;
+      for (const child of Object.values(value)) yield* objects(child);
+    }
+    const checkReview = view => {
+        const query = `
+import json, os, sys
+import psycopg
+
+run_id, task, review_id = sys.argv[1:]
+with psycopg.connect(os.environ["SAARANG_PLANNER_DB"]) as db:
+    row = db.execute(
+        "SELECT details FROM planner_steps WHERE run_id=%s AND task_id=%s "
+        "AND id=%s AND step='review'",
+        (run_id, task, int(review_id)),
+    ).fetchone()
+print(json.dumps(row[0]))
+`;
+      assert.match(view.diff_digest, /^[a-f0-9]{64}$/);
+      const review = JSON.parse(execFileSync(python,
+        ["-c", query, String(view.run_id), view.task, String(view.review_id)], {env}));
+      assert.equal(review.candidate, view.candidate);
+      assert.equal(view.reviewer, review.model);
+      const pending = [...objects(review)].filter(item => item.status === "pending"
+        && item.run_id === String(view.run_id) && item.candidate === view.candidate
+        && item.reviewer === review.model && item.evidence === view.evidence);
+      assert.equal(pending.length, 1, "Expected one matching reviewer diagram");
+      assert.equal(view.diff_digest, pending[0].diff_digest);
+    };
+    let checkedImages = 0;
+    let checkedPending = 0;
+    for (const [index, scope] of scopes.entries()) {
+      const group = selectedRun?.drawit.tasks[index];
+      const current = scope.locator(currentSelector);
+      const previous = scope.locator(previousSelector);
+      assert.equal(await current.count(), 1);
+      assert.equal(await scope.locator("script, iframe, object, embed, svg, [srcdoc], [onload], [onerror]").count(), 0);
+      assert.doesNotMatch(await scope.innerText(), /<(?:script|html|iframe|svg)\b/i);
+      const missing = current.getByRole("status").filter({hasText: missingText});
+      const currentReviews = current.locator("article:visible");
+      const previousReviews = previous.locator("article:visible");
+      assert.equal(await missing.count(), await currentReviews.count() ? 0 : 1);
+      assert.equal(await previous.getByRole("status").filter({hasText: missingText}).count(), 0);
+      if (!journal) {
+        assert.equal(await missing.count(), 1);
+        assert.equal(await scope.locator("img:visible").count(), 0);
+      }
+      let scopedImages = 0;
+      for (const [reviews, historical] of [[currentReviews, false], [previousReviews, true]]) {
+        const expected = group ? (historical ? [...(group.history || [])] : [group.current].filter(Boolean)) : [];
+        if (group) assert.equal(await reviews.count(), expected.length);
+        for (const article of await reviews.all()) {
+          const heading = await article.locator("h4").innerText();
+          assert.match(heading, historical ? /^Previous review · / : /^(?:Latest review|Earlier review of this candidate) · /);
+          const images = article.locator("img:visible");
+          const pending = article.getByRole("status").filter({hasText: pendingText});
+          const failed = article.getByRole("status").filter({hasText: /Diagram generation failed\./i});
+          const imageCount = await images.count();
+          const pendingCount = await pending.count();
+          const failedCount = await failed.count();
+          assert.equal(imageCount + pendingCount + failedCount, 1, "Expected one review outcome");
+          const status = imageCount ? "ready" : pendingCount ? "pending" : "failed";
+          const svg = imageCount ? await checkImage(images) : null;
+          scopedImages += imageCount;
+          checkedImages += imageCount;
+          if (!group) continue;
+          const candidate = await article.locator("p > code").first().innerText();
+          const reviewer = await article.getByText(/^Reviewer · /).innerText();
+          const match = expected.findIndex(item => item.status === status
+            && item.run_id === selectedRun.run_id && item.revision === selectedRun.revision
+            && item.task === group.task && item.candidate === candidate && item.reviewer
+            && reviewer === `Reviewer · ${item.reviewer}`
+            && heading.endsWith(` · Revision ${item.revision} · Attempt ${item.attempt}`)
+            && (status !== "ready" || item.svg === svg));
+          assert.notEqual(match, -1, "Review must match its selected planner task and section");
+          const [view] = expected.splice(match, 1);
+          assert.ok(Number.isSafeInteger(view.review_id) && view.review_id > 0);
+          assert.equal(view.evidence, `review:${view.review_id}`);
+          if (status === "ready" || status === "pending") checkReview(view);
+          if (status === "pending") checkedPending += 1;
+        }
+        assert.equal(expected.length, 0, "Missing projected review");
+      }
+      assert.equal(await scope.locator("img:visible").count(), scopedImages);
+    }
+    assert.equal(await page.locator(".work-preview img:visible").count(), checkedImages);
+    if (requireDrawit) {
+      const projected = selectedRun.drawit.tasks.flatMap(group =>
+        [group.current, ...(group.history || [])].filter(Boolean));
+      assert.equal(checkedImages, projected.filter(item => item.status === "ready").length);
+      assert.equal(checkedPending, projected.filter(item => item.status === "pending").length);
+      assert.ok(checkedImages || checkedPending, "Expected a ready diagram or a bound pending review");
+    }
     await click("Configurables");
     await page.getByText(/Role-based access matrix pending/).waitFor();
     await click("New skill");

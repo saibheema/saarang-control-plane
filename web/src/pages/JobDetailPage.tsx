@@ -1026,7 +1026,87 @@ export function JobDetailPage({
             <AgentWork key={`${job.id}-${job.revision}`} job={job} run={runData} events={jobEvents}
               onDiff={() => onTabChange('Diff')} />
           )}
-          {(activeTab === 'Hawkeye' || activeTab === 'Drawit') && <IntegrationPreview name={activeTab} />}
+          {activeTab === 'Hawkeye' && <IntegrationPreview name={activeTab} />}
+          {activeTab === 'Drawit' && (() => {
+            if (runData?.source !== 'planner') return <IntegrationPreview name="Drawit" job={job} />;
+            type PreviewArtifact = NonNullable<JobRecord['drawit']>[number];
+            type Artifact = Omit<PreviewArtifact, 'status'> & {
+              task: string;
+              review_id: number;
+              evidence: string;
+              status: PreviewArtifact['status'] | 'pending';
+            };
+            type Task = { task: string; current: Artifact | null; history: Artifact[] | null };
+            const isPreview = (item: Artifact): item is Artifact & PreviewArtifact =>
+              item.status === 'ready' || item.status === 'failed';
+            const nonempty = (value: unknown): value is string =>
+              typeof value === 'string' && !!value.trim();
+            const run: DashboardRun & { drawit?: { tasks?: (Task | null)[] | null } | null } = runData;
+            const tasks = nonempty(run.run_id) && run.job_id === job.id &&
+              nonempty(run.ticket) && run.ticket === job.ticket &&
+              nonempty(run.repository) && run.repository === job.repository &&
+              Number.isSafeInteger(run.revision) && run.revision === job.revision && Array.isArray(run.drawit?.tasks)
+              ? run.drawit.tasks.filter((item): item is Task => typeof item?.task === 'string' && !!item.task.trim())
+              : [];
+            if (!tasks.length) {
+              return <IntegrationPreview name="Drawit" job={{ ...job, evidence: null, drawit: [] }} />;
+            }
+            return tasks.map(({ task, current, history }) => {
+              const matches = (item: Artifact | null): item is Artifact =>
+                !!item && item.run_id === run.run_id && item.revision === run.revision && item.task === task &&
+                Number.isSafeInteger(item.attempt) && item.attempt >= 0 && Number.isFinite(item.created) &&
+                nonempty(item.candidate) && nonempty(item.reviewer) &&
+                Number.isSafeInteger(item.review_id) && item.review_id > 0 &&
+                item.evidence === `review:${item.review_id}` &&
+                (item.status === 'pending' || isPreview(item));
+              const artifact = matches(current) ? current : null;
+              const previous = Array.isArray(history) ? history.filter(matches) : [];
+              const completed = previous.filter(isPreview);
+              const pending = previous.filter(item => item.status === 'pending');
+              const pendingReview = (item: Artifact, label: string) => (
+                <article className="work-body" key={item.review_id} style={{ overflowWrap: 'anywhere' }}>
+                  <h4>{label} · Revision {item.revision} · Attempt {item.attempt}</h4>
+                  <p>Reviewer · {item.reviewer}</p>
+                  <p>Candidate digest · <code>{item.candidate}</code></p>
+                  <p role="status">Diagram validation pending.</p>
+                </article>
+              );
+              const previewJob: JobRecord = {
+                ...job,
+                attempt: artifact?.attempt ?? job.attempt,
+                evidence: artifact ? { candidate: artifact.candidate } : null,
+                drawit: artifact && isPreview(artifact) ? [artifact] : [],
+              };
+              return <section key={`${run.run_id}-${task}`} data-drawit-task={task}>
+                <h3>{task}</h3>
+                {artifact?.status === 'pending' ? (
+                  <section className="work-preview">
+                    <h3>Drawit review diagrams</h3>
+                    <section aria-label="Current review diagrams">
+                      <h4>Current · Revision {artifact.revision} · Attempt {artifact.attempt}</h4>
+                      {pendingReview(artifact, 'Latest review')}
+                    </section>
+                  </section>
+                ) : <IntegrationPreview name="Drawit" job={previewJob} />}
+                {completed.length > 0 && (
+                  <div className="planner-drawit-history">
+                    {/* Keep historical reviews historical even when their candidate and attempt recur. */}
+                    <style>{`.planner-drawit-history > .work-preview > h3,
+                      .planner-drawit-history > .work-preview > [aria-label="Current review diagrams"] {
+                        display: none;
+                      }`}</style>
+                    <IntegrationPreview name="Drawit" job={{ ...job, evidence: null, drawit: completed }} />
+                  </div>
+                )}
+                {pending.length > 0 && (
+                  <section className="work-preview" aria-label="Previous pending reviews">
+                    <h3>{completed.length ? 'Pending history' : 'History'}</h3>
+                    {pending.map(item => pendingReview(item, 'Previous review'))}
+                  </section>
+                )}
+              </section>;
+            });
+          })()}
 
           {activeTab === 'Checklist' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

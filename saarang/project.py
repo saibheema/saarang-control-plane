@@ -954,7 +954,15 @@ def unified_patch(sources, changes, legacy=False):
     return "".join(result)
 
 
-def build(ticket, plan, active, lock_fd, track=None, reserve=None, progress=None):
+def candidate_digest(changes):
+    return hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()
+
+
+def patch_evidence(patch):
+    return "diff:" + hashlib.sha256(patch.encode()).hexdigest()
+
+
+def build(ticket, plan, active, lock_fd, track=None, reserve=None, progress=None, *, diagram=None):
     """Generate edits only for approved paths. No model output becomes a shell command."""
     config = check_settings(plan)
     if not config["image"] or not config["case_digest"] or not set(plan["files"]) <= set(plan["scope"]):
@@ -998,10 +1006,16 @@ def build(ticket, plan, active, lock_fd, track=None, reserve=None, progress=None
     diff = unified_patch(sources, changes)
     if not diff:
         raise PlanningError("The candidate has no changes")
+    candidate = candidate_digest(changes)
+    if diagram is not None:
+        require_active(active)
+        reference = diagram("review", sources, changes, candidate, patch_evidence(diff))
+        require_active(active)
+        diagram("qa", sources, changes, candidate, reference)
     after = run_checks("candidate", {**sources, **changes})
     evidence = {"base": sha, "diff": diff, "changes": changes, "before": before, "after": after,
                 "test_command": plan["test_command"], "image": plan["image"], "usage": [usage],
-                "candidate": hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()}
+                "candidate": candidate}
     evidence["suite"] = suite_digest(plan, sources)
     if after["exit"] != 0:
         return {**evidence, "passed": False}
