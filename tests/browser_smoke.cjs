@@ -34,16 +34,18 @@ async function main() {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
 
-    const click = name => page.getByRole("button", {name, exact: true}).click();
+    const click = name => page.getByRole("button", {name, exact: true})
+      .or(page.getByRole("tab", {name, exact: true}))
+      .or(page.getByRole("radio", {name, exact: true})).first().click();
     await page.goto(line.toString().trim());
 
-    await page.getByText(/(?:Demo|Runner) · off/).waitFor();
+    await page.getByText(/Engine · Idle/).waitFor();
     if (process.argv[3] === "--intake") {
       await page.getByLabel("Story title").fill("Default cart quantity");
       await page.getByLabel("Acceptance criteria").fill("Return one item for a new cart. Keep the integer type.");
       await click("Create story");
-      await page.getByText("Job 1", {exact: true}).first().waitFor();
-      await click("Dashboard");
+      await page.getByText("Run #1", {exact: true}).first().waitFor();
+      await click("Pipelines");
       await page.getByText("Default cart quantity").waitFor();
       assert.deepEqual(errors, []);
       console.log("Story submitted through browser");
@@ -58,13 +60,13 @@ async function main() {
         return response.json();
       };
       await click("Use sample task");
-      const created = await submit("Create job", "/file");
+      const created = await submit("Create run", "/file");
       assert.equal(created.jobs[0].state, "queued");
-      await page.getByText("Job 1", {exact: true}).first().waitFor();
-      const started = await submit("On", "/power");
+      await page.getByText("Run #1", {exact: true}).first().waitFor();
+      const started = await submit("Start", "/power");
       assert.equal(started.mode, "on");
-      await page.getByText(/(?:Demo|Runner) · on/).waitFor();
-      await click("Jobs");
+      await page.getByText(/Engine · Active/).waitFor();
+      await click("Runs");
       const waitFor = async (locator, stage) => {
         try {
           await locator.waitFor();
@@ -82,25 +84,26 @@ async function main() {
           throw new Error(stage + " · " + JSON.stringify(status));
         }
       };
-      await waitFor(page.getByText("Needs you 1"), "Plan decision");
-      await page.getByRole("button", {name: "Inbox 1"}).click();
+      await waitFor(page.getByText("Pending gates 1"), "Plan decision");
+      await page.getByRole("button", {name: "Approvals 1"}).click();
       await page.locator(".card").click();
       const approved = await submit("Approve plan", "/act");
       // The worker may already have claimed the approved job before the response arrives.
       assert.equal(approved.events.filter(event => event.job === 1 && event.kind === "approved").length, 1);
-      await waitFor(page.getByRole("button", {name: "Create demo draft", exact: true}), "Candidate review");
-      await submit("Create demo draft", "/act");
+      await waitFor(page.getByRole("button", {name: "Record draft", exact: true}), "Candidate review");
+      await submit("Record draft", "/act");
       await page.getByText("demo-pr/1").waitFor();
-      await click("Off");
-      await page.getByText(/(?:Demo|Runner) · off/).waitFor();
+      await click("Stop");
+      await page.getByText(/Engine · Idle/).waitFor();
     }
-    await click("Dashboard");
+    await click("Pipelines");
     const runRow = page.locator("table.runs-table tbody tr").first();
     await runRow.waitFor();
     await runRow.click();
+    await page.locator(".adlc-stepper").waitFor();
     await page.locator(".checklist-matrix-table").waitFor();
     await page.reload();
-    await click("Jobs");
+    await click("Runs");
     await page.locator(".card").click();
     await click("Timeline");
     const snapshot = await page.evaluate(async () => (await fetch("/snapshot", {
@@ -127,8 +130,8 @@ async function main() {
         execFileSync(python, ["-c", query, db], {env}));
       assert.deepEqual(rows, persisted);
       assert.deepEqual(await page.locator("[data-event-id]").evaluateAll(nodes =>
-        nodes.map(node => node.textContent.split("  ·  ").at(-1))),
-        ["Demo draft", "Review candidate", "Building", "Ready to build", "Approve plan", "Planning", "filed"]);
+        nodes.map(node => node.dataset.kind)),
+        ["draft", "review", "building", "approved", "design", "planning", "filed"]);
     }
     assert.deepEqual(errors, []);
     console.log(journal ? "Planner timeline matched CLI" : "Browser workflow matched SQLite");

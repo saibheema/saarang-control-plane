@@ -1,38 +1,97 @@
-# Saarang Control Plane
+# Saarang — Open-Source ADLC Control Plane
 
-**[Quick start](QUICKSTART.md)** · **[Testing readiness](TESTING.md)** · **[Planner and agents](planner/README.md)** · [Planned provider feature](docs/provider-backlog.md)
+[![CI](https://github.com/saibheema/saarang-control-plane/actions/workflows/checks.yml/badge.svg)](https://github.com/saibheema/saarang-control-plane/actions/workflows/checks.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](pyproject.toml)
+[![UI: Meta Astryx](https://img.shields.io/badge/UI-Meta%20Astryx%20%2B%20React%2019-1d4ed8.svg)](web/package.json)
 
-**Codex CLI is the only supported coding agent.** The free synthetic demo runs on macOS, Windows and Linux with Docker Compose or Python. It requires no agent account.
+**[Quick start](QUICKSTART.md)** · **[Testing readiness](TESTING.md)** · **[Planner & Agent Pipeline](planner/README.md)** · **[GKE Deployment](infra/gke/README.md)** · **[Contributing](CONTRIBUTING.md)**
 
-Saarang is a software factory for features, tickets and bug fixes. The local browser UI uses a SQLite journal. The optional GKE deployment serves the factory UI and manages the queue. The [build plan](BUILD-PLAN.md) describes the target architecture and the release gates.
+**Saarang** is an enterprise-ready, open-source **AI-Driven Software Delivery Lifecycle (ADLC) Control Plane**. It orchestrates multi-agent software delivery across **GitHub Copilot CLI**, **OpenAI Codex CLI**, and **Anthropic Claude Code**, separating model roles across a **6-stage ADLC pipeline** where every release is gated by **deterministic verification checks** and **4-eyes human/policy approvals**.
 
-The [local planner and agent workflow](planner/README.md) uses LangGraph, PostgreSQL and Docker for planning, isolated development, review, testing and optional GitHub delivery. See the workflow README for the planning graph, SQL schema, current role and delivery settings.
+---
 
-## Offline demo
+## Core Idea: Multi-Agent ADLC Pipeline + Deterministic Gates
 
-Use Python 3.9 or later. The demo needs no packages, accounts or credentials.
+Unlike single-agent "trust the LLM" loops, Saarang enforces **role separation** and **deterministic machine verification** at every stage:
+
+| # | ADLC Stage | Gate Kind | What It Owns |
+|---|---|---|---|
+| **1** | **Architect** (`Planner`) | `Agent` | Reads the repository graph, scopes bounded files, and drafts a specification + deterministic test plan |
+| **2** | **Plan Gate** (`Plan Review`) | `Human Gate` | Enforces 4-eyes scope & acceptance sign-off before any code is modified |
+| **3** | **Implementer** (`Developer`) | `Agent` | Generates scoped edits and unit tests in an isolated sandbox workspace |
+| **4** | **Code Reviewer** (`Code Review`) | `Agent` | Independent model audits the diff, architecture, edge cases, and line-level defects |
+| **5** | **QA Verifier** (`Tester`) | `Deterministic` | Runs sandboxed Docker unit suites, independent acceptance fixtures, and security scans (expected outputs stay outside model prompts) |
+| **6** | **Release** (`Delivery`) | `Deterministic` | Pushes branches, opens draft/ready PRs, watches CI checks, and emits tamper-evident audit trails |
+
+Every pipeline run produces an **Excel-style 6-Agent Sign-Off Matrix** (requirements & deterministic checks × all 6 stages with independent `Status` and `Evidence / Note` cells), exportable as **JSON**, **CSV**, or **GitHub/Jira Markdown**.
+
+---
+
+## Key Capabilities
+
+- **Meta Astryx ADLC Control Plane UI** — Built with React 19, TypeScript, and [Meta Astryx](https://github.com/facebook/astryx) (`@astryxdesign/core`, MIT), compiled into a zero-dependency offline bundle (`saarang/ui/astryx/`) served directly by Python (`python -m saarang serve`). Features Light/Dark/System themes, `⌘K` Command Palette, clickable 6-stage ADLC stepper, deterministic check filters, and Unified/Split `<CodeDiff>` viewer.
+- **Multi-Provider, Per-Role Model Routing** — Mix and match **GitHub Copilot CLI** (`copilot`), **Codex CLI** (`codex`), and **Claude Code** (`claude`) independently per role (`Architect`, `Implementer`, `Code Reviewer`, `QA Verifier`) from the **Agents** view or environment config.
+- **Deterministic Sandbox Verification** — Executes tests in ephemeral, network-disabled Docker containers with read-only scopes, cryptographic candidate digests, and independent expected-output evaluation.
+- **Enterprise Governance & HA** — Built-in HS256 JWT / OIDC JWKS authentication, RBAC (`viewer`, `developer`, `reviewer`, `admin`), 4-eyes separation of duties, tamper-evident hash-chained audit export (`/audit/export`), Prometheus `/metrics`, `/healthz` + `/readyz` probes, and PostgreSQL `SKIP LOCKED` distributed job claiming.
+- **Zero-Account Local Sandbox** — Runs end-to-end on macOS, Linux, and Windows with Python 3.9+ and zero external accounts, tokens, or Node runtime required.
+
+---
+
+## Quick Start
+
+### 1. Run the ADLC Control Plane Locally (Zero Runtime Dependencies)
+
+```sh
+python3 -m saarang serve --open-browser
+```
+
+- Opens the Meta Astryx ADLC Control Plane in your browser (authenticated via a per-session bearer token in the URL fragment — treat the printed URL as a credential).
+- Click **Use sample task** → **Create run** → **Start** to watch a full 6-stage sandbox run execute, inspect the 6-agent sign-off matrix, approve gates, and review the diff.
+- The classic vanilla-JS interface remains available at `/legacy`.
+
+### 2. Run the CLI Sandbox & Unit Test Suite
 
 ```sh
 python3 -m saarang demo
 python3 -m unittest discover -s tests -v
 ```
 
-The demo creates a temporary SQLite database, files a synthetic ticket, simulates both approvals, runs a failing baseline and a passing candidate in separate Python processes, and records a simulated draft PR. The JSON output includes the diff, acceptance evidence and ordered history. Only the built-in label fixture runs. The demo never submits a real PR.
+### 3. Frontend Development (`web/` — React 19 + Meta Astryx)
 
-## Local client and GKE factory
+Node.js is **only** needed when modifying the frontend source in [`web/`](web/); end users running `python -m saarang serve` require only Python.
 
-Use the [GKE deployment guide](infra/gke/README.md) to run the factory. The client needs macOS 13 or newer and the Xcode command line tools. Build it from the repository root.
+```sh
+cd web
+npm install
+npm run build   # Type-checks (tsc --noEmit) and builds offline bundle into saarang/ui/astryx/
+```
+
+---
+
+## Repository Layout
+
+| Path | Description |
+|---|---|
+| [`saarang/`](saarang/) | Control Plane HTTP server, SQLite/PostgreSQL store, auth/RBAC/audit, multi-provider runner, dashboard & matrix projection |
+| [`planner/`](planner/) | LangGraph multi-agent ADLC execution engine (Architect, Implementer, Code Reviewer, QA Verifier, Docker sandbox, Graphify) |
+| [`web/`](web/) | Meta Astryx + React 19 + TypeScript Control Plane UI source (Vite offline build → `saarang/ui/astryx/`) |
+| [`control-plane/`](control-plane/) | Optional Linear webhook inbox service (PostgreSQL) |
+| [`infra/gke/`](infra/gke/) | Kubernetes / GKE deployment manifests and operational runbook |
+| [`tests/`](tests/) | 387+ Python unit/integration tests + Playwright E2E browser suites (`browser_smoke.cjs`, `desktop.cjs`) |
+
+---
+
+## Local Client, GKE Deployment & Integrations
+
+Use the [GKE deployment guide](infra/gke/README.md) to run Saarang as a shared control plane, or build the optional macOS wrapper on macOS 13+:
 
 ```sh
 sh mac/build.sh
 open mac/.build/Saarang.app
 ```
 
-Enter the factory origin and its access token. The app renders the UI served by the factory. Closing the client leaves the factory running in its current mode. Use **Off** to stop processing. A new factory starts Off. Choose **Use sample task**, **Create job**, then **On** to exercise the demo. Approve the plan, inspect the diff and evidence, and create a demo draft.
-
-For offline browser development, use `python -m saarang serve --open-browser` from the repository root. On macOS or Linux use `python3` if needed. Treat the URL as a credential. To run the UI test, install Playwright in a separate development environment and make its Node package available to `tests/desktop.cjs`.
-
-Open **Repositories** to enter a GitHub repository and use **Check GitHub access**. This read-only check uses GitHub CLI and shows the default branch. For GKE, configure the repository, team UUID and test settings on the deployment. The offline development server also supports a local journal, Keychain and GitHub CLI.
+For enterprise auth (`SAARANG_JWT_SECRET`, `SAARANG_OIDC_JWKS_URL`, `SAARANG_REQUIRE_FOUR_EYES`), multi-provider configuration (`SAARANG_PLANNER_PROVIDER`, `SAARANG_DEV_PROVIDER`, `SAARANG_REVIEW_PROVIDER`, `SAARANG_TEST_PROVIDER`), and timeout tuning (`SAARANG_BUILD_TIMEOUT_SECONDS`), see [QUICKSTART.md](QUICKSTART.md) and [planner/README.md](planner/README.md).
 
 ## Linear preview
 

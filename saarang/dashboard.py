@@ -42,7 +42,14 @@ def _job_overall_status(state):
 
 def _sqlite_stages(job, job_events):
     state = job["state"]
-    has_plan = bool(job.get("plan"))
+    plan = job.get("plan") or {}
+    plan_question = (
+        isinstance(plan, dict)
+        and bool(plan.get("question"))
+        and not (plan.get("change") or plan.get("files") or plan.get("file")
+                 or plan.get("checks") or plan.get("expected_checks"))
+    )
+    has_plan = bool(plan) and not plan_question
     has_evidence = bool(job.get("evidence"))
     passed_evidence = has_evidence and bool(job["evidence"].get("passed"))
     approved = any(e.get("kind") == "approved" for e in job_events)
@@ -54,10 +61,14 @@ def _sqlite_stages(job, job_events):
         if name == "Planner":
             if state == "planning":
                 return "running"
+            if plan_question and state == "blocked":
+                return "waiting"
             if has_plan:
                 return "passed"
             return "failed" if failed else "pending"
         if name == "Plan Review":
+            if plan_question and state == "blocked":
+                return "pending"
             if state in ("design", "blocked"):
                 return "waiting"
             if approved or has_evidence or delivered:
@@ -247,25 +258,63 @@ def _normalize_matrix_status(value):
     return "pending"
 
 
-def _fresh_matrix_comment(status, *, check_label=""):
+def _fresh_matrix_comment(status, *, stage="", check_label="", reason=""):
+    clean_reason = str(reason or "").strip()
     if status == "passed":
-        return f"Verified in this run: {check_label}" if check_label else "Completed in this run"
+        if check_label:
+            if stage == "Planner":
+                return f"Scoped in plan: {check_label}"
+            if stage == "Plan Review":
+                return f"Approved criterion: {check_label}"
+            if stage == "Developer":
+                return f"Implemented for: {check_label}"
+            if stage == "Code Review":
+                return f"Code reviewed: {check_label}"
+            if stage == "Tester":
+                return clean_reason if clean_reason and clean_reason != "passed" else f"Verified: {check_label}"
+            if stage == "Delivery":
+                return f"Included in delivery: {check_label}"
+            return f"Verified in this run: {check_label}"
+        if stage == "Planner":
+            return "Plan drafted and scoped"
+        if stage == "Plan Review":
+            return "Plan approved"
+        if stage == "Developer":
+            return "Implementation complete"
+        if stage == "Code Review":
+            return "Code review approved"
+        if stage == "Tester":
+            return "All checks verified"
+        if stage == "Delivery":
+            return "Draft PR / artifact ready"
+        return "Completed in this run"
     if status == "failed":
-        return f"Failed in this run: {check_label}" if check_label else "Failed in this run"
+        if clean_reason and clean_reason != "failed":
+            return clean_reason
+        return f"Failed in {stage or 'run'}: {check_label}" if check_label else f"Failed in {stage or 'this run'}"
     if status == "running":
-        return "In progress"
+        return f"{stage} running" if stage else "In progress"
     if status == "waiting":
+        if stage == "Plan Review":
+            return "Awaiting human plan approval"
+        if stage == "Delivery":
+            return "Awaiting final delivery sign-off"
         return "Waiting on prior stage"
     if status == "na":
-        return "Not applicable after upstream outcome"
+        return f"Skipped — upstream stage halted before {stage}" if stage else "Not applicable after upstream outcome"
     return "Not started yet"
 
 
-def _matrix_cells(stage_statuses, *, check_label=""):
+def _matrix_cells(stage_statuses, *, check_label="", tester_reason=""):
     return {
         stage: {
             "status": stage_statuses.get(stage, "pending"),
-            "comment": _fresh_matrix_comment(stage_statuses.get(stage, "pending"), check_label=check_label),
+            "comment": _fresh_matrix_comment(
+                stage_statuses.get(stage, "pending"),
+                stage=stage,
+                check_label=check_label,
+                reason=tester_reason if stage == "Tester" else "",
+            ),
         }
         for stage in STAGES
     }
@@ -320,13 +369,17 @@ def _build_checklist_matrix(parent_id, label, stage_rows, checklist_items, run_s
         children.append({
             "id": str(item.get("id") or ""),
             "label": child_label,
-            "cells": _matrix_cells(child_statuses, check_label=child_label),
+            "cells": _matrix_cells(
+                child_statuses,
+                check_label=child_label,
+                tester_reason=str(item.get("reason") or ""),
+            ),
         })
 
     if has_failed_check:
         parent_cells["Delivery"] = {
             "status": "na",
-            "comment": _fresh_matrix_comment("na", check_label="delivery"),
+            "comment": _fresh_matrix_comment("na", stage="Delivery"),
         }
 
     return {
