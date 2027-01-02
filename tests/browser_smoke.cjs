@@ -95,7 +95,7 @@ async function main() {
       await page.getByText(/(?:Demo|Runner) · off/).waitFor();
     }
     await click("Dashboard");
-    const runRow = page.locator("tr.dashboard-run-row").first();
+    const runRow = page.locator("table.runs-table tbody tr").first();
     await runRow.waitFor();
     await runRow.click();
     await page.locator(".checklist-matrix-table").waitFor();
