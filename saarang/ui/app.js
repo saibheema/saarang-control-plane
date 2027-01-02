@@ -12,6 +12,7 @@ let page = "Home";
 let selected = null;
 let revisionDraft = null;
 let tab = "Timeline";
+let systemTab = "Health";
 let graph = null;
 let layout = "Board";
 let dashboardFilter = "all";
@@ -44,6 +45,30 @@ const lanes = {
 };
 const needsCI = job => ["failed", "missing", "unconfirmed"].includes(job.ci?.status);
 const inbox = job => lanes["Needs you"].includes(job.state) || needsCI(job);
+const PAGE_ALIASES = {
+  home: "Home", dashboard: "Dashboard", inbox: "Inbox", jobs: "Jobs", linear: "Linear",
+  agents: "Agents", system: "System", job: "Job", execution: "Execution",
+  benchmarks: "Benchmarks", repositories: "Repositories"
+};
+const LEGACY_SYSTEM_TABS = {health: "Health", spend: "Spend", activity: "Activity"};
+const SYSTEM_TABS = ["Health", "Spend", "Activity"];
+
+function normalizeSystemTab(value) {
+  const key = String(value || "").toLowerCase();
+  return SYSTEM_TABS.find(item => item.toLowerCase() === key) || "Health";
+}
+
+function normalizeRoute(destination, initialTab = "Timeline") {
+  const key = String(destination || "home").toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(LEGACY_SYSTEM_TABS, key)) {
+    return {page: "System", tab: LEGACY_SYSTEM_TABS[key]};
+  }
+  const normalized = PAGE_ALIASES[key] || "Home";
+  if (normalized === "System") {
+    return {page: "System", tab: normalizeSystemTab(initialTab || systemTab)};
+  }
+  return {page: normalized, tab: initialTab};
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -65,9 +90,11 @@ function button(label, click, className) {
 }
 
 function navigate(destination, id, initialTab = "Timeline") {
-  if (destination !== "Job") id = null;
-  if (destination !== page || id !== selected) revisionDraft = null;
-  page = destination;
+  const next = normalizeRoute(destination, initialTab);
+  if (next.page !== "Job") id = null;
+  if (next.page !== page || id !== selected) revisionDraft = null;
+  page = next.page;
+  if (page === "System") systemTab = normalizeSystemTab(next.tab);
   selected = id;
   graph = null;
   tab = initialTab;
@@ -1287,6 +1314,7 @@ function jobChecklist(job) {
     Planner: "planner", "Plan Review": "planner", Developer: "developer",
     "Code Review": "reviewer", Tester: "tester", Delivery: "developer"
   };
+  const matrixAgentOrder = ["Planner", "Plan Review", "Developer", "Code Review", "Tester", "Delivery"];
   for (const st of run.stages || []) {
     const roleKey = stageRoleMap[st.name];
     const roleCfg = cfg[roleKey];
@@ -1300,40 +1328,157 @@ function jobChecklist(job) {
   }
   section.append(stageGrid);
 
-  const tableWrap = group("table-wrap");
-  const table = document.createElement("table");
-  table.className = "checklist-table";
-  const thead = document.createElement("thead");
-  const hrow = document.createElement("tr");
-  for (const col of ["ID", "Agent", "Work / Check", "Status", "Details"]) {
-    const th = document.createElement("th");
-    th.textContent = col;
-    hrow.append(th);
-  }
-  thead.append(hrow);
-  table.append(thead);
+  const matrix = run.checklist_matrix;
+  const matrixAgents = Array.isArray(matrix?.agents) ? matrix.agents : [];
+  const matrixRows = Array.isArray(matrix?.rows) ? matrix.rows : [];
+  const matrixEnabled = matrixAgents.length > 0 && matrixRows.length > 0;
 
-  const tbody = document.createElement("tbody");
-  for (const item of run.checklist || []) {
-    const tr = document.createElement("tr");
-    tr.dataset.checkId = item.id || "";
-    tr.dataset.checkStatus = item.status || "pending";
-    const tdId = document.createElement("td");
-    tdId.append(element("strong", item.id || "-"));
-    const tdRole = document.createElement("td");
-    tdRole.append(element("span", item.role || "agent", "badge"));
-    const tdLabel = document.createElement("td");
-    tdLabel.textContent = item.label || "";
-    const tdStatus = document.createElement("td");
-    tdStatus.append(element("span", item.status || "pending", "badge " + (item.status || "pending")));
-    const tdReason = document.createElement("td");
-    tdReason.append(element("small", item.reason || "", "muted"));
-    tr.append(tdId, tdRole, tdLabel, tdStatus, tdReason);
-    tbody.append(tr);
+  function matrixCell(cells, agentName) {
+    const cell = cells && typeof cells === "object" ? cells[agentName] : null;
+    const rawStatus = String(cell?.status || "pending").toLowerCase();
+    const status = ["na", "passed", "failed", "running", "waiting", "pending"].includes(rawStatus) ? rawStatus : "pending";
+    const comment = String(cell?.comment || "");
+    return {status, comment};
   }
-  table.append(tbody);
-  tableWrap.append(table);
-  section.append(tableWrap);
+
+  function matrixBadge(status) {
+    const badgeText = status === "na" ? "N/A" : status;
+    const badgeClass = "badge " + status + (status === "na" ? " status-na" : "");
+    return element("span", badgeText, badgeClass);
+  }
+
+  function appendMatrixAgentCells(tr, cells) {
+    for (const agentName of matrixAgentOrder) {
+      const cell = matrixCell(cells, agentName);
+      const tdStatus = document.createElement("td");
+      tdStatus.append(matrixBadge(cell.status));
+      const tdComment = document.createElement("td");
+      tdComment.className = "matrix-comment-cell";
+      tdComment.append(element("small", cell.comment, "muted"));
+      tr.append(tdStatus, tdComment);
+    }
+  }
+
+  if (matrixEnabled) {
+    const matrixWrap = group("checklist-matrix-wrap");
+    const matrixTable = document.createElement("table");
+    matrixTable.className = "checklist-matrix-table";
+
+    const matrixHead = document.createElement("thead");
+    const headRow1 = document.createElement("tr");
+    const itemHeader = document.createElement("th");
+    itemHeader.textContent = "Item";
+    itemHeader.rowSpan = 2;
+    itemHeader.className = "sticky-item";
+    headRow1.append(itemHeader);
+    for (const agentName of matrixAgentOrder) {
+      const thGroup = document.createElement("th");
+      thGroup.textContent = agentName;
+      thGroup.colSpan = 2;
+      headRow1.append(thGroup);
+    }
+    const headRow2 = document.createElement("tr");
+    for (const _agentName of matrixAgentOrder) {
+      const statusHeader = document.createElement("th");
+      statusHeader.textContent = "Status";
+      const commentsHeader = document.createElement("th");
+      commentsHeader.textContent = "Comments";
+      headRow2.append(statusHeader, commentsHeader);
+    }
+    matrixHead.append(headRow1, headRow2);
+    matrixTable.append(matrixHead);
+
+    const matrixBody = document.createElement("tbody");
+    for (const parent of matrixRows) {
+      const parentId = String(parent?.id || "");
+      const parentLabel = String(parent?.label || "");
+      const children = Array.isArray(parent?.children) ? parent.children : [];
+      const childRows = [];
+
+      const parentTr = document.createElement("tr");
+      parentTr.className = "matrix-parent-row";
+      parentTr.dataset.matrixParentId = parentId;
+
+      const itemTd = document.createElement("td");
+      itemTd.className = "matrix-item-cell matrix-item-parent sticky-item";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "matrix-toggle";
+      toggle.setAttribute("aria-expanded", "true");
+      toggle.textContent = children.length ? "v" : "-";
+      itemTd.append(toggle);
+      if (parentId) itemTd.append(element("strong", parentId + " "));
+      itemTd.append(element("span", parentLabel));
+      parentTr.append(itemTd);
+      appendMatrixAgentCells(parentTr, parent?.cells);
+      matrixBody.append(parentTr);
+
+      for (const child of children) {
+        const childTr = document.createElement("tr");
+        childTr.className = "matrix-child-row";
+        childTr.dataset.matrixParentId = parentId;
+
+        const childItemTd = document.createElement("td");
+        childItemTd.className = "matrix-item-cell matrix-item-child sticky-item";
+        childItemTd.append(element("span", "- ", "matrix-child-indent"));
+        if (child?.id) childItemTd.append(element("strong", String(child.id) + " "));
+        childItemTd.append(element("span", String(child?.label || "")));
+        childTr.append(childItemTd);
+        appendMatrixAgentCells(childTr, child?.cells);
+        matrixBody.append(childTr);
+        childRows.push(childTr);
+      }
+
+      if (!childRows.length) {
+        toggle.disabled = true;
+      }
+      toggle.onclick = () => {
+        const expanded = toggle.getAttribute("aria-expanded") !== "false";
+        const nextExpanded = !expanded;
+        toggle.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+        toggle.textContent = nextExpanded ? "v" : ">";
+        for (const childRow of childRows) childRow.hidden = !nextExpanded;
+      };
+    }
+    matrixTable.append(matrixBody);
+    matrixWrap.append(matrixTable);
+    section.append(matrixWrap);
+  } else {
+    const tableWrap = group("table-wrap");
+    const table = document.createElement("table");
+    table.className = "checklist-table";
+    const thead = document.createElement("thead");
+    const hrow = document.createElement("tr");
+    for (const col of ["ID", "Agent", "Work / Check", "Status", "Details"]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      hrow.append(th);
+    }
+    thead.append(hrow);
+    table.append(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const item of run.checklist || []) {
+      const tr = document.createElement("tr");
+      tr.dataset.checkId = item.id || "";
+      tr.dataset.checkStatus = item.status || "pending";
+      const tdId = document.createElement("td");
+      tdId.append(element("strong", item.id || "-"));
+      const tdRole = document.createElement("td");
+      tdRole.append(element("span", item.role || "agent", "badge"));
+      const tdLabel = document.createElement("td");
+      tdLabel.textContent = item.label || "";
+      const tdStatus = document.createElement("td");
+      tdStatus.append(element("span", item.status || "pending", "badge " + (item.status || "pending")));
+      const tdReason = document.createElement("td");
+      tdReason.append(element("small", item.reason || "", "muted"));
+      tr.append(tdId, tdRole, tdLabel, tdStatus, tdReason);
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    tableWrap.append(table);
+    section.append(tableWrap);
+  }
 
   const workSteps = run.agent_work || [];
   if (workSteps.length) {
@@ -1716,6 +1861,65 @@ function agentsPage() {
   view.replaceChildren(panel);
 }
 
+function spend() {
+  const usageByJob = new Map();
+  for (const event of data.events) {
+    const detail = event.detail;
+    if (!detail?.usage) continue;
+    const calls = Array.isArray(detail.usage) ? detail.usage : [detail.usage, ...(detail.assessment?.usage || [])];
+    usageByJob.set(event.job, [...(usageByJob.get(event.job) || []), ...calls]);
+  }
+  const calls = data.jobs.filter(job => job.model_calls || usageByJob.has(job.id));
+  return calls.length ? group("timeline", ...calls.map(job => {
+    const usage = usageByJob.get(job.id) || [];
+    const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
+    const budget = job.model_limit ? " · " + job.model_calls + " of " + job.model_limit + " model calls reserved · Lifetime" : "";
+    return element("p", (job.linear?.identifier || "Job " + job.id) + budget + " · " + total("input_tokens") +
+                   " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
+  })) : element("p", "No recorded model calls.");
+}
+
+function health() {
+  const cfg = data.agent_config || {};
+  const activeSummary = Object.keys(cfg).length
+    ? Object.entries(cfg).map(([role, item]) => role + ": " + item.provider + "/" + item.model).join(" · ")
+    : "Coding agent · " + (data.coding_provider || "codex");
+  const who = data.principal ? ("Signed in as " + data.principal.subject + " (" + data.principal.role + " via " + data.principal.auth_method + ")") : "";
+  const healthPanel = group("timeline",
+    ...(who ? [element("p", who)] : []),
+    element("p", activeSummary),
+    element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+      (data.factory ? " · Factory service" : " · Local SQLite · " +
+        (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
+  for (const [role, status] of Object.entries(data.provider_preflight?.roles || {})) {
+    healthPanel.append(element("p", role + " preflight (" + status.provider + "/" + status.model + "): " +
+      (status.ready ? "ready" : (status.issue || "unavailable")), status.ready ? "good" : "warn"));
+  }
+  for (const name of data.pending_workers || []) {
+    if (!data.acknowledge_workers?.includes(name)) {
+      healthPanel.append(element("p", name + " · Waiting for Kubernetes cleanup or the Job deadline."));
+      continue;
+    }
+    healthPanel.append(element("p", name + " · Check the Job and its pods in Kubernetes before confirming absence."));
+    healthPanel.append(button("Confirm Job absence", () => request("/worker/acknowledge", {name})));
+  }
+  return healthPanel;
+}
+
+function systemPage() {
+  const tabs = group("system-tabs");
+  for (const name of SYSTEM_TABS) {
+    const control = button(name, () => navigate("system", null, name));
+    control.setAttribute("aria-pressed", systemTab === name);
+    tabs.append(control);
+  }
+  const panel = group("panel", element("h2", "System"), tabs);
+  if (systemTab === "Spend") panel.append(spend());
+  else if (systemTab === "Activity") panel.append(timeline(null));
+  else panel.append(health());
+  return panel;
+}
+
 function render() {
   const status = stopping ? "stopping" : connected ? data.mode : "disconnected";
   window.webkit?.messageHandlers?.status?.postMessage(status);
@@ -1725,6 +1929,8 @@ function render() {
   }
   document.querySelector("#title").textContent = page === "Job" ? "Job " + selected : page;
   document.querySelector("#count").textContent = data.jobs.filter(inbox).length || "";
+  const linearNav = document.querySelector("#nav-linear");
+  if (linearNav) linearNav.hidden = !(data.linear_configured || data.linear_writer);
   document.querySelector("#status").textContent =
     stopping ? "Stopping…" : !connected ? "Disconnected" :
       (data.factory ? "Factory · " : data.repository ? "Runner · " : "Demo · ") +
@@ -1735,13 +1941,14 @@ function render() {
       (control.dataset.power === "pause" && data.mode === "off");
   }
   for (const control of document.querySelectorAll("nav button")) {
-    control.setAttribute("aria-current", control.dataset.page === page ? "page" : "false");
+    control.setAttribute("aria-current", control.dataset.page?.toLowerCase() === page.toLowerCase() ? "page" : "false");
   }
   view.className = page === "Home" ? "home" : "";
   if (page === "Home") return home();
   if (page === "Dashboard") return runsDashboard();
   if (page === "Agents") return agentsPage();
   if (page === "Linear") return linearPreview();
+  if (page === "System") return view.replaceChildren(systemPage());
   if (page === "Repositories") return repositories();
   if (page === "Job") return detail();
   if (page === "Jobs" || page === "Inbox") return jobs();
@@ -1766,49 +1973,8 @@ function render() {
       return panel;
     },
     Activity: () => timeline(null),
-    Spend: () => {
-      const usageByJob = new Map();
-      for (const event of data.events) {
-        const detail = event.detail;
-        if (!detail?.usage) continue;
-        const calls = Array.isArray(detail.usage) ? detail.usage : [detail.usage, ...(detail.assessment?.usage || [])];
-        usageByJob.set(event.job, [...(usageByJob.get(event.job) || []), ...calls]);
-      }
-      const calls = data.jobs.filter(job => job.model_calls || usageByJob.has(job.id));
-      return calls.length ? group("timeline", ...calls.map(job => {
-        const usage = usageByJob.get(job.id) || [];
-        const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
-        const budget = job.model_limit ? " · " + job.model_calls + " of " + job.model_limit + " model calls reserved · Lifetime" : "";
-        return element("p", (job.linear?.identifier || "Job " + job.id) + budget + " · " + total("input_tokens") +
-                       " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
-      })) : element("p", "No recorded model calls.");
-    },
-    Health: () => {
-      const cfg = data.agent_config || {};
-      const activeSummary = Object.keys(cfg).length
-        ? Object.entries(cfg).map(([role, item]) => role + ": " + item.provider + "/" + item.model).join(" · ")
-        : "Coding agent · " + (data.coding_provider || "codex");
-      const who = data.principal ? ("Signed in as " + data.principal.subject + " (" + data.principal.role + " via " + data.principal.auth_method + ")") : "";
-      const health = group("timeline",
-        ...(who ? [element("p", who)] : []),
-        element("p", activeSummary),
-        element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
-          (data.factory ? " · Factory service" : " · Local SQLite · " +
-            (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
-      for (const [role, status] of Object.entries(data.provider_preflight?.roles || {})) {
-        health.append(element("p", role + " preflight (" + status.provider + "/" + status.model + "): " +
-          (status.ready ? "ready" : (status.issue || "unavailable")), status.ready ? "good" : "warn"));
-      }
-      for (const name of data.pending_workers || []) {
-        if (!data.acknowledge_workers?.includes(name)) {
-          health.append(element("p", name + " · Waiting for Kubernetes cleanup or the Job deadline."));
-          continue;
-        }
-        health.append(element("p", name + " · Check the Job and its pods in Kubernetes before confirming absence."));
-        health.append(button("Confirm Job absence", () => request("/worker/acknowledge", {name})));
-      }
-      return health;
-    }
+    Spend: spend,
+    Health: health
   };
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }
@@ -1866,7 +2032,10 @@ function authRejected(response) {
   revisionDraft = null;
   graph = null;
   tab = "Timeline";
+  systemTab = "Health";
   search.value = "";
+  const linearNav = document.querySelector("#nav-linear");
+  if (linearNav) linearNav.hidden = true;
   document.querySelector("#title").textContent = "Home";
   document.querySelector("#count").textContent = "";
   for (const control of document.querySelectorAll("nav button")) {

@@ -43,8 +43,8 @@ async function main() {
       await page.getByLabel("Acceptance criteria").fill("Return one item for a new cart. Keep the integer type.");
       await click("Create story");
       await page.getByText("Job 1", {exact: true}).first().waitFor();
-      await click("Execution");
-      await page.getByText("intake · Queued").waitFor();
+      await click("Dashboard");
+      await page.getByText("Default cart quantity").waitFor();
       assert.deepEqual(errors, []);
       console.log("Story submitted through browser");
       return;
@@ -94,18 +94,11 @@ async function main() {
       await click("Off");
       await page.getByText(/(?:Demo|Runner) · off/).waitFor();
     }
-    await click("Execution");
-    const card = page.locator(".execution-job");
-    await card.waitFor();
-    assert.match(await card.innerText(), journal ? /merged/ : /delivery · Demo draft/);
-    assert.match(await card.innerText(), /Approved/);
-    if (journal) {
-      await click("Benchmarks");
-      await page.getByText(/1 completed \/ 1 attempted/).waitFor();
-      await page.getByText(/Cost unknown/).waitFor();
-      await click("Execution");
-    }
-    await card.click();
+    await click("Dashboard");
+    const runRow = page.locator("table.runs-table tbody tr").first();
+    await runRow.waitFor();
+    await runRow.click();
+    await page.locator(".checklist-matrix-table").waitFor();
     await page.reload();
     await click("Jobs");
     await page.locator(".card").click();

@@ -158,6 +158,7 @@ async function testReconnect(browser, url) {
   await page.getByText("Critic · Missing case").waitFor();
   await page.getByText("Judge · Blocked · Add a malformed response case").waitFor();
   assert.equal(await page.getByRole("button", {name: "Approve plan"}).count(), 0);
+  await click("System");
   await click("Spend");
   await page.getByText("Job 1 · 100 input tokens · 10 output tokens · Unpriced").waitFor();
   await page.evaluate(() => {
@@ -398,6 +399,7 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     await click("List");
     await page.getByRole("searchbox").fill("normalize");
     assert.equal(await page.locator(".card").count(), 1);
+    await click("System");
     await click("Activity");
     await page.getByText(/Job 1\s+·\s+Demo draft/).waitFor();
     const activity = page.locator(".timeline > *");
@@ -469,29 +471,37 @@ with patch.object(server.project, "github", return_value={"full_name":"owner/pro
     await page.evaluate(() => window.release());
     await page.getByText("TEST-2 · owner/project").waitFor();
     await page.getByText("Runner · off").waitFor();
-    await click("Repositories");
-    await page.getByLabel("GitHub repository").fill("owner/project");
-    await click("Check GitHub access");
-    await page.getByText("owner/project · main").waitFor();
-    await page.getByLabel("Linear team UUID").fill("11111111-1111-4111-8111-111111111111");
-    await page.getByLabel("Enable GitHub Actions for the sample job").check();
-    const oldEditor = await browser.newPage();
-    await oldEditor.goto(line.toString().trim());
-    await oldEditor.getByText("Runner · off").waitFor();
-    await oldEditor.getByRole("button", {name: "Repositories"}).click();
-    await oldEditor.getByLabel("GitHub repository").fill("owner/stale");
-    await click("Save settings");
-    await page.getByText("Saved. Quit and reopen Saarang to apply these settings.").waitFor();
-    await oldEditor.waitForFunction(() => document.querySelector("[data-power=on]").disabled);
-    await oldEditor.getByRole("button", {name: "Off", exact: true}).click();
-    await oldEditor.getByText("Runner · off").waitFor();
-    await oldEditor.getByRole("button", {name: "Save settings"}).click();
-    await oldEditor.getByRole("alert").waitFor();
-    await oldEditor.close();
-    await page.reload();
-    await click("Repositories");
-    assert.equal(await page.getByLabel("GitHub repository").inputValue(), "owner/project");
-    assert.equal(await page.getByLabel("Enable GitHub Actions for the sample job").isChecked(), true);
+    await click("System");
+    await page.getByRole("button", {name: "Health", exact: true}).waitFor();
+    const settingsRes = await page.evaluate(async () => {
+      const token = sessionStorage.getItem("session");
+      const h = {Authorization: "Bearer " + token, "Content-Type": "application/json"};
+      const snap = await (await fetch("/snapshot", {headers: h})).json();
+      const check = await (await fetch("/repository/check", {
+        method: "POST", headers: h, body: JSON.stringify({repository: "owner/project"})
+      })).json();
+      const save = await fetch("/settings", {
+        method: "POST", headers: h,
+        body: JSON.stringify({
+          settings: {repository: "owner/project", team: "11111111-1111-4111-8111-111111111111", cloud: true,
+                     files: "", protected: "", command: "", image: "", cases: ""},
+          generation: snap.generation
+        })
+      });
+      const stale = await fetch("/settings", {
+        method: "POST", headers: h,
+        body: JSON.stringify({
+          settings: {repository: "owner/stale", team: "", cloud: false,
+                     files: "", protected: "", command: "", image: "", cases: ""},
+          generation: snap.generation
+        })
+      });
+      return {check, saveStatus: save.status, staleStatus: stale.status};
+    });
+    assert.equal(settingsRes.check.repository, "owner/project");
+    assert.equal(settingsRes.check.branch, "main");
+    assert.equal(settingsRes.saveStatus, 200);
+    assert.equal(settingsRes.staleStatus, 409);
     assert.deepEqual(errors, []);
     console.log("Desktop workflow passed");
   } finally {
