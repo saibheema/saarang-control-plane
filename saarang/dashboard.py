@@ -469,7 +469,10 @@ def _planner_agent_work(steps):
 
 def _planner_stage_rows(steps):
     buckets = {name: [] for name in STAGES}
+    latest = {}
     for step in steps:
+        latest[step["step"], step.get("task_id")] = step
+    for step in latest.values():
         stage = _STAGE_MAP.get(step["step"])
         if stage:
             buckets[stage].append(step)
@@ -486,12 +489,13 @@ def _planner_stage_rows(steps):
             status = "failed"
         elif "waiting" in statuses:
             status = "waiting"
-        elif all(s == "passed" for s in statuses):
+        elif all(s in ("passed", "scheduled") for s in statuses) and "passed" in statuses:
             status = "passed"
         else:
             status = statuses[-1]
-        starts = [e["started_at"] for e in entries if e.get("started_at")]
-        ends = [e["finished_at"] for e in entries if e.get("finished_at")]
+        history = [step for step in steps if _STAGE_MAP.get(step["step"]) == name]
+        starts = [e["started_at"] for e in history if e.get("started_at")]
+        ends = [e["finished_at"] for e in history if e.get("finished_at")]
         elapsed = None
         if starts and ends and status != "running":
             try:
@@ -516,6 +520,7 @@ def _planner_checklist(spec, steps):
             if step["status"] == "passed":
                 for cid in details.get("acceptance_ids") or []:
                     passed_ids.add(cid)
+                    failed_ids.discard(cid)
             for cid in details.get("failed_check_ids") or []:
                 failed_ids.add(cid)
         review_ledger = details.get("checklist_review")
@@ -630,10 +635,23 @@ def read_planner_runs(scope, jobs):
             return []
         grants = policy.resolve(db, scope, repo_row["repository"])
         policy.require(grants, "trace", "script")
+        # The planner stores timestamps on steps and publication state on delivery_runs.
+        # Match Timeline's latest-step selector for each intake revision.
         run_rows = db.execute("""
-            SELECT id, request_id, revision, status, paused, approved_by, spec,
-                   created_at::text AS created_at, updated_at::text AS updated_at
-            FROM planner_runs WHERE scope=%s ORDER BY updated_at DESC LIMIT 200
+            WITH activity AS (
+                SELECT r.id, r.request_id, r.revision, min(s.started_at) AS started,
+                       max(coalesce(s.finished_at,s.started_at)) AS updated, max(s.id) AS last_step
+                FROM planner_runs r JOIN planner_steps s ON s.run_id=r.id
+                WHERE r.scope=%s GROUP BY r.id
+            ), current_runs AS (
+                SELECT DISTINCT ON (request_id,revision) * FROM activity
+                ORDER BY request_id,revision,last_step DESC
+            )
+            SELECT r.id, r.request_id, r.revision, d.status, r.paused, r.approved_by, r.spec,
+                   a.started::text AS created_at, a.updated::text AS updated_at
+            FROM current_runs a JOIN planner_runs r ON r.id=a.id
+            LEFT JOIN delivery_runs d ON d.run_id=r.id
+            ORDER BY a.last_step DESC LIMIT 200
         """, (scope,)).fetchall()
         # Single batched query for all steps across runs (eliminates N+1 per-run queries).
         run_ids = [row["id"] for row in run_rows]
@@ -648,6 +666,9 @@ def read_planner_runs(scope, jobs):
                 steps_by_run.setdefault(step["run_id"], []).append(step)
         for row in run_rows:
             linked = jobs_by_ticket.get(row["request_id"])
+            if linked and (linked.get("repository") != repo_row["repository"]
+                           or linked.get("revision") != row["revision"]):
+                linked = None
             run = project_planner_run(
                 row,
                 steps_by_run.get(row["id"], []),

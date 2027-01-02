@@ -167,7 +167,7 @@ export function AgentWork({ job, run, events, onDiff }: {
     </>,
     Tester: <VerificationTable job={job} run={run} rows={rows} />,
     Delivery: <>
-      <p>{formatAdlcState(job.state)}</p>
+      <p>{formatAdlcState(run?.source === 'planner' ? run.state || run.status : job.state)}</p>
       {job.pr && (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(job.pr)
         ? <a href={job.pr} target="_blank" rel="noreferrer">GitHub PR #{job.pr.split('/').pop()} · {job.pr_status}</a>
         : <code>{job.pr}</code>)}

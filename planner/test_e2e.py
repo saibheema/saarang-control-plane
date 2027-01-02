@@ -173,6 +173,14 @@ class Lifecycle(WorkflowFixture):
         history = self.trace()
         self.assertEqual(history["run_id"], build["run_id"])
         self.assert_inventory(history)
+        from saarang import dashboard
+        runs = dashboard.read_planner_runs("repo", self.store.snapshot()["jobs"])
+        self.assertEqual([run["run_id"] for run in runs], [history["run_id"]])
+        self.assertEqual(runs[0]["job_id"], self.job)
+        self.assertEqual(runs[0]["state"], "merged")
+        self.assertEqual(runs[0]["work"]["acceptance"][0]["id"], "A1")
+        self.assertEqual(runs[0]["status"], "passed")
+        self.assertTrue(any(event["status"] == "failed" for event in runs[0]["agent_work"]))
         if os.getenv("SAARANG_TEST_BROWSER"):
             # Observe terminal delivery before the replay adds newer build steps.
             self.browser()

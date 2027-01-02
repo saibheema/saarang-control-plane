@@ -131,6 +131,13 @@ async function main() {
     await page.locator(".checklist-matrix-table").waitFor();
     await click("Agent Work");
     await page.locator(".agent-work .work-table").waitFor();
+    if (journal) {
+      const writer = page.locator(".agent-work details").filter({hasText: "Writer · Implementer"});
+      if (!await writer.evaluate(element => element.open)) {
+        await writer.locator("summary").click();
+      }
+      await page.locator(".work-case").first().waitFor();
+    }
     if (!journal) {
       const qa = page.locator(".work-table tbody tr");
       assert.equal(await qa.count(), 5);
