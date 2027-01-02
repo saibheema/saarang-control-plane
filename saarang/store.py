@@ -807,7 +807,8 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     if needs_setup:
                         result = {"question": f"Configure {imported['repository']} as the execution repository and retry."}
                     else:
-                        result = project.plan(ticket, imported["repository"], active, lock_fd, reserve, feedback=feedback)
+                        options = {"feedback": feedback} if feedback else {}
+                        result = project.plan(ticket, imported["repository"], active, lock_fd, reserve, **options)
                     state = "blocked" if "question" in result else "design"
                 else:
                     plan = json.loads(row["plan"])
