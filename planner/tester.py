@@ -144,9 +144,7 @@ def accepts(case, actual):
         actual = {k: v for k, v in actual.items() if k not in case.absent_or_null}
     if case.forbidden_text and contains_marker(actual, case.forbidden_text):
         return False
-    if case.driver == "python" or case.exact:
-        return policy.digest(actual) == policy.digest(case.expected)
-    return matches_fields(actual, case.expected)
+    return matches_fields(actual, case.expected, exact=case.exact)
 
 
 def contains_marker(value, markers):
@@ -889,16 +887,20 @@ sys.exit(result.returncode)
     return receipt
 
 
-def matches_fields(actual, expected):
+def matches_fields(actual, expected, *, exact=False):
     """Check selected object fields, ordered collection length and exact scalar types."""
     if expected == "__nonempty_str__":
         return isinstance(actual, str) and bool(actual.strip())
     if isinstance(expected, dict):
-        return isinstance(actual, dict) and all(
-            key in actual and matches_fields(actual[key], value) for key, value in expected.items())
+        if not isinstance(actual, dict):
+            return False
+        if exact and set(actual) != set(expected):
+            return False
+        return all(
+            key in actual and matches_fields(actual[key], value, exact=exact) for key, value in expected.items())
     if isinstance(expected, list):
         return isinstance(actual, list) and len(actual) == len(expected) and all(
-            matches_fields(a, b) for a, b in zip(actual, expected))
+            matches_fields(a, b, exact=exact) for a, b in zip(actual, expected))
     return type(actual) is type(expected) and actual == expected
 
 
