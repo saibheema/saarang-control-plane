@@ -3,7 +3,7 @@ import { Badge } from '@astryxdesign/core/Badge';
 import { Button } from '@astryxdesign/core/Button';
 import { ADLC_STAGES, formatAdlcState } from '../adlc';
 import { formatTimestamp } from '../api';
-import type { DashboardRun, JobEvent, JobRecord, Verification } from '../types';
+import type { DashboardRun, DrawitArtifact, JobEvent, JobRecord, Verification } from '../types';
 import { StatusBadge } from './StatusBadge';
 
 function sourceUrl(path: string, repo?: string, commit?: string) {
@@ -202,14 +202,96 @@ export function AgentWork({ job, run, events, onDiff }: {
   </section>;
 }
 
-export function IntegrationPreview({ name }: { name: 'Drawit' | 'Hawkeye' }) {
-  const hawkeye = name === 'Hawkeye';
+function drawitImageSource(artifact: DrawitArtifact) {
+  if (artifact.status !== 'ready' || typeof artifact.svg !== 'string' || !artifact.svg.trim()) return;
+  try {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(artifact.svg)}`;
+  } catch {
+    // A malformed Unicode sequence cannot be encoded as an image URI.
+    return;
+  }
+}
+
+function DrawitReview({ artifact, label }: { artifact: DrawitArtifact; label: string }) {
+  const image = drawitImageSource(artifact);
+  const created = new Date(artifact.created * 1000);
+  const sources = Array.isArray(artifact.sources)
+    ? artifact.sources.filter(path => typeof path === 'string') : [];
+  return <article className="work-body" style={{ overflowWrap: 'anywhere' }}>
+    <h4>{label} · Revision {artifact.revision} · Attempt {artifact.attempt}</h4>
+    <div className="work-meta">
+      <span>Reviewer · {artifact.reviewer}</span>
+      {Number.isFinite(created.getTime())
+        ? <time dateTime={created.toISOString()}>{formatTimestamp(artifact.created)}</time>
+        : <span>Date unavailable</span>}
+    </div>
+    <p>Candidate digest · <code>{artifact.candidate}</code></p>
+    {artifact.status === 'failed' ? <p role="status">
+      <strong>Diagram generation failed.</strong>{' '}
+      {typeof artifact.reason === 'string' && artifact.reason.trim() ? artifact.reason : 'No reason recorded.'}
+    </p> : image ? <img
+      src={image}
+      alt={`Drawit review diagram for revision ${artifact.revision}, attempt ${artifact.attempt}`}
+      style={{ maxWidth: '100%', height: 'auto' }}
+    /> : <p role="status">Diagram unavailable. No usable SVG was recorded.</p>}
+    <h5>Sources</h5>
+    {sources.length > 0
+      ? <ul>{sources.map((path, index) => <li key={index}><code>{path}</code></li>)}</ul>
+      : <p>No source files recorded.</p>}
+  </article>;
+}
+
+function DrawitPreview({ job }: { job?: JobRecord }) {
+  const candidate = job?.evidence?.candidate;
+  const current: DrawitArtifact[] = [];
+  const history: DrawitArtifact[] = [];
+  const artifacts = Array.isArray(job?.drawit) ? job.drawit : [];
+  for (const artifact of artifacts) {
+    if (!artifact || !Number.isFinite(artifact.revision) || !Number.isFinite(artifact.attempt) ||
+        !Number.isFinite(artifact.created) || typeof artifact.candidate !== 'string' ||
+        typeof artifact.reviewer !== 'string' || (artifact.status !== 'ready' && artifact.status !== 'failed')) continue;
+    if (job && typeof candidate === 'string' && candidate.trim() &&
+        artifact.revision === job.revision && artifact.attempt === job.attempt && artifact.candidate === candidate) {
+      current.push(artifact);
+    } else {
+      history.push(artifact);
+    }
+  }
+  const newestFirst = (a: DrawitArtifact, b: DrawitArtifact) => b.created - a.created;
+  current.sort(newestFirst);
+  history.sort(newestFirst);
+  return <section className="work-preview">
+    <h3>Drawit review diagrams</h3>
+    <section aria-label="Current review diagrams">
+      <h4>Current{job && <> · Revision {job.revision} · Attempt {job.attempt}</>}</h4>
+      {current.length === 0 && <>
+        <p role="status">Diagram not generated for the current revision and attempt.</p>
+        {typeof candidate === 'string' && candidate.trim() &&
+          <p>Candidate digest · <code style={{ overflowWrap: 'anywhere' }}>{candidate}</code></p>}
+      </>}
+      {current.map((artifact, index) => <DrawitReview
+        key={`${job?.id}-${artifact.run_id}-${artifact.created}-${index}`}
+        artifact={artifact}
+        label={index === 0 ? 'Latest review' : 'Earlier review of this candidate'}
+      />)}
+    </section>
+    {history.length > 0 && <section aria-label="Diagram history">
+      <h3>History</h3>
+      {history.map((artifact, index) => <DrawitReview
+        key={`${job?.id}-${artifact.run_id}-${artifact.created}-${index}`}
+        artifact={artifact}
+        label="Previous review"
+      />)}
+    </section>}
+  </section>;
+}
+
+export function IntegrationPreview({ name, job }: { name: 'Drawit' | 'Hawkeye'; job?: JobRecord }) {
+  if (name === 'Drawit') return <DrawitPreview job={job} />;
   return <section className="work-preview">
     <Badge label="Planned integration" variant="neutral" />
     <h3>{name}</h3>
-    <p>{hawkeye
-      ? 'When QA detects a visible change, Hawkeye will create a UI test. This tab will show the recorded JSON steps, Playwright replay results and screen recording.'
-      : 'This tab will show the diagram changes for the run. Select a component to explore its connections and the files behind the change.'}</p>
+    <p>When QA detects a visible change, Hawkeye will create a UI test. This tab will show the recorded JSON steps, Playwright replay results and screen recording.</p>
     <a href={`https://github.com/saibheema/${name.toLowerCase()}`} target="_blank" rel="noreferrer">
       Open {name} repository ↗
     </a>

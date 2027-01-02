@@ -62,6 +62,7 @@ EXITS = {
     "integrate": "Verify the combined wave and all earlier acceptance checks before saving edits",
     "measure": "Measure every approved target with a protected probe and compare on the host",
     "review": "Accept the scoped change or stop with a concrete defect and a source location",
+    "test_drawit": "Independently validate the reviewed architecture against the scoped candidate",
     "review_runtime": "Record independent review of one exact scoped runtime successor",
     "review_static": "Preserve existing tests and check that new test methods contain assertions",
     "test_scenarios": "Execute every independent task scenario in a fresh container",
@@ -216,7 +217,7 @@ class Trace:
                             "handoff_digest", "spec_hash", "repair_keys", "correction", "recalled_event_ids",
                             "request_bytes", "reply_digest", "decision", "missing_methods",
                             "received_methods", "requested_methods", "suite_digest", "case_ids", "results_digest",
-                            "checklist", "checklist_review", "review_inputs_digest"):
+                            "checklist", "checklist_review", "review_inputs_digest", "drawit_digest"):
                     if key in record.details:
                         event[key] = record.details[key]
                 if record.turn is not None:

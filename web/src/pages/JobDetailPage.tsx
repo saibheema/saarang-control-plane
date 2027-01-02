@@ -1026,7 +1026,207 @@ export function JobDetailPage({
             <AgentWork key={`${job.id}-${job.revision}`} job={job} run={runData} events={jobEvents}
               onDiff={() => onTabChange('Diff')} />
           )}
-          {(activeTab === 'Hawkeye' || activeTab === 'Drawit') && <IntegrationPreview name={activeTab} />}
+          {activeTab === 'Hawkeye' && <IntegrationPreview name={activeTab} />}
+          {activeTab === 'Drawit' && (() => {
+            if (runData?.source !== 'planner') {
+              type DirectArtifact = NonNullable<JobRecord['drawit']>[number] & {
+                job_id: number;
+                evidence: string;
+                digest: string;
+                diff_digest?: string;
+                refs?: { path: string; line: number; side: 'before' | 'after'; node?: string; edge?: number }[];
+              };
+              type UnfinishedReview = {
+                job_id: number;
+                run_id: string;
+                revision: number;
+                attempt: number;
+                candidate: string;
+                reviewer: string;
+                evidence: string;
+                digest: string;
+                created: number;
+                status: 'pending' | 'qa_recorded';
+                artifact?: DirectArtifact;
+              };
+              const { drawit_unfinished: item } = job as JobRecord & { drawit_unfinished?: UnfinishedReview };
+              const interrupted = job.state === 'interrupted' || job.state === 'held';
+              const hash = (value: unknown): value is string =>
+                typeof value === 'string' && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
+              if (!item || job.evidence != null || item.job_id !== job.id ||
+                  !Number.isSafeInteger(item.revision) || item.revision !== job.revision || item.revision < 1 ||
+                  !Number.isSafeInteger(item.attempt) || item.attempt !== job.attempt || item.attempt < 0 ||
+                  typeof item.run_id !== 'string' || !item.run_id.trim() ||
+                  (runData && (runData.run_id !== item.run_id ||
+                    (runData.attempt != null && runData.attempt !== item.attempt))) ||
+                  item.reviewer !== 'saarang-reviewer' || !hash(item.candidate) || !hash(item.digest) ||
+                  typeof item.evidence !== 'string' || !item.evidence.startsWith('diff:') ||
+                  !hash(item.evidence.slice(5)) || !Number.isFinite(item.created) || item.created <= 0 ||
+                  !((item.status === 'pending' && (job.state === 'building' || interrupted)) ||
+                    (item.status === 'qa_recorded' && interrupted))) {
+                return <IntegrationPreview name="Drawit" job={job} />;
+              }
+              const artifact = item.status === 'qa_recorded' ? item.artifact : undefined;
+              if (item.status === 'qa_recorded' && (!artifact || artifact.job_id !== job.id ||
+                  artifact.run_id !== item.run_id || artifact.revision !== item.revision ||
+                  artifact.attempt !== item.attempt || artifact.candidate !== item.candidate ||
+                  artifact.reviewer !== item.reviewer || artifact.evidence !== item.evidence ||
+                  artifact.digest !== item.digest || artifact.created !== item.created ||
+                  !Array.isArray(artifact.sources) || !artifact.sources.every(path => typeof path === 'string') ||
+                  (artifact.status !== 'ready' && artifact.status !== 'failed') ||
+                  (artifact.status === 'ready' && (typeof artifact.svg !== 'string' || !artifact.svg.trim() ||
+                    !Array.isArray(artifact.refs) || !artifact.refs.length)) ||
+                  (artifact.status === 'failed' && artifact.svg !== undefined) ||
+                  (artifact.refs !== undefined && (artifact.diff_digest !== item.evidence.slice(5) ||
+                    !Array.isArray(artifact.refs) || artifact.refs.length > 24 ||
+                    !artifact.refs.every(ref => ref && typeof ref.path === 'string' &&
+                      Number.isSafeInteger(ref.line) && ref.line > 0 && ref.line <= 6001 &&
+                      (ref.side === 'before' || ref.side === 'after')))))) {
+                return <IntegrationPreview name="Drawit" job={job} />;
+              }
+              const drawitImageSource = (artifact: DirectArtifact): string | undefined => {
+                if (artifact.status !== 'ready' || typeof artifact.svg !== 'string' || !artifact.svg.trim()) return;
+                try {
+                  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(artifact.svg)}`;
+                } catch {
+                  // A malformed Unicode sequence cannot be encoded as an image URI.
+                  return;
+                }
+              };
+              const image = artifact ? drawitImageSource(artifact) : undefined;
+              const history = Array.isArray(job.drawit) ? job.drawit.filter(previous =>
+                previous && Number.isSafeInteger(previous.revision) && Number.isSafeInteger(previous.attempt) &&
+                (previous.revision < job.revision ||
+                  (previous.revision === job.revision && previous.attempt < job.attempt)) &&
+                hash(previous.candidate) && previous.reviewer === 'saarang-reviewer' &&
+                (previous.status === 'ready' || previous.status === 'failed')) : [];
+              return <section className="work-preview">
+                <h3>Drawit review diagrams</h3>
+                <section aria-label="Current review diagrams">
+                  <h4>Current · Revision {item.revision} · Attempt {item.attempt}</h4>
+                  <article className="work-body" style={{ overflowWrap: 'anywhere' }}>
+                    <p>Reviewer · {item.reviewer}</p>
+                    <p>Candidate digest · <code>{item.candidate}</code></p>
+                    <p role="status">
+                      {item.status === 'pending' ? 'Awaiting QA.' : 'QA recorded, build interrupted.'}{' '}
+                      {item.status === 'pending' && interrupted && 'Build interrupted. '}
+                      No final evidence. No downstream approval.
+                    </p>
+                    {artifact && <div className="direct-drawit-interrupted">
+                      <p>Evidence · <code>{artifact.evidence}</code></p>
+                      <p>Artifact digest · <code>{artifact.digest}</code></p>
+                      <p>Recorded · {formatTimestamp(artifact.created)}</p>
+                      {artifact.status === 'failed' ? <p role="status">
+                        <strong>Diagram generation failed.</strong>{' '}
+                        {typeof artifact.reason === 'string' && artifact.reason.trim()
+                          ? artifact.reason.slice(0, 1000) : 'Diagram unavailable.'}
+                      </p> : image ? <img
+                        src={image}
+                        alt={`Drawit review diagram for revision ${item.revision}, attempt ${item.attempt}`}
+                        style={{ maxWidth: '100%', height: 'auto' }}
+                      /> : <p role="status">Diagram unavailable. No usable SVG was recorded.</p>}
+                      <h5>Sources</h5>
+                      {artifact.sources.length > 0
+                        ? <ul>{artifact.sources.map((path, index) => <li key={index}><code>{path}</code></li>)}</ul>
+                        : <p>No source files recorded.</p>}
+                      {artifact.refs && artifact.refs.length > 0 && <>
+                        <h5>Source references</h5>
+                        <ul>{artifact.refs.map((ref, index) => (
+                          <li key={index}><code>{ref.path}:{ref.line}</code> · {ref.side}</li>
+                        ))}</ul>
+                      </>}
+                    </div>}
+                  </article>
+                </section>
+                {history.length > 0 && <div className="direct-drawit-history" ref={container => {
+                  // IntegrationPreview always includes an empty current section for historical records.
+                  const placeholder = container?.querySelector<HTMLElement>(
+                    ':scope > .work-preview > [aria-label="Current review diagrams"]',
+                  );
+                  if (placeholder) placeholder.hidden = true;
+                }}>
+                  <IntegrationPreview name="Drawit" job={{ ...job, drawit: history }} />
+                </div>}
+              </section>;
+            }
+            type PreviewArtifact = NonNullable<JobRecord['drawit']>[number];
+            type Artifact = Omit<PreviewArtifact, 'status'> & {
+              task: string;
+              review_id: number;
+              evidence: string;
+              status: PreviewArtifact['status'] | 'pending';
+            };
+            type Task = { task: string; current: Artifact | null; history: Artifact[] | null };
+            const isPreview = (item: Artifact): item is Artifact & PreviewArtifact =>
+              item.status === 'ready' || item.status === 'failed';
+            const nonempty = (value: unknown): value is string =>
+              typeof value === 'string' && !!value.trim();
+            const run: DashboardRun & { drawit?: { tasks?: (Task | null)[] | null } | null } = runData;
+            const tasks = nonempty(run.run_id) && run.job_id === job.id &&
+              nonempty(run.ticket) && run.ticket === job.ticket &&
+              nonempty(run.repository) && run.repository === job.repository &&
+              Number.isSafeInteger(run.revision) && run.revision === job.revision && Array.isArray(run.drawit?.tasks)
+              ? run.drawit.tasks.filter((item): item is Task => typeof item?.task === 'string' && !!item.task.trim())
+              : [];
+            if (!tasks.length) {
+              return <IntegrationPreview name="Drawit" job={{ ...job, evidence: null, drawit: [] }} />;
+            }
+            return tasks.map(({ task, current, history }) => {
+              const matches = (item: Artifact | null): item is Artifact =>
+                !!item && item.run_id === run.run_id && item.revision === run.revision && item.task === task &&
+                Number.isSafeInteger(item.attempt) && item.attempt >= 0 && Number.isFinite(item.created) &&
+                nonempty(item.candidate) && nonempty(item.reviewer) &&
+                Number.isSafeInteger(item.review_id) && item.review_id > 0 &&
+                item.evidence === `review:${item.review_id}` &&
+                (item.status === 'pending' || isPreview(item));
+              const artifact = matches(current) ? current : null;
+              const previous = Array.isArray(history) ? history.filter(matches) : [];
+              const completed = previous.filter(isPreview);
+              const pending = previous.filter(item => item.status === 'pending');
+              const pendingReview = (item: Artifact, label: string) => (
+                <article className="work-body" key={item.review_id} style={{ overflowWrap: 'anywhere' }}>
+                  <h4>{label} · Revision {item.revision} · Attempt {item.attempt}</h4>
+                  <p>Reviewer · {item.reviewer}</p>
+                  <p>Candidate digest · <code>{item.candidate}</code></p>
+                  <p role="status">Diagram validation pending.</p>
+                </article>
+              );
+              const previewJob: JobRecord = {
+                ...job,
+                attempt: artifact?.attempt ?? job.attempt,
+                evidence: artifact ? { candidate: artifact.candidate } : null,
+                drawit: artifact && isPreview(artifact) ? [artifact] : [],
+              };
+              return <section key={`${run.run_id}-${task}`} data-drawit-task={task}>
+                <h3>{task}</h3>
+                {artifact?.status === 'pending' ? (
+                  <section className="work-preview">
+                    <h3>Drawit review diagrams</h3>
+                    <section aria-label="Current review diagrams">
+                      <h4>Current · Revision {artifact.revision} · Attempt {artifact.attempt}</h4>
+                      {pendingReview(artifact, 'Latest review')}
+                    </section>
+                  </section>
+                ) : <IntegrationPreview name="Drawit" job={previewJob} />}
+                {completed.length > 0 && (
+                  <div className="planner-drawit-history">
+                    {/* Keep historical reviews historical even when their candidate and attempt recur. */}
+                    <style>{`.planner-drawit-history > .work-preview > h3,
+                      .planner-drawit-history > .work-preview > [aria-label="Current review diagrams"] {
+                        display: none;
+                      }`}</style>
+                    <IntegrationPreview name="Drawit" job={{ ...job, evidence: null, drawit: completed }} />
+                  </div>
+                )}
+                {pending.length > 0 && (
+                  <section className="work-preview" aria-label="Previous pending reviews">
+                    <h3>{completed.length ? 'Pending history' : 'History'}</h3>
+                    {pending.map(item => pendingReview(item, 'Previous review'))}
+                  </section>
+                )}
+              </section>;
+            });
+          })()}
 
           {activeTab === 'Checklist' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
