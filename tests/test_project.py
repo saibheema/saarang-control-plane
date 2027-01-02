@@ -249,12 +249,12 @@ class RepositoryWorkflow(unittest.TestCase):
     def test_rejected_candidate_feedback_is_carried_into_fresh_planning(self):
         responses = [(dict(self.plan), {}), *self.reviews, ({"labels.py": fixture.AFTER}, {}),
                      self.reviews[0], ({"passed": False, "reason": "Missing blank input"}, {}),
-                     (dict(self.plan), {}), *self.reviews]
+                     (dict(self.plan), {}), *self.reviews, ({"labels.py": fixture.AFTER}, {}), *self.reviews]
         with patch.dict("os.environ", SAARANG_TEST_IMAGE="sha256:" + "a" * 64), \
                 patch.object(linear, "read_current", return_value=self.ticket), \
                 patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
                 patch.object(project, "model", side_effect=responses) as model, \
-                patch.object(project, "verify", side_effect=[{"exit": 1}, {"exit": 0}]):
+                patch.object(project, "verify", side_effect=[{"exit": 1}, {"exit": 0}] * 2):
             self.store.run_claim(self.claim())
             self.store.act(self.job, "approve", self.store.snapshot()["jobs"][0]["approval"])
             self.store.run_claim(self.claim())
@@ -262,10 +262,31 @@ class RepositoryWorkflow(unittest.TestCase):
             self.assertEqual(job["state"], "failed")
             self.store.act(self.job, "retry", job["approval"])
             self.store.run_claim(self.claim())
-            self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "design")
+            retry = self.store.snapshot()["jobs"][0]
+            self.assertEqual(retry["state"], "design")
             request = json.loads(model.call_args_list[6].args[0].split("\n", 1)[1])
             self.assertEqual(request["previous_review"]["judge"], "Missing blank input")
             self.assertNotIn("changes", request["previous_review"])
+            self.assertEqual(retry["plan"]["previous_review"], request["previous_review"])
+            self.store.act(self.job, "approve", retry["approval"])
+            self.store.run_claim(self.claim())
+            self.assertEqual(self.store.snapshot()["jobs"][0]["state"], "review")
+            for call in model.call_args_list[9:]:
+                self.assertIn("Missing blank input", call.args[0])
+
+    def test_retry_feedback_cannot_follow_a_different_commit_or_another_story(self):
+        feedback = {"commit": self.sha, "judge": "Missing blank input", "critic": "Review whitespace"}
+        with patch.object(project, "context", return_value=("main", "b"*40, {"labels.py": self.source.decode()})), \
+                patch.object(project, "model", side_effect=[(dict(self.plan), {}), *self.reviews]*2) as model:
+            result = project.plan(self.ticket, self.repository, lambda: True, None, feedback=feedback)
+            self.assertNotIn("previous_review", result)
+            self.assertNotIn("Missing blank input", model.call_args.args[0])
+            with self.assertRaises(project.SettingsChanged):
+                project.check_settings({**result, "previous_review": feedback})
+            unrelated = replace(self.ticket, title="Other story")
+            other = project.plan(unrelated, self.repository, lambda: True, None)
+            self.assertNotIn("previous_review", other)
+            self.assertNotIn("Missing blank input", model.call_args.args[0])
 
     def test_codex_generation_has_time_for_full_files_and_reports_the_timed_out_role(self):
         with patch.object(project.shutil, "which", return_value="/usr/bin/codex"), \

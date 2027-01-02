@@ -763,10 +763,12 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                         if previous:
                             prior = event_fields(previous["detail"])
                             assessment = prior.get("assessment") or {}
-                            if previous["kind"] == "failed" and prior.get("passed") is False and prior.get("review"):
+                            if (previous["kind"] == "failed" and prior.get("passed") is False
+                                    and prior.get("review") and prior.get("base")):
                                 feedback = {"commit": prior["base"], "critic": prior.get("critic"),
                                             "judge": prior["review"]}
-                            elif assessment.get("passed") is False and assessment.get("judge"):
+                            elif (previous["kind"] == "blocked" and assessment.get("passed") is False
+                                  and assessment.get("judge") and prior.get("commit")):
                                 feedback = {"commit": prior["commit"], "critic": assessment.get("critic"),
                                             "judge": assessment["judge"]}
                     if row["state"] == "publishing":
