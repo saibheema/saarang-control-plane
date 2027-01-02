@@ -271,7 +271,7 @@ def validate(plan, evidence, repository, sources=None):
         return diff
 
 
-def verify_commit(request, base, head, parent, changes):
+def verify_commit(request, base, head, parent, changes, *, approved_head=False):
     """Check the actual Git objects before exposing a branch or accepting a draft."""
     commit = request(f"{base}/git/commits/{head}")
     if commit["sha"] != head or [item["sha"] for item in commit["parents"]] != [parent]:
@@ -294,22 +294,29 @@ def verify_commit(request, base, head, parent, changes):
         data = content.encode()
         blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
         expected[path] = ("100644", "blob", blob)
-    if files(commit["tree"]["sha"]) != expected:
+    actual = files(commit["tree"]["sha"])
+    # An explicitly approved existing PR can include additional reviewed files.
+    # Automated publication must match the full candidate tree exactly.
+    if approved_head:
+        expected = {path: expected[path] for path in changes}
+        actual = {path: actual.get(path) for path in changes}
+    if actual != expected:
         raise PublicationError("The commit does not contain the approved change")
 
 
 def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock, reconcile=False, linked=False,
-          policy=None):
+          policy=None, *, cli_login=None):
     """A durable checkpoint precedes each externally visible write.
 
     A timed-out branch or PR request may be reconciled by lookup, never repeated blindly.
     """
     repository = plan["repository"]
     base = "repos/" + repository
-    if not bot_login():
+    if not cli_login and not bot_login():
         raise PublicationError("Configure the GitHub App bot login")
-    title = f"{ticket.identifier} {ticket.title}"
-    description = (f"{ticket.url}\n\nVerified against {plan['commit']} with the configured test command. "
+    title = ticket.title if cli_login else f"{ticket.identifier} {ticket.title}"
+    source = "Saarang direct story" if cli_login else ticket.url
+    description = (f"{source}\n\nVerified against {plan['commit']} with the configured test command. "
                    f"Candidate {evidence['candidate']}.\n\nSaarang intent {branch}")
 
     def exchange(credential, path, data=None):
@@ -324,10 +331,19 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
 
     if policy and not (reconcile and linked and prior.get("app_id")):
         raise PublicationError("GitHub checks require a linked PR and the original GitHub App")
-    token, _ = installation_token(repository, writable=not reconcile, exchange=exchange,
-                                  app_id=prior.get("app_id"), ci=bool(policy))
+    if not cli_login:
+        token, _ = installation_token(repository, writable=not reconcile, exchange=exchange,
+                                      app_id=prior.get("app_id"), ci=bool(policy))
 
     def request(path, data=None):
+        if cli_login:
+            from .project import github_request
+            if data is not None:
+                with write_lock:
+                    if not active():
+                        raise PublicationError("Publication stopped")
+                    return github_request(path, active, data, use_read_file=False)
+            return github_request(path, active, use_read_file=False)
         return exchange(token, path, data)
 
     def check_remote(expected_head):
@@ -344,7 +360,8 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             raise PublicationError("An unrelated draft exists for the selected branch")
         if remote_head != head and not (remote_head is None and pull.get("state") == "closed"):
             raise PublicationError("The published branch has moved")
-        verify_commit(request, base, head, plan["commit"], evidence["changes"])
+        verify_commit(request, base, head, plan["commit"], evidence["changes"],
+                      approved_head=bool(cli_login and prior.get("existing")))
     else:
         if reconcile:
             raise PublicationError("No matching draft found. Check GitHub before continuing.")
@@ -372,7 +389,7 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
                 "base_tree": current["commit"]["tree"]["sha"],
                 "tree": [{"path": path, "mode": "100644", "type": "blob", "content": text}
                          for path, text in sorted(changes.items())]})
-            commit = request(f"{base}/git/commits", {"message": f"{ticket.identifier} {ticket.title}",
+            commit = request(f"{base}/git/commits", {"message": title,
                                                         "tree": tree["sha"], "parents": [plan["commit"]]})
             head = commit["sha"]
             if not re.fullmatch("[0-9a-f]{40}", head):
@@ -383,14 +400,14 @@ def draft(ticket, plan, evidence, branch, active, checkpoint, prior, write_lock,
             if ref["object"]["sha"] != head:
                 raise PublicationError("Unconfirmed branch head")
         checkpoint(head, True, lambda: check_remote(head))
-        pull = request(f"{base}/pulls", {"title": title, "draft": True, "head": branch,
+        pull = request(f"{base}/pulls", {"title": title, "draft": not cli_login, "head": branch,
                                          "base": plan["branch"], "body": description})
-        if pull.get("state") != "open" or pull.get("draft") is not True:
+        if pull.get("state") != "open" or pull.get("draft") is not (not cli_login):
             raise PublicationError("The new pull request did not return an open draft. Reconcile it.")
 
     def validate_pull(pull):
         if (not head or pull["head"]["sha"] != head or pull["head"]["ref"] != branch
-                or pull["user"]["login"].lower() != bot_login()
+                or pull["user"]["login"].lower() != (cli_login or bot_login())
                 or (not linked and (pull["title"] != title or pull["body"] != description))
                 or pull["head"]["repo"]["full_name"].lower() != repository
                 or not re.fullmatch("[0-9a-f]{40}", pull["base"]["sha"])

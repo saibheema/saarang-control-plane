@@ -22,7 +22,7 @@ TEST = "tests/test_portable.py"
 PROTECTED = "tests/test_store.py"
 READ_ONLY = [HTML, "planner/trace.py"] + [
     "saarang/" + name + ".py" for name in
-    "audit runtime store store_common store_cloud store_linear store_publish fixture cloud linear "
+    "audit runtime store store_common store_cloud store_linear store_publish story_release fixture cloud linear "
     "project publish intake_review providers __main__".split()
 ]
 ANCHOR = '  const actions = group("row space");'

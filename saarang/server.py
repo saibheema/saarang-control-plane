@@ -1388,7 +1388,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.server.runner.request(self.path, payload, principal=principal)
             elif self.path == "/act" and payload.get("action") in (
                     "approve", "publish", "continue_draft", "confirm_missing", "retire_branch", "refresh_pr", "refresh_ci",
-                    "takeover", "interrupt", "accept_story"):
+                    "takeover", "interrupt", "accept_story", "release_story"):
                 # Approval may refresh a tracker issue. The store rechecks the digest under its lock.
                 data = self.server.runner.request(self.path, payload, principal=principal)
             else:

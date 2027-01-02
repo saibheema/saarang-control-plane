@@ -133,6 +133,7 @@ export const ADLC_STATE_LABELS: Record<string, string> = {
   held: 'Manual Override',
   publish_pending: 'Release Queued',
   publishing: 'Publishing PR',
+  release_waiting: 'Waiting for GitHub checks',
   publication_pending: 'Check Remote CI',
   published: 'PR Published',
   rejected: 'Rejected',

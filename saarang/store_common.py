@@ -72,7 +72,7 @@ def story_export_digest(db, row, patch):
                          (row["id"],)).fetchone()
     detail = event_detail(receipt["detail"]) if receipt else {}
     if (not isinstance(detail, dict) or set(detail) != {"action", "approval"}
-            or detail["action"] != "accept_story" or not isinstance(detail["approval"], str)
+            or detail["action"] not in ("accept_story", "release_story") or not isinstance(detail["approval"], str)
             or not re.fullmatch(r"[a-f0-9]{64}", detail["approval"])):
         raise Conflict("Missing story acceptance")
     repository = db.execute("SELECT repository FROM stories WHERE job=?", (row["id"],)).fetchone()
