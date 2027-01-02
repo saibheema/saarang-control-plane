@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,9 @@ from . import repository_index
 
 class RepositoryIndexTests(unittest.TestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {"SAARANG_REPOSITORY": ""})
+        environment.start()
+        self.addCleanup(environment.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.store = Store(Path(tmp.name) / "catalog.sqlite")

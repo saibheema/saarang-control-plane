@@ -447,13 +447,16 @@ class Runner:
             if indexed:
                 if payload.get("executor", "local") != "local":
                     raise Conflict("Indexed repositories require a local repository worker")
+                if payload.get("ticket") is not None or payload.get("revision", 1) != 1:
+                    raise Conflict("Use a new story for an indexed repository or revise the existing story")
                 task = payload["task"].strip()
                 title, _, criteria = task.partition("\n")
-                description = task if len(title) > 250 else criteria.strip() or task
+                title = title.strip()
+                description = criteria.strip() if criteria.strip() and len(title) <= 250 else task
                 if target["directions"]:
                     description += "\n\nDirections\n" + target["directions"].strip()
                 job_id = self.store.file_story(
-                    payload.get("delivery") or str(uuid.uuid4()), repository, title[:250], description,
+                    payload.get("delivery", str(uuid.uuid4())), repository, title[:250], description,
                     author=author, target=target,
                 )
             else:

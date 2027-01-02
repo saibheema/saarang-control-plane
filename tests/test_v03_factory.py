@@ -98,11 +98,18 @@ class V03ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(snap["workspaces"][0]["repository"], "owner/repo")
         self.assertEqual(snap["workspaces"][0]["graphify"]["commit"], "a" * 40)
         self.assertNotIn("internal project symbol", json.dumps(snap))
+        for field in ({"ticket": "X-1"}, {"revision": 2}):
+            with self.assertRaises(urlerror.HTTPError) as denied:
+                self._req("POST", "/file", {"repository": "owner/repo", "task": "Change label", **field})
+            self.assertEqual(denied.exception.code, 409)
+            denied.exception.close()
+        self.assertEqual(runner.store.snapshot()["jobs"], [])
         with patch.dict(os.environ, {"SAARANG_REPOSITORY": ""}):
             _, snap = self._req("POST", "/file", {"repository": "owner/repo", "branch": "trunk",
                                                    "task": "Adjust label\nKeep whitespace", "tier": "T2"})
             job = snap["jobs"][0]
             self.assertTrue(job["story"])
+            self.assertEqual(job["task"], "Adjust label\n\nKeep whitespace")
             self.assertEqual((job["executor"], job["branch"], job["tier"]), ("repository", "trunk", "T2"))
             generation = runner.store.power("on")
             claim = runner.store.claim(generation, "repository")
