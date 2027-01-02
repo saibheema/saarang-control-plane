@@ -337,6 +337,85 @@ class DashboardMatrixTests(unittest.TestCase):
         js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
         self.assertIn('const matrixAgentOrder = ["Planner", "Plan Review", "Developer", "Code Review", "Tester", "Delivery"]', js)
 
+    def test_ui_sidebar_has_two_groups_work_and_system_with_hidden_linear(self):
+        html = Path("saarang/ui/index.html").read_text(encoding="utf-8")
+        self.assertEqual(html.count('class="nav-group"'), 2)
+        self.assertEqual(html.count('class="nav-group-label"'), 2)
+        self.assertIn(">Work<", html)
+        self.assertIn(">System<", html)
+        self.assertIn('data-page="home"', html)
+        self.assertIn('data-page="dashboard"', html)
+        self.assertIn('data-page="inbox"', html)
+        self.assertIn('data-page="jobs"', html)
+        self.assertIn('id="nav-linear"', html)
+        self.assertIn('data-page="linear"', html)
+        self.assertIn("hidden", html)
+        self.assertIn('data-page="agents"', html)
+        self.assertIn('data-page="system"', html)
+        for forbidden in [">Repositories<", ">Execution<", ">Benchmarks<", ">Health<", ">Spend<", ">Activity<"]:
+            self.assertNotIn(forbidden, html)
+
+    def test_ui_app_js_linear_nav_visibility_toggle_and_auth_reset(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn('const linearNav = document.querySelector("#nav-linear");', js)
+        self.assertIn('linearNav.hidden = !(data.linear_configured || data.linear_writer);', js)
+        auth_section = js.split("function authRejected(response)", 1)[1]
+        self.assertIn(".hidden = true", auth_section)
+
+    def test_ui_app_js_system_view_subtabs_and_legacy_route_normalization(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("function navigate", js)
+        self.assertIn("function normalizeRoute", js)
+        self.assertIn("toLowerCase()", js)
+        self.assertIn("systemTab", js)
+        self.assertIn("system-tabs", js)
+        self.assertIn("home", js)
+        self.assertIn("dashboard", js)
+        self.assertIn("inbox", js)
+        self.assertIn("jobs", js)
+        self.assertIn("linear", js)
+        self.assertIn("agents", js)
+        self.assertIn("system", js)
+        self.assertIn("health", js)
+        self.assertIn("spend", js)
+        self.assertIn("activity", js)
+        self.assertIn("health()", js)
+        self.assertIn("spend()", js)
+        self.assertIn("timeline(null)", js)
+        self.assertIn("Health", js)
+        self.assertIn("Spend", js)
+        self.assertIn("Activity", js)
+        self.assertIn("aria-current", js)
+
+    def test_ui_app_js_pure_dom_and_existing_smoke_flows_preserved(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", js)
+        self.assertNotIn("outerHTML", js)
+        self.assertNotIn("insertAdjacentHTML", js)
+        self.assertEqual(js.count("{"), js.count("}"))
+        self.assertIn("jobs(", js)
+        self.assertIn("runsDashboard(", js)
+        self.assertIn('openJob(run.job_id, "Checklist")', js)
+        self.assertIn("jobChecklist(", js)
+        self.assertIn("checklist_matrix", js)
+        self.assertIn("timeline(", js)
+        self.assertIn("serializeJobExport(", js)
+        self.assertIn("Export JSON", js)
+
+    def test_ui_app_css_styles_nav_groups_and_system_subtabs(self):
+        css = Path("saarang/ui/app.css").read_text(encoding="utf-8")
+        self.assertIn(".nav-group", css)
+        self.assertIn(".nav-group-label", css)
+        self.assertIn(".system-tabs", css)
+        self.assertIn(".checklist-matrix-wrap", css)
+        self.assertIn(".checklist-matrix-table", css)
+        self.assertIn(".status-na", css)
+
+    def test_ui_app_js_legacy_system_tab_mapping_boundary(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn('const LEGACY_SYSTEM_TABS = {health: "Health", spend: "Spend", activity: "Activity"};', js)
+        self.assertIn('return {page: "System", tab: LEGACY_SYSTEM_TABS[key]};', js)
+
 
 if __name__ == "__main__":
     unittest.main()

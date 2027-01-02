@@ -12,6 +12,7 @@ let page = "Home";
 let selected = null;
 let revisionDraft = null;
 let tab = "Timeline";
+let systemTab = "Health";
 let graph = null;
 let layout = "Board";
 let dashboardFilter = "all";
@@ -44,6 +45,30 @@ const lanes = {
 };
 const needsCI = job => ["failed", "missing", "unconfirmed"].includes(job.ci?.status);
 const inbox = job => lanes["Needs you"].includes(job.state) || needsCI(job);
+const PAGE_ALIASES = {
+  home: "Home", dashboard: "Dashboard", inbox: "Inbox", jobs: "Jobs", linear: "Linear",
+  agents: "Agents", system: "System", job: "Job", execution: "Execution",
+  benchmarks: "Benchmarks", repositories: "Repositories"
+};
+const LEGACY_SYSTEM_TABS = {health: "Health", spend: "Spend", activity: "Activity"};
+const SYSTEM_TABS = ["Health", "Spend", "Activity"];
+
+function normalizeSystemTab(value) {
+  const key = String(value || "").toLowerCase();
+  return SYSTEM_TABS.find(item => item.toLowerCase() === key) || "Health";
+}
+
+function normalizeRoute(destination, initialTab = "Timeline") {
+  const key = String(destination || "home").toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(LEGACY_SYSTEM_TABS, key)) {
+    return {page: "System", tab: LEGACY_SYSTEM_TABS[key]};
+  }
+  const normalized = PAGE_ALIASES[key] || "Home";
+  if (normalized === "System") {
+    return {page: "System", tab: normalizeSystemTab(initialTab || systemTab)};
+  }
+  return {page: normalized, tab: initialTab};
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -65,9 +90,11 @@ function button(label, click, className) {
 }
 
 function navigate(destination, id, initialTab = "Timeline") {
-  if (destination !== "Job") id = null;
-  if (destination !== page || id !== selected) revisionDraft = null;
-  page = destination;
+  const next = normalizeRoute(destination, initialTab);
+  if (next.page !== "Job") id = null;
+  if (next.page !== page || id !== selected) revisionDraft = null;
+  page = next.page;
+  if (page === "System") systemTab = normalizeSystemTab(next.tab);
   selected = id;
   graph = null;
   tab = initialTab;
@@ -1834,6 +1861,65 @@ function agentsPage() {
   view.replaceChildren(panel);
 }
 
+function spend() {
+  const usageByJob = new Map();
+  for (const event of data.events) {
+    const detail = event.detail;
+    if (!detail?.usage) continue;
+    const calls = Array.isArray(detail.usage) ? detail.usage : [detail.usage, ...(detail.assessment?.usage || [])];
+    usageByJob.set(event.job, [...(usageByJob.get(event.job) || []), ...calls]);
+  }
+  const calls = data.jobs.filter(job => job.model_calls || usageByJob.has(job.id));
+  return calls.length ? group("timeline", ...calls.map(job => {
+    const usage = usageByJob.get(job.id) || [];
+    const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
+    const budget = job.model_limit ? " · " + job.model_calls + " of " + job.model_limit + " model calls reserved · Lifetime" : "";
+    return element("p", (job.linear?.identifier || "Job " + job.id) + budget + " · " + total("input_tokens") +
+                   " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
+  })) : element("p", "No recorded model calls.");
+}
+
+function health() {
+  const cfg = data.agent_config || {};
+  const activeSummary = Object.keys(cfg).length
+    ? Object.entries(cfg).map(([role, item]) => role + ": " + item.provider + "/" + item.model).join(" · ")
+    : "Coding agent · " + (data.coding_provider || "codex");
+  const who = data.principal ? ("Signed in as " + data.principal.subject + " (" + data.principal.role + " via " + data.principal.auth_method + ")") : "";
+  const healthPanel = group("timeline",
+    ...(who ? [element("p", who)] : []),
+    element("p", activeSummary),
+    element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
+      (data.factory ? " · Factory service" : " · Local SQLite · " +
+        (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
+  for (const [role, status] of Object.entries(data.provider_preflight?.roles || {})) {
+    healthPanel.append(element("p", role + " preflight (" + status.provider + "/" + status.model + "): " +
+      (status.ready ? "ready" : (status.issue || "unavailable")), status.ready ? "good" : "warn"));
+  }
+  for (const name of data.pending_workers || []) {
+    if (!data.acknowledge_workers?.includes(name)) {
+      healthPanel.append(element("p", name + " · Waiting for Kubernetes cleanup or the Job deadline."));
+      continue;
+    }
+    healthPanel.append(element("p", name + " · Check the Job and its pods in Kubernetes before confirming absence."));
+    healthPanel.append(button("Confirm Job absence", () => request("/worker/acknowledge", {name})));
+  }
+  return healthPanel;
+}
+
+function systemPage() {
+  const tabs = group("system-tabs");
+  for (const name of SYSTEM_TABS) {
+    const control = button(name, () => navigate("system", null, name));
+    control.setAttribute("aria-pressed", systemTab === name);
+    tabs.append(control);
+  }
+  const panel = group("panel", element("h2", "System"), tabs);
+  if (systemTab === "Spend") panel.append(spend());
+  else if (systemTab === "Activity") panel.append(timeline(null));
+  else panel.append(health());
+  return panel;
+}
+
 function render() {
   const status = stopping ? "stopping" : connected ? data.mode : "disconnected";
   window.webkit?.messageHandlers?.status?.postMessage(status);
@@ -1843,6 +1929,8 @@ function render() {
   }
   document.querySelector("#title").textContent = page === "Job" ? "Job " + selected : page;
   document.querySelector("#count").textContent = data.jobs.filter(inbox).length || "";
+  const linearNav = document.querySelector("#nav-linear");
+  if (linearNav) linearNav.hidden = !(data.linear_configured || data.linear_writer);
   document.querySelector("#status").textContent =
     stopping ? "Stopping…" : !connected ? "Disconnected" :
       (data.factory ? "Factory · " : data.repository ? "Runner · " : "Demo · ") +
@@ -1853,13 +1941,14 @@ function render() {
       (control.dataset.power === "pause" && data.mode === "off");
   }
   for (const control of document.querySelectorAll("nav button")) {
-    control.setAttribute("aria-current", control.dataset.page === page ? "page" : "false");
+    control.setAttribute("aria-current", control.dataset.page?.toLowerCase() === page.toLowerCase() ? "page" : "false");
   }
   view.className = page === "Home" ? "home" : "";
   if (page === "Home") return home();
   if (page === "Dashboard") return runsDashboard();
   if (page === "Agents") return agentsPage();
   if (page === "Linear") return linearPreview();
+  if (page === "System") return view.replaceChildren(systemPage());
   if (page === "Repositories") return repositories();
   if (page === "Job") return detail();
   if (page === "Jobs" || page === "Inbox") return jobs();
@@ -1884,49 +1973,8 @@ function render() {
       return panel;
     },
     Activity: () => timeline(null),
-    Spend: () => {
-      const usageByJob = new Map();
-      for (const event of data.events) {
-        const detail = event.detail;
-        if (!detail?.usage) continue;
-        const calls = Array.isArray(detail.usage) ? detail.usage : [detail.usage, ...(detail.assessment?.usage || [])];
-        usageByJob.set(event.job, [...(usageByJob.get(event.job) || []), ...calls]);
-      }
-      const calls = data.jobs.filter(job => job.model_calls || usageByJob.has(job.id));
-      return calls.length ? group("timeline", ...calls.map(job => {
-        const usage = usageByJob.get(job.id) || [];
-        const total = field => usage.reduce((sum, call) => sum + (call[field] || 0), 0);
-        const budget = job.model_limit ? " · " + job.model_calls + " of " + job.model_limit + " model calls reserved · Lifetime" : "";
-        return element("p", (job.linear?.identifier || "Job " + job.id) + budget + " · " + total("input_tokens") +
-                       " input tokens · " + total("output_tokens") + " output tokens · Unpriced");
-      })) : element("p", "No recorded model calls.");
-    },
-    Health: () => {
-      const cfg = data.agent_config || {};
-      const activeSummary = Object.keys(cfg).length
-        ? Object.entries(cfg).map(([role, item]) => role + ": " + item.provider + "/" + item.model).join(" · ")
-        : "Coding agent · " + (data.coding_provider || "codex");
-      const who = data.principal ? ("Signed in as " + data.principal.subject + " (" + data.principal.role + " via " + data.principal.auth_method + ")") : "";
-      const health = group("timeline",
-        ...(who ? [element("p", who)] : []),
-        element("p", activeSummary),
-        element("p", (data.fault || (data.runner ? "Runner available" : "Runner stopped")) +
-          (data.factory ? " · Factory service" : " · Local SQLite · " +
-            (data.cloud_enabled ? "GitHub Actions enabled" : "Local fixture"))));
-      for (const [role, status] of Object.entries(data.provider_preflight?.roles || {})) {
-        health.append(element("p", role + " preflight (" + status.provider + "/" + status.model + "): " +
-          (status.ready ? "ready" : (status.issue || "unavailable")), status.ready ? "good" : "warn"));
-      }
-      for (const name of data.pending_workers || []) {
-        if (!data.acknowledge_workers?.includes(name)) {
-          health.append(element("p", name + " · Waiting for Kubernetes cleanup or the Job deadline."));
-          continue;
-        }
-        health.append(element("p", name + " · Check the Job and its pods in Kubernetes before confirming absence."));
-        health.append(button("Confirm Job absence", () => request("/worker/acknowledge", {name})));
-      }
-      return health;
-    }
+    Spend: spend,
+    Health: health
   };
   view.replaceChildren(group("panel", element("h2", page), report[page]()));
 }
@@ -1984,7 +2032,10 @@ function authRejected(response) {
   revisionDraft = null;
   graph = null;
   tab = "Timeline";
+  systemTab = "Health";
   search.value = "";
+  const linearNav = document.querySelector("#nav-linear");
+  if (linearNav) linearNav.hidden = true;
   document.querySelector("#title").textContent = "Home";
   document.querySelector("#count").textContent = "";
   for (const control of document.querySelectorAll("nav button")) {

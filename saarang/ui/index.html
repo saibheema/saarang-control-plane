@@ -11,18 +11,19 @@
   <aside>
     <div class="brand"><span class="mark">S</span> Saarang</div>
     <nav aria-label="Workspace">
-      <button data-page="Home">Home</button>
-      <button data-page="Dashboard">Dashboard</button>
-      <button data-page="Inbox">Inbox <span id="count"></span></button>
-      <button data-page="Jobs">Jobs</button>
-      <button data-page="Execution">Execution</button>
-      <button data-page="Activity">Activity</button>
-      <button data-page="Benchmarks">Benchmarks</button>
-      <button data-page="Spend">Spend</button>
-      <button data-page="Health">Health</button>
-      <button data-page="Agents">Agents</button>
-      <button data-page="Repositories">Repositories</button>
-      <button data-page="Linear">Linear</button>
+      <div class="nav-group">
+        <div class="nav-group-label">Work</div>
+        <button data-page="home">Home</button>
+        <button data-page="dashboard">Dashboard</button>
+        <button data-page="inbox">Inbox <span id="count"></span></button>
+        <button data-page="jobs">Jobs</button>
+        <button id="nav-linear" data-page="linear" hidden>Linear</button>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-label">System</div>
+        <button data-page="agents">Agents</button>
+        <button data-page="system">System</button>
+      </div>
     </nav>
     <div class="machine"><span id="status">Connecting</span>
       <div class="switch" aria-label="Runner">
