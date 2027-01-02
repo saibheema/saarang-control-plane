@@ -79,11 +79,13 @@ export function DashboardPage({
 
   const kpis: Array<{ key: string; label: string; value: number; dotStatus: string }> = [
     { key: 'total', label: 'Total runs', value: summary.total, dotStatus: 'pending' },
-    { key: 'running', label: 'In progress', value: summary.running, dotStatus: 'running' },
-    { key: 'waiting', label: 'Awaiting gate', value: summary.waiting, dotStatus: 'waiting' },
+    { key: 'running', label: 'Running', value: summary.running, dotStatus: 'running' },
+    { key: 'waiting', label: 'Needs you', value: summary.waiting, dotStatus: 'waiting' },
     { key: 'passed', label: 'Verified', value: summary.passed, dotStatus: 'passed' },
     { key: 'failed', label: 'Failed', value: summary.failed, dotStatus: 'failed' },
-    { key: 'paused', label: 'Paused', value: summary.paused, dotStatus: 'pending' },
+    ...(summary.paused > 0
+      ? [{ key: 'paused', label: 'Paused', value: summary.paused, dotStatus: 'pending' }]
+      : []),
   ];
 
   return (
@@ -129,11 +131,11 @@ export function DashboardPage({
           onChange={setStatusFilter}
         >
           <SegmentedControlItem value="all" label="All" />
-          <SegmentedControlItem value="running" label="In progress" />
-          <SegmentedControlItem value="waiting" label="Awaiting gate" />
+          <SegmentedControlItem value="running" label="Running" />
+          <SegmentedControlItem value="waiting" label="Needs you" />
           <SegmentedControlItem value="passed" label="Verified" />
           <SegmentedControlItem value="failed" label="Failed" />
-          <SegmentedControlItem value="paused" label="Paused" />
+          {summary.paused > 0 && <SegmentedControlItem value="paused" label="Paused" />}
         </SegmentedControl>
 
         <div className="saarang-toolbar-group">
@@ -213,7 +215,14 @@ export function DashboardPage({
                         {run.branch_conflicts?.has_conflicts ? ' · ⚠ Conflict' : ''}
                       </span>
                     </td>
-                    <td className="run-task-cell">{run.task}</td>
+                    <td className="run-task-cell">
+                      <div>{run.task}</div>
+                      {(run.repository || jobObj?.repository) && (
+                        <Text color="secondary" size="sm">
+                          {run.repository || jobObj?.repository}
+                        </Text>
+                      )}
+                    </td>
                     <td className="nowrap">
                       <StatusBadge status={run.status} />
                     </td>

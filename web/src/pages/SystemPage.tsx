@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Button } from '@astryxdesign/core/Button';
 import { Card } from '@astryxdesign/core/Card';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
@@ -8,35 +9,70 @@ import { Tab, TabList } from '@astryxdesign/core/TabList';
 import { Text } from '@astryxdesign/core/Text';
 import { apiRequest, formatTimestamp } from '../api';
 import { StageDot, StatusBadge } from '../components/StatusBadge';
-import type { AnalyticsPayload, SnapshotData, SystemTabId } from '../types';
+import type { AnalyticsPayload, PlaybookRule, SnapshotData, SystemTabId } from '../types';
 
 export function SystemPage({
   data,
   activeTab,
   onTabChange,
+  onRefresh,
 }: {
   data: SnapshotData;
   activeTab: SystemTabId;
   onTabChange: (tab: SystemTabId) => void;
+  onRefresh?: () => void;
 }) {
   const [analytics, setAnalytics] = useState<AnalyticsPayload | null>(null);
   const [adlcPolicy, setAdlcPolicy] = useState<Record<string, unknown> | null>(null);
+  const [twins, setTwins] = useState<Record<string, unknown> | null>(null);
+  const [newRuleText, setNewRuleText] = useState('');
+  const [newRuleScope, setNewRuleScope] = useState<'org' | 'division' | 'project' | 'repo'>('repo');
+  const [newRuleRepo, setNewRuleRepo] = useState(data.repository || '');
 
   useEffect(() => {
-    if (activeTab !== 'Analytics') return;
+    if (activeTab !== 'Analytics' && activeTab !== 'Playbooks') return;
     let alive = true;
-    Promise.all([
-      apiRequest<AnalyticsPayload>('/analytics').catch(() => null),
-      apiRequest<Record<string, unknown>>('/policy/adlc').catch(() => null),
-    ]).then(([a, p]) => {
-      if (!alive) return;
-      if (a) setAnalytics(a);
-      if (p) setAdlcPolicy(p);
-    });
+    if (activeTab === 'Analytics') {
+      Promise.all([
+        apiRequest<AnalyticsPayload>('/analytics').catch(() => null),
+        apiRequest<Record<string, unknown>>('/policy/adlc').catch(() => null),
+      ]).then(([a, p]) => {
+        if (!alive) return;
+        if (a) setAnalytics(a);
+        if (p) setAdlcPolicy(p);
+      });
+    } else {
+      apiRequest<Record<string, unknown>>('/twins')
+        .then((res) => {
+          if (alive) setTwins(res);
+        })
+        .catch(() => {});
+    }
     return () => {
       alive = false;
     };
   }, [activeTab, data.generation, data.events.length]);
+
+  const playbookRules: PlaybookRule[] = data.playbooks || [];
+
+  async function addPlaybookRule() {
+    if (!newRuleText.trim()) return;
+    await apiRequest('/playbooks', {
+      body: { action: 'add', rule: newRuleText.trim(), scope: newRuleScope, repository: newRuleRepo.trim() },
+    });
+    setNewRuleText('');
+    onRefresh?.();
+  }
+
+  async function togglePlaybook(rule: PlaybookRule) {
+    await apiRequest('/playbooks', { body: { action: 'toggle', id: rule.id, enabled: !rule.enabled } });
+    onRefresh?.();
+  }
+
+  async function deletePlaybook(ruleId: string) {
+    await apiRequest('/playbooks', { body: { action: 'delete', id: ruleId } });
+    onRefresh?.();
+  }
 
   const preflight = Object.values(data.preflight || {});
   const agentConfig = data.agent_config || {};
@@ -72,6 +108,11 @@ export function SystemPage({
           >
             <Tab value="Health" label="Health" />
             <Tab value="Analytics" label="Analytics & OTel" />
+            <Tab
+              value="Playbooks"
+              label="Playbooks & Twins"
+              endContent={playbookRules.length > 0 ? <Badge variant="neutral" label={`${playbookRules.length}`} /> : undefined}
+            />
             <Tab value="Spend" label="Spend" />
             <Tab value="Activity" label="Activity" />
           </TabList>
@@ -204,6 +245,96 @@ export function SystemPage({
                   </pre>
                 </details>
               )}
+            </div>
+          )}
+
+          {activeTab === 'Playbooks' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <Heading level={3}>Institutional Playbooks (Closed-Loop Learning)</Heading>
+                <Text color="secondary" size="sm">
+                  Rules distilled automatically from inline diff reviews, PR comments, and operator steering — injected into future Architect & Implementer runs.
+                </Text>
+                <div className="saarang-toolbar-group" style={{ flexWrap: 'wrap' }}>
+                  <select
+                    aria-label="Playbook scope"
+                    className="saarang-select"
+                    value={newRuleScope}
+                    onChange={(e) => setNewRuleScope(e.target.value as 'org' | 'division' | 'project' | 'repo')}
+                  >
+                    <option value="repo">Repo</option>
+                    <option value="project">Project</option>
+                    <option value="division">Division</option>
+                    <option value="org">Org</option>
+                  </select>
+                  <input
+                    aria-label="Playbook repository"
+                    className="saarang-search-input"
+                    style={{ width: 170 }}
+                    placeholder="owner/repo (optional)"
+                    value={newRuleRepo}
+                    onChange={(e) => setNewRuleRepo(e.target.value)}
+                  />
+                  <input
+                    aria-label="New playbook rule"
+                    className="saarang-search-input"
+                    style={{ flex: 1, minWidth: 240 }}
+                    placeholder="e.g., Always clamp pagination limit <= 200 and validate negative offsets"
+                    value={newRuleText}
+                    onChange={(e) => setNewRuleText(e.target.value)}
+                  />
+                  <Button label="Add rule" size="sm" variant="primary" onClick={addPlaybookRule} />
+                </div>
+
+                {playbookRules.length === 0 ? (
+                  <EmptyState
+                    title="No playbook rules learned yet"
+                    description="Leave an inline CodeDiff comment, steer a run with 'Save to Playbook', or add a rule above."
+                  />
+                ) : (
+                  <div className="timeline">
+                    {playbookRules.map((rule) => (
+                      <div key={rule.id} className="timeline-row">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <Badge variant="info" label={rule.scope} />
+                            {rule.repository && <Badge variant="neutral" label={rule.repository} />}
+                            <Badge variant="neutral" label={`${rule.hits}×`} />
+                            <Text size="sm" color="secondary">{rule.source_kind}</Text>
+                          </div>
+                          <span style={{ opacity: rule.enabled ? 1 : 0.5 }}>{rule.rule}</span>
+                        </div>
+                        <div className="saarang-toolbar-group">
+                          <Button
+                            label={rule.enabled ? 'Disable' : 'Enable'}
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => togglePlaybook(rule)}
+                          />
+                          <Button
+                            label="Delete"
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => deletePlaybook(rule.id)}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <Heading level={3}>Digital Twin Services (`saarang.yaml`)</Heading>
+                <Text color="secondary" size="sm">
+                  Internet-isolated sidecar twins (`internal: true`) spun up for integration & E2E verification.
+                </Text>
+                {twins ? (
+                  <pre className="saarang-pre">{String(twins.compose_yaml || JSON.stringify(twins, null, 2))}</pre>
+                ) : (
+                  <Text color="secondary" size="sm">Loading digital twin manifest…</Text>
+                )}
+              </div>
             </div>
           )}
 

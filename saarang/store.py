@@ -1205,6 +1205,19 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     job["cloud"] = dict(dispatch)
                 for key in ("plan", "evidence"):
                     job[key] = json.loads(row[key]) if row[key] else None
+                meta_row = db.execute(
+                    "SELECT v FROM saarang_kv WHERE k=?", (f"job_meta:{row['id']}",)
+                ).fetchone() if db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='saarang_kv'"
+                ).fetchone() else None
+                if meta_row:
+                    meta = json.loads(meta_row["v"])
+                    if meta.get("repository") and not job.get("repository"):
+                        job["repository"] = meta["repository"]
+                    if meta.get("branch"):
+                        job["branch"] = meta["branch"]
+                    if meta.get("tier"):
+                        job["tier"] = meta["tier"]
                 jobs.append(job)
             after = 0
             matched = None
@@ -1320,4 +1333,60 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
             items = [item for item in (json.loads(row["v"]) if row else []) if item.get("id") != ws_id]
             db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('workspaces_v02', ?)", (encode(items),))
+            return items
+
+    def set_job_target(self, job_id, *, repository="", branch="", tier=None, directions=""):
+        """Attach target repository, branch, explicit risk tier, and initial directions to a run."""
+        meta = {}
+        if repository:
+            meta["repository"] = str(repository).strip()
+        if branch:
+            meta["branch"] = str(branch).strip()
+        if tier in ("T0", "T1", "T2", "T3"):
+            meta["tier"] = tier
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            if meta:
+                db.execute("INSERT OR REPLACE INTO saarang_kv VALUES(?, ?)", (f"job_meta:{int(job_id)}", encode(meta)))
+            if directions and str(directions).strip():
+                event(db, int(job_id), "steered", {"stage": "operator", "status": "accepted", "guidance": str(directions).strip()[:2000]})
+
+    def list_playbooks(self):
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='playbooks_v03'").fetchone()
+            return json.loads(row["v"]) if row else []
+
+    def add_playbook_rule(self, source_kind, text, *, repository="", scope="repo", file_hint="", actor="operator"):
+        from . import playbooks
+
+        rule = playbooks.distill_rule(
+            source_kind, text, repository=repository, scope=scope, file_hint=file_hint, actor=actor,
+        )
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='playbooks_v03'").fetchone()
+            existing = json.loads(row["v"]) if row else []
+            updated, saved = playbooks.upsert_playbook_rule(existing, rule)
+            db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('playbooks_v03', ?)", (encode(updated),))
+            event(db, None, "playbook_learned", {"id": saved["id"], "scope": saved["scope"], "repository": saved["repository"]})
+            return updated, saved
+
+    def toggle_playbook_rule(self, rule_id, enabled):
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='playbooks_v03'").fetchone()
+            items = json.loads(row["v"]) if row else []
+            for item in items:
+                if item.get("id") == rule_id:
+                    item["enabled"] = bool(enabled)
+            db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('playbooks_v03', ?)", (encode(items),))
+            return items
+
+    def delete_playbook_rule(self, rule_id):
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            row = db.execute("SELECT v FROM saarang_kv WHERE k='playbooks_v03'").fetchone()
+            items = [item for item in (json.loads(row["v"]) if row else []) if item.get("id") != rule_id]
+            db.execute("INSERT OR REPLACE INTO saarang_kv VALUES('playbooks_v03', ?)", (encode(items),))
             return items

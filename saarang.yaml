@@ -1,5 +1,5 @@
-# Saarang v0.2 Declarative ADLC Policy & Deterministic Verification Gates
-version: "0.2"
+# Saarang v0.3 Declarative ADLC Policy, Deterministic Gates & Digital Twin Services
+version: "0.3"
 max_parallel_runs: 3
 
 protected_paths:
@@ -20,3 +20,7 @@ deterministic_gates:
   security_scan: true
   lint: true
   max_diff_lines: 1500
+
+services:
+  - postgres
+  - mock_http

@@ -16,7 +16,7 @@ export type JobTabId =
   | 'History'
   | 'Dependency graph';
 
-export type SystemTabId = 'Health' | 'Spend' | 'Analytics' | 'Activity';
+export type SystemTabId = 'Health' | 'Spend' | 'Analytics' | 'Playbooks' | 'Activity';
 
 export interface JobEvent {
   id: number;
@@ -67,6 +67,9 @@ export interface JobRecord {
   state: string;
   approval?: string;
   pr?: string | null;
+  repository?: string;
+  branch?: string;
+  tier?: string;
   story?: boolean;
   executor?: string;
   plan?: JobPlan | null;
@@ -115,6 +118,7 @@ export interface SnapshotData {
   event_cursor?: string;
   parallel_pool?: ParallelPoolStatus;
   workspaces?: WorkspaceEntry[];
+  playbooks?: PlaybookRule[];
   jobs: JobRecord[];
   events: JobEvent[];
   planner_timelines?: Record<string, PlannerTraceItem[]>;
@@ -180,6 +184,27 @@ export interface DashboardChecklistItem {
   status: string;
   role?: string;
   reason?: string;
+}
+
+export interface PlaybookRule {
+  id: string;
+  rule: string;
+  scope: 'org' | 'division' | 'project' | 'repo';
+  repository: string;
+  file_hint: string;
+  source_kind: string;
+  actor: string;
+  enabled: boolean;
+  hits: number;
+  created_at?: string;
+}
+
+export interface LiveLogEntry {
+  ts: string;
+  event: string;
+  stage: string;
+  job_id?: number;
+  message: string;
 }
 
 export interface ParallelPoolStatus {
@@ -251,6 +276,7 @@ export interface DashboardRun {
   job_id?: number | null;
   ticket?: string;
   task: string;
+  repository?: string;
   revision?: number;
   status: string;
   state?: string;

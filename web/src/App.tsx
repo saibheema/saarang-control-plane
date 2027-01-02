@@ -17,12 +17,12 @@ import { ApiError, apiRequest, fetchSnapshot, getToken, isInboxJob, setToken } f
 import { StageDot } from './components/StatusBadge';
 import { AgentsPage } from './pages/AgentsPage';
 import { DashboardPage } from './pages/DashboardPage';
-import { HomePage } from './pages/HomePage';
+import { HomePage, type CreateRunOptions } from './pages/HomePage';
 import { JobDetailPage } from './pages/JobDetailPage';
 import { JobsAndInboxPage } from './pages/JobsAndInboxPage';
 import { LinearPage } from './pages/LinearPage';
 import { SystemPage } from './pages/SystemPage';
-import type { DashboardRun, JobTabId, PageId, SnapshotData, SystemTabId } from './types';
+import type { DashboardRun, JobTabId, LiveLogEntry, PageId, SnapshotData, SystemTabId } from './types';
 
 function makeUuid4(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -60,6 +60,8 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState('');
   const [activeWorkspace, setActiveWorkspace] = useState<string>('');
+  const [liveLogs, setLiveLogs] = useState<LiveLogEntry[]>([]);
+  const [sseConnected, setSseConnected] = useState(false);
   const cursorRef = useRef<string | undefined>(undefined);
 
   const loadSnapshot = useCallback(async (useCursor = false) => {
@@ -102,6 +104,65 @@ export function App() {
   }, [loadSnapshot]);
 
   useEffect(() => {
+    if (authNeeded) return;
+    const tok = getToken();
+    if (!tok) return;
+    const controller = new AbortController();
+    (async () => {
+      try {
+        const res = await fetch('/events/stream', {
+          headers: { Authorization: `Bearer ${tok}` },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+        setSseConnected(true);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let currentEvent = 'message';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (line.startsWith('event:')) {
+              currentEvent = line.slice(6).trim();
+            } else if (line.startsWith('data:')) {
+              try {
+                const payload = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
+                if (currentEvent !== 'ready') {
+                  setLiveLogs((prev) => [
+                    {
+                      ts: new Date().toLocaleTimeString(),
+                      event: currentEvent,
+                      stage: String(payload.stage || currentEvent),
+                      job_id: typeof payload.job_id === 'number' ? payload.job_id : undefined,
+                      message: String(payload.message || payload.summary || JSON.stringify(payload)),
+                    },
+                    ...prev.slice(0, 39),
+                  ]);
+                  loadSnapshot(true);
+                }
+              } catch {
+                // Ignore non-JSON heartbeat payloads
+              }
+            }
+          }
+        }
+      } catch {
+        setSseConnected(false);
+      }
+    })();
+    return () => {
+      controller.abort();
+      setSseConnected(false);
+    };
+  }, [authNeeded, loadSnapshot]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -141,9 +202,16 @@ export function App() {
     }
   }
 
-  async function handleCreateJob(task: string, executor: string) {
+  async function handleCreateJob(opts: CreateRunOptions) {
     const snap = await apiRequest<SnapshotData>('/file', {
-      body: { task, executor },
+      body: {
+        task: opts.task,
+        executor: opts.executor,
+        ...(opts.repository ? { repository: opts.repository } : {}),
+        ...(opts.branch ? { branch: opts.branch } : {}),
+        ...(opts.tier ? { tier: opts.tier } : {}),
+        ...(opts.directions ? { directions: opts.directions } : {}),
+      },
     });
     setData(snap);
     if (snap.event_cursor) cursorRef.current = snap.event_cursor;
@@ -170,10 +238,22 @@ export function App() {
     }
   }
 
-  async function handleJobAction(jobId: number, action: string, approval: string, task?: string) {
+  async function handleJobAction(
+    jobId: number,
+    action: string,
+    approval: string,
+    task?: string,
+    directions?: string,
+  ) {
     try {
       const snap = await apiRequest<SnapshotData>('/act', {
-        body: { id: jobId, action, approval, ...(task !== undefined ? { task } : {}) },
+        body: {
+          id: jobId,
+          action,
+          approval,
+          ...(task !== undefined ? { task } : {}),
+          ...(directions ? { directions } : {}),
+        },
       });
       setData(snap);
       if (snap.event_cursor) cursorRef.current = snap.event_cursor;
@@ -394,6 +474,7 @@ export function App() {
               label={data?.repository ? data.repository : 'Local Sandbox'}
             />
           )}
+          {sseConnected && <Badge variant="success" label="Live SSE" />}
         </div>
       }
       endContent={
@@ -466,8 +547,10 @@ export function App() {
           ) : page === 'New Run' ? (
             <HomePage
               data={data}
+              defaultRepository={activeWorkspace || data.repository || ''}
               onCreateJob={handleCreateJob}
               onCreateStory={handleCreateStory}
+              onRefresh={() => loadSnapshot(false)}
               onNavigate={(target) => setPage(target)}
             />
           ) : page === 'Pipelines' ? (
@@ -497,6 +580,7 @@ export function App() {
               data={data}
               job={selectedJob}
               initialRun={selectedRun}
+              liveLogs={liveLogs.filter((l) => !l.job_id || l.job_id === selectedJob.id)}
               activeTab={jobTab}
               onTabChange={setJobTab}
               onBack={() => setPage('Pipelines')}
@@ -505,7 +589,12 @@ export function App() {
           ) : page === 'Agents' ? (
             <AgentsPage data={data} onSaved={() => loadSnapshot(false)} />
           ) : page === 'System' ? (
-            <SystemPage data={data} activeTab={systemTab} onTabChange={setSystemTab} />
+            <SystemPage
+              data={data}
+              activeTab={systemTab}
+              onTabChange={setSystemTab}
+              onRefresh={() => loadSnapshot(false)}
+            />
           ) : page === 'Linear' ? (
             <LinearPage data={data} onRefresh={() => loadSnapshot(false)} />
           ) : (

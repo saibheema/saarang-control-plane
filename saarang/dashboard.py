@@ -690,7 +690,7 @@ def project(jobs, events, *, planner_runs=None, agent_config=None):
         tier_info = adlc_policy.classify_story(
             job_row.get("task") or "",
             files=plan_files,
-            explicit_tier=plan_obj.get("tier"),
+            explicit_tier=job_row.get("tier") or plan_obj.get("tier"),
         )
         conflict_info = parallel.analyze_branch_conflicts(job_row, jobs)
 
