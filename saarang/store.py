@@ -753,6 +753,18 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
             if row["ticket"].startswith(("linear:", "story:")):
                 with self.transaction() as db:
                     imported = self.repository_input(db, row)
+                    feedback = None
+                    if row["state"] == "planning" and row["attempt"] > 1:
+                        previous = db.execute(
+                            "SELECT detail FROM events WHERE job=? AND revision=? AND attempt=? AND kind='blocked'",
+                            (row["id"], row["revision"], row["attempt"] - 1),
+                        ).fetchone()
+                        if previous:
+                            prior = event_fields(previous["detail"])
+                            assessment = prior.get("assessment") or {}
+                            if assessment.get("passed") is False and assessment.get("judge"):
+                                feedback = {"commit": prior["commit"], "critic": assessment.get("critic"),
+                                            "judge": assessment["judge"]}
                     if row["state"] == "publishing":
                         intent = self.queued_intent(db, row, json.loads(row["plan"]), json.loads(row["evidence"]))
                 if not imported:
@@ -789,7 +801,7 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     if needs_setup:
                         result = {"question": f"Configure {imported['repository']} as the execution repository and retry."}
                     else:
-                        result = project.plan(ticket, imported["repository"], active, lock_fd, reserve)
+                        result = project.plan(ticket, imported["repository"], active, lock_fd, reserve, feedback=feedback)
                     state = "blocked" if "question" in result else "design"
                 else:
                     plan = json.loads(row["plan"])
@@ -839,6 +851,10 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     db.execute("DELETE FROM draft_intents WHERE job=?", (row["id"],))
             elif row["state"] == "planning":
                 db.execute("UPDATE jobs SET plan=? WHERE id=?", (detail, row["id"]))
+                if result.get("graphify"):
+                    event(db, row["id"], "graphify_index", {
+                        key: result["graphify"][key] for key in ("commit", "nodes", "edges", "indexed_paths", "digest")
+                    })
             else:
                 db.execute("UPDATE jobs SET evidence=? WHERE id=?", (detail, row["id"]))
             db.execute("UPDATE jobs SET state=?,claim=NULL WHERE id=?", (state, row["id"]))

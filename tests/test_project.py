@@ -213,6 +213,49 @@ class RepositoryWorkflow(unittest.TestCase):
         blocked = next(event for event in history["events"] if event["kind"] == "blocked")
         self.assertEqual(blocked["detail"]["assessment"], job["plan"]["assessment"])
 
+    def test_retry_uses_pinned_review_feedback_and_graphify_without_approving(self):
+        image = "sha256:" + "a" * 64
+        graph = {"image": image, "commit": self.sha, "nodes": 1, "edges": 0, "indexed_paths": ["labels.py"],
+                 "symbols": ["normalize"], "digest": "b" * 64}
+        rejected = [({"findings": "Test whitespace"}, {}), ({"passed": False, "reason": "Check empty input"}, {})]
+        responses = [(dict(self.plan), {}), *rejected, (dict(self.plan), {}), *self.reviews]
+        with patch.dict("os.environ", SAARANG_GRAPHIFY_IMAGE=image), \
+                patch.object(linear, "read_current", return_value=self.ticket), \
+                patch.object(project, "context", return_value=("main", self.sha, {"labels.py": self.source.decode()})), \
+                patch.object(project, "graphify_context", return_value=graph), \
+                patch.object(project, "model", side_effect=responses) as model:
+            self.store.run_claim(self.claim())
+            job = self.store.snapshot()["jobs"][0]
+            self.assertEqual(job["state"], "blocked")
+            self.store.act(self.job, "retry", job["approval"])
+            self.store.run_claim(self.claim())
+            snap = self.store.snapshot()
+            job = snap["jobs"][0]
+            self.assertEqual(job["state"], "design")
+            self.assertEqual(job["plan"]["graphify"], graph)
+            self.assertEqual(job["revision"], 1)
+            self.assertEqual(job["model_calls"], 6)
+            request = json.loads(model.call_args_list[3].args[0].split("\n", 1)[1])
+            self.assertEqual(request["previous_review"]["judge"], "Check empty input")
+            self.assertEqual(request["graphify"], graph)
+            stages = [e for e in snap["events"] if e["kind"] == "graphify_index"]
+            self.assertEqual(len(stages), 2)
+            self.assertNotIn("symbols", stages[0]["detail"])
+            self.assertFalse(any(e["kind"] == "approved" for e in snap["events"]))
+            with patch.dict("os.environ", SAARANG_GRAPHIFY_IMAGE=""):
+                with self.assertRaises(project.SettingsChanged):
+                    project.check_settings(job["plan"])
+
+    def test_codex_generation_has_time_for_full_files_and_reports_the_timed_out_role(self):
+        with patch.object(project.shutil, "which", return_value="/usr/bin/codex"), \
+                patch.object(project, "run", side_effect=project.OperationTimeout("Repository operation timed out")) as run:
+            for role, limit in (("developer", 480), ("planner", 90), ("critic", 90), ("judge", 90)):
+                with self.subTest(role=role), patch.object(project, "model", project.codex_model):
+                    with self.assertRaisesRegex(project.PlanningError, f"Codex {role} timed out after {limit} seconds"):
+                        project.ask(role, "prompt", lambda: True, None, None)
+                    self.assertEqual(run.call_args.args[2], limit)
+                    self.assertIsNone(project.active_model_role.get())
+
     def test_model_limit_survives_retry_and_restart(self):
         with patch.dict("os.environ", SAARANG_MAX_MODEL_CALLS="2"), \
                 patch.object(linear, "read_current", return_value=self.ticket), \

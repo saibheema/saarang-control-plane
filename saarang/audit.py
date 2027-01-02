@@ -7,6 +7,7 @@ STAGES = {
     "revised": ("intake", "revised"),
     "Linear import": ("intake", "accepted"),
     "planning": ("planner", "running"),
+    "graphify_index": ("planner", "passed"),
     "design": ("approval", "waiting"),
     "approved": ("approval", "approved"),
     "building": ("developer", "running"),
