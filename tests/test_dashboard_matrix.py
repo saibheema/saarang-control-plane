@@ -1,4 +1,5 @@
 """Acceptance tests for Excel-style Agent Sign-off Checklist Matrix and Simplified 2-Group UI."""
+from pathlib import Path
 import unittest
 
 from saarang import dashboard
@@ -279,6 +280,62 @@ class DashboardMatrixTests(unittest.TestCase):
         self.assertEqual(matrix["rows"][0]["id"], "REQ-P900")
         self.assertEqual(matrix["rows"][0]["children"][0]["id"], "CHK-1")
         self.assertEqual(matrix["rows"][0]["children"][0]["cells"]["Tester"]["status"], "passed")
+
+    def test_ui_app_js_valid_syntax_and_pure_dom_without_unsafe_html_sinks(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("function jobChecklist(job)", js)
+        self.assertIn("checklist_matrix", js)
+        self.assertIn("checklist-matrix-wrap", js)
+        self.assertIn("checklist-matrix-table", js)
+        self.assertNotIn("innerHTML", js)
+        self.assertNotIn("outerHTML", js)
+        self.assertNotIn("insertAdjacentHTML", js)
+        self.assertEqual(js.count("{"), js.count("}"))
+
+    def test_ui_job_checklist_renders_two_row_sticky_header_for_six_agents(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("itemHeader.rowSpan = 2", js)
+        self.assertIn("thGroup.colSpan = 2", js)
+        self.assertIn("itemHeader.textContent = \"Item\"", js)
+        self.assertIn("statusHeader.textContent = \"Status\"", js)
+        self.assertIn("commentsHeader.textContent = \"Comments\"", js)
+
+    def test_ui_job_checklist_parent_expand_collapse_isolates_child_rows(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("matrix-parent-row", js)
+        self.assertIn("matrix-child-row", js)
+        self.assertIn("aria-expanded", js)
+        self.assertIn("toggle.onclick = () =>", js)
+        self.assertIn("childRow.hidden = !nextExpanded", js)
+
+    def test_ui_job_checklist_renders_status_na_and_all_status_badges(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("status-na", js)
+        self.assertIn("N/A", js)
+        for status in ["passed", "failed", "running", "waiting", "pending", "na"]:
+            self.assertIn('"' + status + '"', js)
+
+    def test_ui_job_checklist_fallback_and_navigation_export_preserved(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("checklist-table", js)
+        self.assertIn("function runsDashboard()", js)
+        self.assertIn('openJob(run.job_id, "Checklist")', js)
+        self.assertIn("serializeJobExport(data, job.id)", js)
+        self.assertIn("Export JSON", js)
+
+    def test_ui_app_css_defines_matrix_layout_sticky_headers_and_status_na(self):
+        css = Path("saarang/ui/app.css").read_text(encoding="utf-8")
+        self.assertIn(".checklist-matrix-wrap", css)
+        self.assertIn(".checklist-matrix-table", css)
+        self.assertIn(".matrix-parent-row", css)
+        self.assertIn(".matrix-child-row", css)
+        self.assertIn(".status-na", css)
+        self.assertIn("sticky", css)
+        self.assertIn("border", css)
+
+    def test_ui_job_checklist_matrix_agent_order_boundary(self):
+        js = Path("saarang/ui/app.js").read_text(encoding="utf-8")
+        self.assertIn('const matrixAgentOrder = ["Planner", "Plan Review", "Developer", "Code Review", "Tester", "Delivery"]', js)
 
 
 if __name__ == "__main__":

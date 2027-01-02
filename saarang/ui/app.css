@@ -159,6 +159,21 @@ pre { overflow: auto; padding: 14px; border-radius: 8px; background: var(--bg); 
 .runs-table tbody tr { cursor: pointer; transition: background .12s ease; }
 .runs-table tbody tr:hover, .runs-table tbody tr:focus-visible { background: var(--soft); outline: none; }
 .runs-table tbody tr:last-child td, .checklist-table tbody tr:last-child td { border-bottom: 0; }
+.checklist-matrix-wrap { border: 1px solid var(--line); background: var(--panel); border-radius: 13px; overflow: auto; }
+.checklist-matrix-table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+.checklist-matrix-table th, .checklist-matrix-table td { border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+.checklist-matrix-table th:first-child, .checklist-matrix-table td:first-child { border-left: 1px solid var(--line); }
+.checklist-matrix-table thead th { background: var(--bg); color: var(--muted); font-weight: 600; white-space: nowrap; }
+.checklist-matrix-table thead tr:first-child th { position: sticky; top: 0; z-index: 5; }
+.checklist-matrix-table thead tr:nth-child(2) th { position: sticky; top: 33px; z-index: 5; }
+.checklist-matrix-table .sticky-item { position: sticky; left: 0; z-index: 3; background: var(--panel); min-width: 240px; }
+.checklist-matrix-table thead .sticky-item { z-index: 7; background: var(--bg); }
+.checklist-matrix-table .matrix-parent-row { background: color-mix(in srgb, var(--soft) 48%, var(--panel)); font-weight: 600; }
+.checklist-matrix-table .matrix-child-row .matrix-item-child { padding-left: 24px; font-weight: 400; }
+.checklist-matrix-table .matrix-child-indent { display: inline-block; width: 14px; color: var(--muted); }
+.checklist-matrix-table .matrix-toggle { margin-right: 6px; min-width: 24px; padding: 2px 6px; }
+.checklist-matrix-table .matrix-comment-cell { min-width: 140px; max-width: 240px; white-space: normal; overflow-wrap: anywhere; }
+.badge.status-na, .status-na { color: var(--muted); border-color: var(--line); background: var(--bg); }
 .stage-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 14px 0; }
 .stage-card { border: 1px solid var(--line); background: var(--bg); border-radius: 10px; padding: 10px 12px; display: grid; gap: 4px; }
 .stage-card.passed { border-color: var(--good); }

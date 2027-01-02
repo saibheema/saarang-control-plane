@@ -1287,6 +1287,7 @@ function jobChecklist(job) {
     Planner: "planner", "Plan Review": "planner", Developer: "developer",
     "Code Review": "reviewer", Tester: "tester", Delivery: "developer"
   };
+  const matrixAgentOrder = ["Planner", "Plan Review", "Developer", "Code Review", "Tester", "Delivery"];
   for (const st of run.stages || []) {
     const roleKey = stageRoleMap[st.name];
     const roleCfg = cfg[roleKey];
@@ -1300,40 +1301,157 @@ function jobChecklist(job) {
   }
   section.append(stageGrid);
 
-  const tableWrap = group("table-wrap");
-  const table = document.createElement("table");
-  table.className = "checklist-table";
-  const thead = document.createElement("thead");
-  const hrow = document.createElement("tr");
-  for (const col of ["ID", "Agent", "Work / Check", "Status", "Details"]) {
-    const th = document.createElement("th");
-    th.textContent = col;
-    hrow.append(th);
-  }
-  thead.append(hrow);
-  table.append(thead);
+  const matrix = run.checklist_matrix;
+  const matrixAgents = Array.isArray(matrix?.agents) ? matrix.agents : [];
+  const matrixRows = Array.isArray(matrix?.rows) ? matrix.rows : [];
+  const matrixEnabled = matrixAgents.length > 0 && matrixRows.length > 0;
 
-  const tbody = document.createElement("tbody");
-  for (const item of run.checklist || []) {
-    const tr = document.createElement("tr");
-    tr.dataset.checkId = item.id || "";
-    tr.dataset.checkStatus = item.status || "pending";
-    const tdId = document.createElement("td");
-    tdId.append(element("strong", item.id || "-"));
-    const tdRole = document.createElement("td");
-    tdRole.append(element("span", item.role || "agent", "badge"));
-    const tdLabel = document.createElement("td");
-    tdLabel.textContent = item.label || "";
-    const tdStatus = document.createElement("td");
-    tdStatus.append(element("span", item.status || "pending", "badge " + (item.status || "pending")));
-    const tdReason = document.createElement("td");
-    tdReason.append(element("small", item.reason || "", "muted"));
-    tr.append(tdId, tdRole, tdLabel, tdStatus, tdReason);
-    tbody.append(tr);
+  function matrixCell(cells, agentName) {
+    const cell = cells && typeof cells === "object" ? cells[agentName] : null;
+    const rawStatus = String(cell?.status || "pending").toLowerCase();
+    const status = ["na", "passed", "failed", "running", "waiting", "pending"].includes(rawStatus) ? rawStatus : "pending";
+    const comment = String(cell?.comment || "");
+    return {status, comment};
   }
-  table.append(tbody);
-  tableWrap.append(table);
-  section.append(tableWrap);
+
+  function matrixBadge(status) {
+    const badgeText = status === "na" ? "N/A" : status;
+    const badgeClass = "badge " + status + (status === "na" ? " status-na" : "");
+    return element("span", badgeText, badgeClass);
+  }
+
+  function appendMatrixAgentCells(tr, cells) {
+    for (const agentName of matrixAgentOrder) {
+      const cell = matrixCell(cells, agentName);
+      const tdStatus = document.createElement("td");
+      tdStatus.append(matrixBadge(cell.status));
+      const tdComment = document.createElement("td");
+      tdComment.className = "matrix-comment-cell";
+      tdComment.append(element("small", cell.comment, "muted"));
+      tr.append(tdStatus, tdComment);
+    }
+  }
+
+  if (matrixEnabled) {
+    const matrixWrap = group("checklist-matrix-wrap");
+    const matrixTable = document.createElement("table");
+    matrixTable.className = "checklist-matrix-table";
+
+    const matrixHead = document.createElement("thead");
+    const headRow1 = document.createElement("tr");
+    const itemHeader = document.createElement("th");
+    itemHeader.textContent = "Item";
+    itemHeader.rowSpan = 2;
+    itemHeader.className = "sticky-item";
+    headRow1.append(itemHeader);
+    for (const agentName of matrixAgentOrder) {
+      const thGroup = document.createElement("th");
+      thGroup.textContent = agentName;
+      thGroup.colSpan = 2;
+      headRow1.append(thGroup);
+    }
+    const headRow2 = document.createElement("tr");
+    for (const _agentName of matrixAgentOrder) {
+      const statusHeader = document.createElement("th");
+      statusHeader.textContent = "Status";
+      const commentsHeader = document.createElement("th");
+      commentsHeader.textContent = "Comments";
+      headRow2.append(statusHeader, commentsHeader);
+    }
+    matrixHead.append(headRow1, headRow2);
+    matrixTable.append(matrixHead);
+
+    const matrixBody = document.createElement("tbody");
+    for (const parent of matrixRows) {
+      const parentId = String(parent?.id || "");
+      const parentLabel = String(parent?.label || "");
+      const children = Array.isArray(parent?.children) ? parent.children : [];
+      const childRows = [];
+
+      const parentTr = document.createElement("tr");
+      parentTr.className = "matrix-parent-row";
+      parentTr.dataset.matrixParentId = parentId;
+
+      const itemTd = document.createElement("td");
+      itemTd.className = "matrix-item-cell matrix-item-parent sticky-item";
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "matrix-toggle";
+      toggle.setAttribute("aria-expanded", "true");
+      toggle.textContent = children.length ? "v" : "-";
+      itemTd.append(toggle);
+      if (parentId) itemTd.append(element("strong", parentId + " "));
+      itemTd.append(element("span", parentLabel));
+      parentTr.append(itemTd);
+      appendMatrixAgentCells(parentTr, parent?.cells);
+      matrixBody.append(parentTr);
+
+      for (const child of children) {
+        const childTr = document.createElement("tr");
+        childTr.className = "matrix-child-row";
+        childTr.dataset.matrixParentId = parentId;
+
+        const childItemTd = document.createElement("td");
+        childItemTd.className = "matrix-item-cell matrix-item-child sticky-item";
+        childItemTd.append(element("span", "- ", "matrix-child-indent"));
+        if (child?.id) childItemTd.append(element("strong", String(child.id) + " "));
+        childItemTd.append(element("span", String(child?.label || "")));
+        childTr.append(childItemTd);
+        appendMatrixAgentCells(childTr, child?.cells);
+        matrixBody.append(childTr);
+        childRows.push(childTr);
+      }
+
+      if (!childRows.length) {
+        toggle.disabled = true;
+      }
+      toggle.onclick = () => {
+        const expanded = toggle.getAttribute("aria-expanded") !== "false";
+        const nextExpanded = !expanded;
+        toggle.setAttribute("aria-expanded", nextExpanded ? "true" : "false");
+        toggle.textContent = nextExpanded ? "v" : ">";
+        for (const childRow of childRows) childRow.hidden = !nextExpanded;
+      };
+    }
+    matrixTable.append(matrixBody);
+    matrixWrap.append(matrixTable);
+    section.append(matrixWrap);
+  } else {
+    const tableWrap = group("table-wrap");
+    const table = document.createElement("table");
+    table.className = "checklist-table";
+    const thead = document.createElement("thead");
+    const hrow = document.createElement("tr");
+    for (const col of ["ID", "Agent", "Work / Check", "Status", "Details"]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      hrow.append(th);
+    }
+    thead.append(hrow);
+    table.append(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const item of run.checklist || []) {
+      const tr = document.createElement("tr");
+      tr.dataset.checkId = item.id || "";
+      tr.dataset.checkStatus = item.status || "pending";
+      const tdId = document.createElement("td");
+      tdId.append(element("strong", item.id || "-"));
+      const tdRole = document.createElement("td");
+      tdRole.append(element("span", item.role || "agent", "badge"));
+      const tdLabel = document.createElement("td");
+      tdLabel.textContent = item.label || "";
+      const tdStatus = document.createElement("td");
+      tdStatus.append(element("span", item.status || "pending", "badge " + (item.status || "pending")));
+      const tdReason = document.createElement("td");
+      tdReason.append(element("small", item.reason || "", "muted"));
+      tr.append(tdId, tdRole, tdLabel, tdStatus, tdReason);
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    tableWrap.append(table);
+    section.append(tableWrap);
+  }
 
   const workSteps = run.agent_work || [];
   if (workSteps.length) {
