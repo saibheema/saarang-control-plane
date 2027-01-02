@@ -96,9 +96,36 @@ async function main() {
       await click("Stop");
       await page.getByText(/Engine · Idle/).waitFor();
     }
+    const requirement = "\n  \n  Short story title  \n\nPreserve <strong>literal text</strong>.";
+    if (!journal) {
+      // Exercise planner-supplied whitespace that normal story intake trims away.
+      await page.route("**/runs/dashboard?*", async route => {
+        const response = await route.fetch();
+        const dashboard = await response.json();
+        dashboard.runs[0].task = requirement;
+        await route.fulfill({response, json: dashboard});
+      });
+    }
     await click("Pipelines");
     const runRow = page.locator("table.runs-table tbody tr").first();
     await runRow.waitFor();
+    if (!journal) {
+      assert.equal(await runRow.locator(".run-task-cell").innerText(), "Short story title");
+      const info = runRow.getByRole("button", {name: "View full requirement for Run #1"});
+      const dialog = page.getByRole("dialog", {name: "Full requirement · Run #1"});
+      await info.press("Enter");
+      await dialog.waitFor();
+      const content = dialog.getByRole("region", {name: "Full requirement text"});
+      assert.equal(await content.textContent(), requirement);
+      assert.equal(await content.locator("strong").count(), 0);
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({state: "hidden"});
+      assert.ok(await info.evaluate(button => button === document.activeElement));
+      await info.click();
+      await dialog.getByRole("button", {name: "Close", exact: true}).click();
+      await dialog.waitFor({state: "hidden"});
+      assert.ok(await runRow.isVisible());
+    }
     await runRow.click();
     await page.locator(".adlc-stepper").waitFor();
     await page.locator(".checklist-matrix-table").waitFor();
