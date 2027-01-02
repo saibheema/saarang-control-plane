@@ -120,6 +120,7 @@ export interface SnapshotData {
   workspaces?: WorkspaceEntry[];
   playbooks?: PlaybookRule[];
   jobs: JobRecord[];
+  runs_dashboard?: DashboardPayload;
   events: JobEvent[];
   planner_timelines?: Record<string, PlannerTraceItem[]>;
   pending_creations?: Array<Record<string, unknown>>;
@@ -292,6 +293,7 @@ export interface DashboardRun {
   stages: DashboardStage[];
   checklist: DashboardChecklistItem[];
   checklist_summary: { total: number; passed: number; failed: number; pending: number };
+  check_summary: { total: number; passed: number; failed: number; pending: number };
   checklist_matrix?: ChecklistMatrix;
   agent_work?: Array<{
     stage?: string;

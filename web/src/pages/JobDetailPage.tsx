@@ -17,6 +17,7 @@ import {
   formatAdlcState,
   formatTicketId,
   getStageMeta,
+  jobSignoffStatus,
 } from '../adlc';
 import {
   apiRequest,
@@ -35,12 +36,12 @@ import type {
   SnapshotData,
 } from '../types';
 
-function buildMarkdownSignoff(job: JobRecord, matrix: ChecklistMatrix): string {
+function buildMarkdownSignoff(job: JobRecord, matrix: ChecklistMatrix, tier?: string): string {
   const agents = matrix.agents;
   const header = `| Check | Kind | ${agents.map((a) => getStageMeta(a).label).join(' | ')} |`;
   const sep = `| --- | --- | ${agents.map(() => '---').join(' | ')} |`;
   const lines: string[] = [
-    `### ADLC Sign-Off Checklist — Run #${job.id} (${formatTicketId(job.ticket, job.id)})`,
+    `### ADLC Sign-Off Checklist — Run #${job.id} (${formatTicketId(job.ticket, job.id)})${tier ? ` · Tier ${tier}` : ''}`,
     `> ${job.task}`,
     '',
     header,
@@ -100,10 +101,11 @@ export function JobDetailPage({
   onBack: () => void;
   onAction: (jobId: number, action: string, approval: string, task?: string, directions?: string) => Promise<void>;
 }) {
-  const [runData, setRunData] = useState<DashboardRun | null>(
-    initialRun && initialRun.job_id === job.id ? initialRun : null,
-  );
-  const [loadingRun, setLoadingRun] = useState(!(initialRun && initialRun.job_id === job.id));
+  const matchesJob = (run: DashboardRun) => run.job_id === job.id && run.revision === job.revision;
+  const snapshotRun = data.runs_dashboard?.runs.find(matchesJob);
+  const [fetchedRun, setRunData] = useState<DashboardRun | null>(initialRun ?? null);
+  const runData = snapshotRun ?? (fetchedRun && matchesJob(fetchedRun) ? fetchedRun : null);
+  const [loadingRun, setLoadingRun] = useState(!runData);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [focusedStage, setFocusedStage] = useState<string | null>(null);
   const [matrixFilter, setMatrixFilter] = useState<'all' | 'attention' | 'deterministic'>('all');
@@ -153,17 +155,16 @@ export function JobDetailPage({
   }, [onBack, replanOpen]);
 
   useEffect(() => {
-    let alive = true;
-    if (initialRun && initialRun.job_id === job.id) {
-      setRunData(initialRun);
+    if (snapshotRun) {
       setLoadingRun(false);
-    } else {
-      setLoadingRun(true);
+      return;
     }
+    let alive = true;
+    setLoadingRun(true);
     fetchDashboard({ limit: 100 })
       .then((res) => {
         if (!alive) return;
-        const match = (res.runs || []).find((r) => r.job_id === job.id);
+        const match = (res.runs || []).find((r) => r.job_id === job.id && r.revision === job.revision);
         setRunData(match || null);
       })
       .catch(() => {})
@@ -173,7 +174,7 @@ export function JobDetailPage({
     return () => {
       alive = false;
     };
-  }, [job.id, job.state, job.revision, data.generation, data.events.length, initialRun]);
+  }, [job.id, job.state, job.revision, data.generation, data.events.length, snapshotRun]);
 
   useEffect(() => {
     if (activeTab !== 'Dependency graph' || !data.planner_scope) return;
@@ -236,7 +237,7 @@ export function JobDetailPage({
 
   async function handleCopyMarkdown() {
     if (!matrix) return;
-    const md = buildMarkdownSignoff(job, matrix);
+    const md = buildMarkdownSignoff(job, matrix, runData?.tier);
     try {
       await navigator.clipboard.writeText(md);
       flashCopy('Sign-off Markdown copied');
@@ -413,7 +414,9 @@ export function JobDetailPage({
       .filter((r): r is ChecklistMatrix['rows'][number] => r !== null);
   }, [matrix, matrixFilter, allAgents]);
 
-  const checkSummary = runData?.checklist_summary || { total: 0, passed: 0, failed: 0, pending: 0 };
+  const checkSummary = runData?.check_summary || { total: 0, passed: 0, failed: 0, pending: 0 };
+  const testerStatus = runData?.stages.find((stage) => stage.name === 'Tester')?.status;
+  const signoffStatus = jobSignoffStatus(job, runData);
   const canApprove =
     job.state === 'design' &&
     Boolean(job.approval) &&
@@ -448,7 +451,7 @@ export function JobDetailPage({
                   label={`${runData.tier} · ${runData.tier_name || ''}`.trim()}
                 />
               )}
-              <StatusBadge status={job.state} />
+              <StatusBadge status={signoffStatus} />
               <Text color="secondary" size="sm">
                 Rev {job.revision} · Attempt {job.attempt}
               </Text>
@@ -914,9 +917,9 @@ export function JobDetailPage({
                 checkSummary.total > 0 ? (
                   <Badge
                     variant={
-                      checkSummary.failed > 0
+                      testerStatus === 'failed'
                         ? 'error'
-                        : checkSummary.passed === checkSummary.total
+                        : testerStatus === 'passed'
                           ? 'success'
                           : 'neutral'
                     }
@@ -946,13 +949,7 @@ export function JobDetailPage({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <Heading level={3}>6-Agent ADLC Sign-Off & Deterministic Verification</Heading>
                   <StatusBadge
-                    status={
-                      checkSummary.failed > 0
-                        ? 'failed'
-                        : checkSummary.total > 0 && checkSummary.passed === checkSummary.total
-                          ? 'passed'
-                          : 'waiting'
-                    }
+                    status={testerStatus || 'pending'}
                     label={`${checkSummary.passed}/${checkSummary.total} deterministic checks passed`}
                   />
                 </div>
@@ -1329,7 +1326,7 @@ export function JobDetailPage({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
               <MetadataList columns="multi" title="Deterministic verification evidence">
                 <MetadataListItem label="Outcome">
-                  {job.evidence?.passed ? 'Verified (All deterministic checks passed)' : formatAdlcState(job.state)}
+                  {testerStatus === 'passed' ? 'All deterministic checks passed' : formatAdlcState(testerStatus || 'pending')}
                 </MetadataListItem>
                 <MetadataListItem label="Candidate digest">{job.evidence?.candidate || '—'}</MetadataListItem>
                 <MetadataListItem label="Code Reviewer note">{job.evidence?.review || '—'}</MetadataListItem>

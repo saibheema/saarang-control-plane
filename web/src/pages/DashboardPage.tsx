@@ -177,13 +177,8 @@ export function DashboardPage({
             </thead>
             <tbody>
               {runs.map((run) => {
-                const summaryCheck = run.checklist_summary || { total: 0, passed: 0, failed: 0 };
-                const checkStatus =
-                  summaryCheck.failed > 0
-                    ? 'failed'
-                    : summaryCheck.total > 0 && summaryCheck.passed === summaryCheck.total
-                      ? 'passed'
-                      : 'waiting';
+                const summaryCheck = run.check_summary || { total: 0, passed: 0, failed: 0 };
+                const checkStatus = run.stages?.find((stage) => stage.name === 'Tester')?.status || 'pending';
                 const jobObj = run.job_id != null ? data.jobs.find((j) => j.id === run.job_id) : undefined;
                 const canQuickApprove =
                   jobObj && jobObj.state === 'design' && Boolean(jobObj.approval);

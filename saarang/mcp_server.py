@@ -143,8 +143,8 @@ class SaarangMCPServer:
             if not task:
                 raise ValueError("task is required")
             classification = adlc_policy.classify_story(task, explicit_tier=args.get("tier"))
-            snap = self.store.file_job(task)
-            job = snap["jobs"][0]
+            jid = self.store.file(task, target={"tier": classification["tier"]})
+            job = next(j for j in self.store.snapshot()["jobs"] if j["id"] == jid)
             return {"job_id": job["id"], "state": job["state"], "classification": classification}
         if name == "saarang_approve_plan":
             jid = int(args["job_id"])
@@ -152,7 +152,8 @@ class SaarangMCPServer:
             job = next((j for j in snap["jobs"] if j["id"] == jid), None)
             if not job:
                 raise ValueError(f"Run #{jid} not found")
-            updated = self.store.act(jid, "approve", job.get("approval") or "")
+            self.store.act_as(None, jid, "approve", job.get("approval") or "")
+            updated = self.store.snapshot()
             return {"job_id": jid, "state": next(j["state"] for j in updated["jobs"] if j["id"] == jid)}
         if name == "saarang_steer_run":
             jid = int(args["job_id"])

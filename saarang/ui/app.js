@@ -1291,21 +1291,20 @@ async function downloadAudit(format) {
 
 function jobChecklist(job) {
   const runs = data.runs_dashboard?.runs || [];
-  const run = runs.find(r => r.job_id === job.id && r.revision === job.revision)
-    || runs.find(r => r.job_id === job.id);
+  const run = runs.find(r => r.job_id === job.id && r.revision === job.revision);
   const section = group("checklist-section");
   section.dataset.jobChecklist = String(job.id);
   if (!run) {
     section.append(element("p", "No checklist data recorded for this job yet.", "muted"));
     return section;
   }
-  const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
+  const cs = run.check_summary || {total: 0, passed: 0, failed: 0, pending: 0};
   section.append(group("row",
     element("h3", "Agent Work & Verification Checklist"),
     element("span", cs.passed + "/" + cs.total + " passed" +
       (cs.failed ? " · " + cs.failed + " failed" : "") +
       (cs.pending ? " · " + cs.pending + " pending" : ""),
-      "badge " + (cs.failed ? "failed" : cs.passed === cs.total && cs.total > 0 ? "passed" : "waiting"))
+      "badge " + (run.stages?.find(st => st.name === "Tester")?.status || "waiting"))
   ));
 
   const stageGrid = group("stage-cards");
@@ -1604,9 +1603,9 @@ function runsDashboard() {
       }
       tdStages.append(stageStrip);
 
-      const cs = run.checklist_summary || {total: 0, passed: 0, failed: 0, pending: 0};
+      const cs = run.check_summary || {total: 0, passed: 0, failed: 0, pending: 0};
       const tdCheck = document.createElement("td");
-      const checkClass = cs.failed ? "failed" : (cs.passed === cs.total && cs.total > 0 ? "passed" : "waiting");
+      const checkClass = run.stages?.find(st => st.name === "Tester")?.status || "waiting";
       tdCheck.append(element("span", cs.passed + "/" + cs.total + " passed", "badge " + checkClass));
       if (cs.failed) {
         tdCheck.append(document.createElement("br"), element("small", cs.failed + " failed", "warn"));

@@ -7,7 +7,7 @@ import hashlib
 import json
 import time
 
-from . import governance, providers
+from . import auth, governance, providers
 
 ENTERPRISE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS enterprise_jobs (
@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS enterprise_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_enterprise_jobs_claim
     ON enterprise_jobs (state, lease_expires, id);
+ALTER TABLE enterprise_jobs ADD COLUMN IF NOT EXISTS tier TEXT;
 
 CREATE TABLE IF NOT EXISTS enterprise_events (
     id BIGSERIAL PRIMARY KEY,
@@ -79,16 +80,16 @@ class PostgresStore:
             db.execute("SELECT 1").fetchone()
         return True
 
-    def file_job(self, ticket, task, *, repository="", actor="operator"):
+    def file_job(self, ticket, task, *, repository="", actor="operator", tier=None):
         from psycopg.types.json import Jsonb
 
         with self._connect() as db:
             with db.transaction():
                 row = db.execute(
-                    """INSERT INTO enterprise_jobs (ticket, task, repository, filed_by, state)
-                       VALUES (%s, %s, %s, %s, 'queued')
+                    """INSERT INTO enterprise_jobs (ticket, task, repository, filed_by, tier, state)
+                       VALUES (%s, %s, %s, %s, %s, 'queued')
                        RETURNING id""",
-                    (ticket, task, repository, actor),
+                    (ticket, task, repository, actor, tier),
                 ).fetchone()
                 db.execute(
                     """INSERT INTO enterprise_events (job_id, kind, stage, status, actor, detail)
@@ -131,12 +132,19 @@ class PostgresStore:
                 )
                 return {**row, "state": next_state, "worker_id": worker_id}
 
-    def transition(self, job_id, *, next_state, actor="system", worker_id=None, detail=None, plan=None, evidence=None):
+    def transition(self, job_id, *, next_state, actor="system", worker_id=None, detail=None, plan=None, evidence=None,
+                   principal=None):
         from psycopg.types.json import Jsonb
 
         safe_detail = governance.redact_secrets(detail or {})
         with self._connect() as db:
             with db.transaction():
+                if next_state == "approved" and principal is not None:
+                    job = db.execute("SELECT task, plan, tier, filed_by FROM enterprise_jobs WHERE id=%s FOR UPDATE",
+                                     (job_id,)).fetchone()
+                    if not job:
+                        return False
+                    auth.enforce_job_approval(principal, job["filed_by"], job, self._provider_policy(db))
                 params = [next_state]
                 sets = ["state=%s", "worker_id=NULL", "lease_expires=NULL", "updated_at=now()"]
                 if plan is not None:
@@ -168,7 +176,7 @@ class PostgresStore:
     def list_jobs(self, limit=200):
         with self._connect() as db:
             rows = db.execute(
-                """SELECT id, ticket, task, repository, revision, state, filed_by, plan, evidence,
+                """SELECT id, ticket, task, repository, revision, state, filed_by, tier, plan, evidence,
                           extract(epoch FROM created_at)::double precision AS created,
                           extract(epoch FROM updated_at)::double precision AS updated
                    FROM enterprise_jobs ORDER BY id DESC LIMIT %s""",
@@ -207,7 +215,11 @@ class PostgresStore:
 
     def provider_policy(self):
         with self._connect() as db:
-            row = db.execute("SELECT value FROM enterprise_settings WHERE key='provider_policy'").fetchone()
+            return self._provider_policy(db)
+
+    @staticmethod
+    def _provider_policy(db):
+        row = db.execute("SELECT value FROM enterprise_settings WHERE key='provider_policy'").fetchone()
         return governance.effective_policy(row["value"] if row else None)
 
     def save_provider_policy(self, raw, *, actor="operator"):

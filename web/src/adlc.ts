@@ -1,3 +1,10 @@
+import type { DashboardRun, JobRecord } from './types';
+
+export function jobSignoffStatus(job: JobRecord, run?: DashboardRun | null): string {
+  if (job.state !== 'draft' && job.state !== 'complete') return job.state;
+  return run?.status || 'pending';
+}
+
 export interface AdlcStageMeta {
   /** Backend stage key from saarang/dashboard.py STAGES */
   key: string;

@@ -5,7 +5,7 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Heading } from '@astryxdesign/core/Heading';
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Text } from '@astryxdesign/core/Text';
-import { formatTicketId } from '../adlc';
+import { formatTicketId, jobSignoffStatus } from '../adlc';
 import { isInboxJob } from '../api';
 import { StatusBadge } from '../components/StatusBadge';
 import type { JobRecord, SnapshotData } from '../types';
@@ -94,7 +94,9 @@ export function JobsAndInboxPage({
                       </Text>
                       <Text color="secondary" size="sm">· r{job.revision}</Text>
                     </div>
-                    <StatusBadge status={job.state} />
+                    <StatusBadge status={jobSignoffStatus(job, data.runs_dashboard?.runs.find(
+                      (run) => run.job_id === job.id && run.revision === job.revision,
+                    ))} />
                   </div>
                   <Text>{job.task}</Text>
                   {job.pr && <Badge variant="success" label={job.pr} />}

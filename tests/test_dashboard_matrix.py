@@ -2,7 +2,7 @@
 from pathlib import Path
 import unittest
 
-from saarang import dashboard
+from saarang import dashboard, workspaces
 
 
 class DashboardMatrixTests(unittest.TestCase):
@@ -52,6 +52,60 @@ class DashboardMatrixTests(unittest.TestCase):
             for stage in dashboard.STAGES:
                 self.assertEqual(parent["children"][0]["cells"][stage]["status"], "passed")
                 self.assertTrue(parent["children"][0]["cells"][stage]["comment"])
+
+    def test_terminal_states_preserve_failed_and_missing_results(self):
+        for state in ("complete", "draft"):
+            with self.subTest(state=state):
+                job = {
+                    "id": 1, "task": "Check labels", "state": state, "tier": "T2",
+                    "plan": {"expected_checks": ["valid", "wrong", "missing"]},
+                    "evidence": {"passed": True, "review": "ok", "after": {"checks": {"valid": True, "wrong": False}}},
+                }
+                result = dashboard.project([job], [{"job": 1, "kind": "approved"}])
+                run = result["runs"][0]
+                self.assertEqual(run["status"], "failed")
+                self.assertEqual(result["summary"]["passed"], 0)
+                parent = run["checklist_matrix"]["rows"][0]
+                self.assertEqual(parent["cells"]["Tester"]["status"], "failed")
+                self.assertEqual(parent["cells"]["Delivery"]["status"], "na")
+                self.assertEqual([c["cells"]["Tester"]["status"] for c in parent["children"]],
+                                 ["passed", "failed", "pending"])
+                self.assertTrue(all(c["cells"]["Delivery"]["status"] != "passed" for c in parent["children"]))
+                markdown = workspaces.format_pr_signoff_markdown(job, run)
+                self.assertIn("Tier `T2`", markdown)
+                self.assertIn("`1/3` passed", markdown)
+                self.assertIn("`failed`", next(line for line in markdown.splitlines() if "C02 wrong" in line))
+
+    def test_terminal_state_without_check_evidence_cannot_sign_off(self):
+        job = {"id": 1, "task": "Check labels", "state": "draft", "plan": {"checks": ["label"]}}
+        run = dashboard.project([job], [])["runs"][0]
+        row = run["checklist_matrix"]["rows"][0]
+        self.assertNotEqual(run["status"], "passed")
+        self.assertEqual(row["children"][0]["cells"]["Tester"]["status"], "pending")
+        self.assertNotEqual(row["cells"]["Delivery"]["status"], "passed")
+        self.assertNotEqual(row["cells"]["Plan Review"]["status"], "passed")
+
+    def test_failed_test_process_vetoes_passing_observations(self):
+        job = {
+            "id": 1, "task": "Check labels", "state": "draft", "plan": {"checks": ["label"]},
+            "evidence": {"passed": True, "review": "ok", "after": {"exit": 1, "checks": [True]}},
+        }
+        run = dashboard.project([job], [{"job": 1, "kind": "approved"}])["runs"][0]
+        row = run["checklist_matrix"]["rows"][0]
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(row["cells"]["Tester"]["status"], "failed")
+        self.assertEqual(row["cells"]["Delivery"]["status"], "na")
+        self.assertEqual(row["children"][0]["cells"]["Tester"]["status"], "passed")
+
+    def test_completed_planner_run_keeps_failed_check(self):
+        run = dashboard.project_planner_run({
+            "id": "planner", "status": "complete", "checks": [{"id": "A1", "label": "smoke", "status": "failed"}],
+        }, [{"step": "test", "status": "failed"}])
+        row = run["checklist_matrix"]["rows"][0]
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(row["cells"]["Tester"]["status"], "failed")
+        self.assertEqual(row["children"][0]["cells"]["Tester"]["status"], "failed")
+        self.assertEqual(row["cells"]["Delivery"]["status"], "na")
 
     def test_project_queued_job_emits_all_pending_matrix(self):
         jobs = [{
