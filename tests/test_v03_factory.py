@@ -87,6 +87,31 @@ class V03ServerIntegrationTests(unittest.TestCase):
         with urlrequest.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
+    def test_indexed_target_routes_to_repository_planning(self):
+        from unittest.mock import patch
+
+        runner = self.srv.runner
+        index = {"repository": "owner/repo", "default_branch": "trunk", "commit": "a" * 40,
+                 "indexed_at": 100, "nodes": 1, "edges": 0}
+        runner.store.save_repository_graph(index, {"nodes": [{"label": "internal project symbol"}], "edges": []})
+        _, snap = self._req("GET", "/snapshot")
+        self.assertEqual(snap["workspaces"][0]["repository"], "owner/repo")
+        self.assertEqual(snap["workspaces"][0]["graphify"]["commit"], "a" * 40)
+        self.assertNotIn("internal project symbol", json.dumps(snap))
+        with patch.dict(os.environ, {"SAARANG_REPOSITORY": ""}):
+            _, snap = self._req("POST", "/file", {"repository": "owner/repo", "branch": "trunk",
+                                                   "task": "Adjust label\nKeep whitespace", "tier": "T2"})
+            job = snap["jobs"][0]
+            self.assertTrue(job["story"])
+            self.assertEqual((job["executor"], job["branch"], job["tier"]), ("repository", "trunk", "T2"))
+            generation = runner.store.power("on")
+            claim = runner.store.claim(generation, "repository")
+            self.assertTrue(runner.store.run_claim(claim))
+            blocked = runner.store.snapshot()["jobs"][0]
+            self.assertEqual(blocked["state"], "blocked")
+            self.assertIn("owner/repo", blocked["plan"]["question"])
+            runner.store.power("off")
+
     def test_failed_draft_is_visible_in_preview_but_cannot_be_posted(self):
         from unittest.mock import patch
 

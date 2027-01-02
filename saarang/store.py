@@ -404,14 +404,15 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
         intake_review.require_safe(title, description)
         return title.strip() + "\n\n" + description.strip()
 
-    def file_story(self, delivery, repository, title, description, *, author=None):
-        if not repository or repository != linear.configured_repository():
+    def file_story(self, delivery, repository, title, description, *, author=None, target=None):
+        if not repository or (repository != linear.configured_repository() and not (
+                target and any(item["repository"].lower() == repository for item in self.repository_indexes()))):
             raise Conflict("Select the configured repository")
         if not isinstance(delivery, str) or str(uuid.UUID(delivery, version=4)) != delivery:
             raise ValueError("Invalid story ID")
         with self.dispatch_lock, self.transaction() as db:
             job = self._file(self.story_task(title, description), delivery, 1, delivery, "story", "local", db,
-                             author=author)
+                             author=author, target=target)
             db.execute("INSERT OR IGNORE INTO stories VALUES (?,?)", (job, repository))
             if db.execute("SELECT repository FROM stories WHERE job=?", (job,)).fetchone()[0] != repository:
                 raise Conflict("This story belongs to another repository")
@@ -765,7 +766,12 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     self.record_check(token, phase, label, passed)
                 ticket = imported["ticket"]
                 tracker = row["ticket"].startswith("linear:")
-                if (tracker and ticket.team != linear.configured_team()) or imported["repository"] != linear.configured_repository():
+                if not tracker:
+                    with self.transaction() as db:
+                        ticket.branch = self._job_meta(db, row["id"]).get("branch")
+                needs_setup = not tracker and row["state"] == "planning" and imported["repository"] != linear.configured_repository()
+                if not needs_setup and ((tracker and ticket.team != linear.configured_team())
+                                        or imported["repository"] != linear.configured_repository()):
                     raise Conflict("Restore the original Linear team and repository mapping")
                 reconcile = row["state"] == "publishing" and row["previous"] == "reconcile"
                 if tracker and not reconcile:
@@ -780,7 +786,10 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
                     result = self._publish(row, ticket, imported["repository"], active, intent)
                     state = "draft"
                 elif row["state"] == "planning":
-                    result = project.plan(ticket, imported["repository"], active, lock_fd, reserve)
+                    if needs_setup:
+                        result = {"question": f"Configure {imported['repository']} as the execution repository and retry."}
+                    else:
+                        result = project.plan(ticket, imported["repository"], active, lock_fd, reserve)
                     state = "blocked" if "question" in result else "design"
                 else:
                     plan = json.loads(row["plan"])
@@ -1343,10 +1352,34 @@ class Store(LinearStoreMixin, CloudStoreMixin, PublishStoreMixin):
         db.execute("CREATE TABLE IF NOT EXISTS saarang_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
 
     def list_workspaces(self):
+        from .workspaces import merge_indexed_workspaces
+
         with self.transaction() as db:
             self._ensure_kv_table(db)
             row = db.execute("SELECT v FROM saarang_kv WHERE k='workspaces_v02'").fetchone()
-            return json.loads(row["v"]) if row else []
+            manual = json.loads(row["v"]) if row else []
+            return merge_indexed_workspaces(manual, self._repository_indexes(db))
+
+    @staticmethod
+    def _repository_indexes(db):
+        return [json.loads(row["v"]) for row in db.execute(
+            "SELECT v FROM saarang_kv WHERE k GLOB 'graphify:repository:*'")]
+
+    def repository_indexes(self):
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            return self._repository_indexes(db)
+
+    def save_repository_graph(self, index, graph):
+        """Publish a completed graph and its small selector projection atomically."""
+        repository = index["repository"].lower()
+        with self.transaction() as db:
+            self._ensure_kv_table(db)
+            db.executemany("INSERT OR REPLACE INTO saarang_kv(k,v) VALUES(?,?)", [
+                (f"graphify:graph:{repository}", encode(graph)),
+                (f"graphify:repository:{repository}", encode(index)),
+            ])
+            event(db, None, "repository indexed", index)
 
     def save_workspace_entry(self, entry):
         from . import workspaces

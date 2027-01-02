@@ -888,6 +888,29 @@ class Desktop(unittest.TestCase):
             threading.Event().wait(0.1)
         self.fail("Runner did not recover")
 
+    def test_recovery_skips_live_repository_worker(self):
+        runner = self.server.runner
+        started, release, polled = threading.Event(), threading.Event(), threading.Event()
+        original = runner.store.pending_cloud
+
+        def worker():
+            started.set()
+            release.wait(5)
+
+        def poll():
+            polled.set()
+            return original()
+
+        runner.run_pool.submit("active", worker)
+        self.addCleanup(release.set)
+        self.assertTrue(started.wait(2))
+        with patch.object(runner.store, "pending_workers", return_value=["running"]), \
+                patch.object(runner, "cleanup_workers") as cleanup, \
+                patch.object(runner.store, "pending_cloud", side_effect=poll):
+            runner.wake.set()
+            self.assertTrue(polled.wait(2))
+            cleanup.assert_not_called()
+
     def test_stop_waits_for_worker(self):
         started, release, stopped = threading.Event(), threading.Event(), threading.Event()
         real_plan = fixture.plan

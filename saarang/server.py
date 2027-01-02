@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -216,7 +217,10 @@ class Runner:
                         self.stopping = False
                 record = self.store.pending_cloud()
                 with self.lock:
-                    recover = not self.stopping and bool(self.store.pending_workers())
+                    # A live repository build journals its own Docker workers. Only
+                    # recover abandoned workers after the repository pool is idle.
+                    recover = (not self.stopping and not self.run_pool.status()["active_count"]
+                               and bool(self.store.pending_workers()))
                     if recover:
                         self.idle.clear()
                 if recover:
@@ -433,11 +437,29 @@ class Runner:
             self.store.file_story(payload["delivery"], payload["repository"], payload["title"], payload["description"],
                                   author=principal.subject if principal else None)
         elif route == "/file":
-            job_id = self.store.file(payload["task"], ticket=payload.get("ticket"),
-                                     revision=payload.get("revision", 1), delivery=payload.get("delivery"),
-                                     executor=payload.get("executor", "local"),
-                                     author=principal.subject if principal else None,
-                                     target={key: payload.get(key) for key in ("repository", "branch", "tier", "directions")})
+            target = {key: payload.get(key) for key in ("repository", "branch", "tier", "directions")}
+            repository = linear.configured_repository(payload.get("repository") or "")
+            author = principal.subject if principal else None
+            indexed = repository and any(
+                entry.get("graphify") and entry["repository"].lower() == repository
+                for entry in self.store.list_workspaces()
+            )
+            if indexed:
+                if payload.get("executor", "local") != "local":
+                    raise Conflict("Indexed repositories require a local repository worker")
+                task = payload["task"].strip()
+                title, _, criteria = task.partition("\n")
+                description = task if len(title) > 250 else criteria.strip() or task
+                if target["directions"]:
+                    description += "\n\nDirections\n" + target["directions"].strip()
+                job_id = self.store.file_story(
+                    payload.get("delivery") or str(uuid.uuid4()), repository, title[:250], description,
+                    author=author, target=target,
+                )
+            else:
+                job_id = self.store.file(payload["task"], ticket=payload.get("ticket"),
+                                         revision=payload.get("revision", 1), delivery=payload.get("delivery"),
+                                         executor=payload.get("executor", "local"), author=author, target=target)
             self.live_hub.publish("stage_log", {
                 "job_id": job_id,
                 "stage": "intake",

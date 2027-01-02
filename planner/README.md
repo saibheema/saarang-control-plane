@@ -19,6 +19,18 @@ docker image inspect saarang-planner-index:local --format '{{.Id}}'
 
 Set `SAARANG_GRAPHIFY_IMAGE` to that image ID and `SAARANG_PLANNER_DB` to a dedicated PostgreSQL connection string. The planner defaults to GPT-6.1 Terra. Set `SAARANG_PLANNER_MODEL` to override that default. The route preview needs only the database. To plan from a specific review branch, register a `repo_read` tool release with `{"commit":"FULL_40_CHARACTER_SHA"}` in a dedicated planner database. The planner and build read that immutable commit. Publication still checks the target branch head before writing.
 
+### Repository catalog for New Run
+
+Run the catalog job from the repository root using the planner environment and the local Graphify image ID. It needs Git read access to the selected GitHub repositories and a running Docker daemon. It uses the same SQLite journal as the app.
+
+```sh
+python -m planner.repository_index --repository owner/project --db ~/.saarang/demo.sqlite
+```
+
+Repeat `--repository` for additional repositories. Schedule this command daily on the host. The job also refreshes connected workspaces and previously indexed repositories. It checks each default branch and skips a graph that matches the current commit and is less than 24 hours old. A failed refresh keeps the last successful graph and returns a nonzero exit code after processing the other repositories.
+
+Only bounded source files from a pinned commit enter the offline Graphify container. New Run shows the repository, commit, node count and index time. Repository planning still requires a matching `SAARANG_REPOSITORY` and an approved source scope. The catalog does not grant execution rights or replace the per-run graph used for review.
+
 For an unpublished local revision, run the planner from the exact checkout being planned.
 Register `repo_read` with `{"commit":"FULL_40_CHARACTER_SHA","local":true}` in a dedicated scope.
 This mode checks the local origin mapping and HEAD, reads only the approved regular Git blobs,

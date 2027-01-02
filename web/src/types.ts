@@ -225,6 +225,7 @@ export interface WorkspaceEntry {
   default_branch?: string;
   stack?: string;
   test_command?: string;
+  graphify?: { commit: string; indexed_at: number; nodes: number; edges: number };
 }
 
 export interface BranchConflictItem {

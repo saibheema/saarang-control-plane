@@ -595,6 +595,8 @@ def plan(ticket, repository, active, lock_fd, reserve=None):
         return {"question": "Add acceptance criteria and submit the updated task."}
     try:
         branch, sha, sources = context(repository, config["files"], active)
+        if getattr(ticket, "branch", None) and ticket.branch != branch:
+            return {"question": f"Repository planning requires the default branch {branch}. Select it and retry."}
         request = {"title": ticket.title, "requirements": ticket.description,
                    "files": sources, "test_command": config["test_command"],
                    "protected_files": config["protected"], "required_checks": config["checks"]}

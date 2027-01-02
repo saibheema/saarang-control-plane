@@ -45,6 +45,72 @@ def validate_workspace(payload):
     }
 
 
+def _validated_index_workspace(index):
+    """Return a workspace with successful Graphify metadata, or None for an invalid record."""
+    if not isinstance(index, dict):
+        return None
+    repo = index.get("repository")
+    branch = index.get("default_branch")
+    commit = index.get("commit")
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+        return None
+    owner, name = repo.split("/", 1)
+    if not SLUG_RE.fullmatch(owner) or not owner[0].isalnum() or name in (".", ".."):
+        return None
+    if not isinstance(branch, str) or not branch.strip():
+        return None
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None
+    if any(type(index.get(field)) is not int for field in ("indexed_at", "nodes", "edges")):
+        return None
+    if index["nodes"] <= 0 or index["edges"] < 0:
+        return None
+    try:
+        workspace = validate_workspace({"repository": repo, "default_branch": branch})
+    except ValueError:
+        return None
+    workspace["graphify"] = {
+        field: index[field] for field in ("commit", "indexed_at", "nodes", "edges")
+    }
+    return workspace
+
+
+def merge_indexed_workspaces(workspaces, indexes):
+    """Preserve manual workspace settings and add the newest valid index per repository."""
+    latest = {}
+    for index in indexes:
+        candidate = _validated_index_workspace(index)
+        if candidate is None:
+            continue
+        key = candidate["repository"].casefold()
+        previous = latest.get(key)
+        if previous is None or candidate["graphify"]["indexed_at"] > previous["graphify"]["indexed_at"]:
+            latest[key] = candidate
+
+    merged = []
+    seen = set()
+    for workspace in workspaces:
+        key = workspace["repository"].casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = workspace.copy()
+        if key in latest:
+            entry["graphify"] = latest[key]["graphify"]
+        merged.append(entry)
+    for key in sorted(latest.keys() - seen):
+        merged.append(latest[key])
+    return merged
+
+
+def index_due(index, head, now):
+    """Return whether an index is missing, invalid, out of date or due for daily refresh."""
+    if _validated_index_workspace(index) is None:
+        return True
+    age = now - index["indexed_at"]
+    return index["commit"] != head or age < 0 or age >= 86400
+
+
 def detect_repo_stack(repo_path):
     """Infer tech stack and default deterministic test command from a local repository checkout."""
     from pathlib import Path
