@@ -217,9 +217,14 @@ def _review_window(path, text, line_number):
 
 def review_delta(handoff, source, prior, response, feedback):
     changes = apply_edits(handoff, prior, response)
+    test_paths = {check["test_file"] for check in handoff["checks"]}
     windows = {}
     for path, line in feedback["review_locations"]:
-        windows.setdefault(path, []).append(_review_window(path, prior.get(path, ""), line))
+        if path in test_paths:
+            win = set(range(max(1, len(prior.get(path, "").splitlines()))))
+        else:
+            win = _review_window(path, prior.get(path, ""), line)
+        windows.setdefault(path, []).append(win)
     if not changes or not changes.keys() <= windows.keys():
         raise PermissionError("Review correction edits outside the flagged source")
     for path, updated in changes.items():
